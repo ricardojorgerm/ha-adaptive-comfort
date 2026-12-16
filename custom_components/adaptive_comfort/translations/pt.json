@@ -177,13 +177,10 @@
   "entity": {
     "select": {
       "predictive_control": {
-        "name": "Limite de controlo preditivo",
+        "name": "Controlo preditivo",
         "state": {
-          "shadow": "Apenas simulação",
-          "stop_hold": "Paragem e manutenção",
-          "start_timing": "Momento de arranque",
-          "coordination": "Coordenação entre divisões",
-          "efficiency_timing": "Otimização de eficiência"
+          "automatic": "Automático",
+          "shadow": "Apenas simulação"
         }
       }
     },

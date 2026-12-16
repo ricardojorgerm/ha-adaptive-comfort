@@ -51,7 +51,8 @@ Use this after installing via HACS or manual copy on your Home Assistant instanc
 - [ ] Verify that `thermal_intervals.counts.sibling_only` grows independently of the passive count. After restart the closed exchange windows survive and the local off timer begins again.
 - [ ] Check the `exchange_estimate` attribute on **House mixing constant k**. Sparse or confounded observations must leave the published rate alone. A validated proposal still needs a later block of quiet readings.
 - [ ] After a normal heating or cooling stop, check the per-room decay diagnostics and passive count. A fast decay may allow learning within a 30-minute off cycle. A running compressor, ambiguous head state or a gap in the readings must never qualify a partial interval.
-- [ ] In Shadow, **Predictive readiness** shows no enabled stages even when some have earned sufficient evidence.
+- [ ] In **Automatic**, check that **Predictive readiness** enables only capabilities supported by the current evidence. Switch to **Shadow only** and verify that the next sample shows no enabled capabilities even when some are ready.
+- [ ] Reload and confirm the selected mode survives. On upgrade, the former **Efficiency timing** becomes **Automatic**. Partial approvals and **Shadow only** restore to **Shadow only**.
 - [ ] Compare **Daily comfort score** with the observed minutes and minutes outside the band. Check energy source and coverage before comparing kWh across days.
 - [ ] With the house tracker away, one occupied room sample leaves automatic Away in place. Two consecutive samples in that room clear it. Check the **House occupied** source and the five-minute release.
 - [ ] Download diagnostics from integration page; JSON includes `runtime`, `subentries`, model state
@@ -108,7 +109,7 @@ Roll back immediately on any of these:
 - an overdue urgent action;
 - repeated delivery timeouts.
 
-1. **Disable the affected predictive capability.** Set the **Predictive control** select back to `shadow`, or to the last stage that was good (`stop_hold` → `start_timing` → `coordination` → `efficiency_timing`; each option also approves every option before it). `shadow` approves no stage, so the planner only scores: every first action is the conservative baseline's. Interlocks are separate from the stage setting: the actuator authority (Manual / Off), direction handoff, plant guards and shedding stay in force. The level is saved with the other user settings, and restore validates it.
+1. **Disable predictive decisions.** Set **Predictive control** to **Shadow only**. The planner continues scoring and the standard controller handles every action. Manual, hub Off, direction interlocks, timing guards and shedding keep their usual behaviour. The selection survives a restart. A downgrade to `4a76476` reads an unfamiliar `automatic` value as its default **Shadow only**.
 2. **Preserve the trace before you restart.** Download the diagnostics. `runtime.operations.trace` holds the last 64 decisions (revision, mode, want, commanded action, pending reason, rollback reason, shed) along with p95/p99 timings. It is kept in memory only.
 3. **Leave the rest alone.** Settings, guard clocks and frozen hold references survive restarts. The store keeps a `previous` checkpoint, and a build that finds a newer checkpoint schema falls back to it while keeping the latest user settings (including Off and Manual). Do not roll back to a release with a known broken dispatch path.
 
@@ -137,7 +138,7 @@ Before export, `diagnostics.py`:
 
 - With **multi-split** on (the default), all heads in an entry share one compressor direction. A zone that needs the opposite direction gets fan-only at most.
 - A grid power sensor is required. Compression is inferred from power, never from `hvac_action`.
-- Predictive stages stay in `shadow` until the owner approves them, and each one needs per-zone evidence: at least 12 independent events over 4 distinct days, plus bias, skill and calibration gates. A season without that evidence keeps conservative control.
+- **Automatic** is the default on new installations. Each capability needs per-zone evidence from at least 12 independent events over 4 distinct days, plus bias, skill and calibration checks. A season without that evidence keeps conservative control.
 - Hardware assessment and timer advice are read-only: they never send a command, edit a timer or change a decision.
 - COP estimates depend on the heat capacity assumed from room volume.
 - **Equipment alert** mirrors current assessment findings. Stale or insufficient evidence produces `unknown`. Only a fresh assessment with no detected change produces `off`.

@@ -24,6 +24,7 @@ from .core.types import (
     PRESET_MANUAL,
     PRESET_NONE,
     ControllerState,
+    PredictiveMode,
     Settings,
 )
 
@@ -65,6 +66,14 @@ def settings_dict(settings: Settings) -> dict:
 
 def restore_settings(settings: Settings, data: Any) -> None:
     values = mapping(data)
+    # Only the former highest limit already allowed every capability. Never
+    # broaden partial approvals or infer consent from a missing/corrupt field.
+    previous = values.get("predictive_control")
+    settings.predictive_control = (
+        PredictiveMode.AUTOMATIC
+        if previous in (PredictiveMode.AUTOMATIC, Stage.EFFICIENCY_TIMING)
+        else PredictiveMode.SHADOW
+    )
     for name, old in settings_dict(settings).items():
         if name not in values:
             continue
@@ -79,8 +88,6 @@ def restore_settings(settings: Settings, data: Any) -> None:
             settings.hvac_mode = value
         elif name == "preset" and value in _PRESETS:
             settings.preset = value
-        elif name == "predictive_control" and value in ("shadow", *Stage):
-            settings.predictive_control = value
         elif name == "zone_offsets":
             settings.zone_offsets = {
                 k: v

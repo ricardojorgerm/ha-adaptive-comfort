@@ -1,4 +1,4 @@
-"""Owner approval ceiling for evidence-gated predictive control."""
+"""Choose whether validated predictions may influence control."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
 from .const import DOMAIN
 from .coordinator import AdaptiveComfortRuntime
-from .core.planning import Stage
+from .core.types import PredictiveMode
 from .entity import AdaptiveComfortEntity
 
 
@@ -25,7 +25,7 @@ async def async_setup_entry(
 class PredictiveControl(AdaptiveComfortEntity, SelectEntity):
     _attr_translation_key = "predictive_control"
     _attr_entity_category = EntityCategory.CONFIG
-    _attr_options: ClassVar[list[str]] = ["shadow", *Stage]
+    _attr_options: ClassVar[list[str]] = [mode.value for mode in PredictiveMode]
 
     def __init__(self, runtime: AdaptiveComfortRuntime) -> None:
         super().__init__(runtime, "predictive_control")
@@ -35,6 +35,4 @@ class PredictiveControl(AdaptiveComfortEntity, SelectEntity):
         return self.runtime.settings.predictive_control
 
     async def async_select_option(self, option: str) -> None:
-        if option not in self._attr_options:
-            raise ValueError(f"Unknown predictive control level: {option}")
         await self.runtime.async_set_predictive_control(option)

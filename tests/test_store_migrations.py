@@ -14,6 +14,7 @@ last one writing that store layout:
 * ``34c2b0e`` predictive controller before daily totals and confirmed room presence.
 * ``a75b521`` daily totals before sibling exchange history.
 * ``afc9a65`` paired history before independent mixing proposals.
+* ``4a76476`` predictive control with four cumulative approval levels.
 """
 
 import json
@@ -91,7 +92,7 @@ def assert_user_state(rt) -> None:
 
 def test_every_released_generation_has_a_fixture():
     assert sorted(p.stem.removeprefix("store_") for p in FIXTURES.glob("store_*.json")) == sorted(
-        [*GENERATIONS, "34c2b0e", "a75b521", "afc9a65"]
+        [*GENERATIONS, "34c2b0e", "a75b521", "afc9a65", "4a76476"]
     )
 
 
@@ -202,6 +203,28 @@ async def test_future_section_schema_starts_fresh_without_touching_settings(hass
     rt = restored(hass, state)
     assert_user_state(rt)
     assert section(rt._persist()) == section(fresh)
+
+
+@pytest.mark.parametrize(
+    "legacy", ["shadow", "stop_hold", "start_timing", "coordination", "efficiency_timing"]
+)
+async def test_predictive_modes_migrate_without_expanding_access_and_downgrade(hass, legacy):
+    original = released("4a76476")
+    original["settings"]["predictive_control"] = legacy
+    rt = restored(hass, original)
+    assert_user_state(rt)
+    mode = "automatic" if legacy == "efficiency_timing" else "shadow"
+    assert rt.settings.predictive_control == mode
+    saved = rt._persist()
+    assert saved["settings"]["predictive_control"] == mode
+    assert saved["zones"] == original["zones"]
+    # 4a76476 ignores an unrecognised "automatic" token and saves its
+    # default Shadow on downgrade. Re-upgrading honours that decision.
+    saved["settings"]["predictive_control"] = "shadow"
+    again = restored(hass, saved)
+    assert_user_state(again)
+    assert not again.approved_stages
+    assert again._persist() == saved
 
 
 @pytest.mark.parametrize("rev", ["34c2b0e", "a75b521", "afc9a65"])

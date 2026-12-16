@@ -602,8 +602,7 @@ def rank_evaluations(
 
 
 class Stage(StrEnum):
-    """Capabilities promoted in order: stop/hold, then start timing and
-    coordination, then efficiency timing."""
+    """Capabilities assessed per zone, subject to their own prerequisites."""
 
     STOP_HOLD = "stop_hold"
     START_TIMING = "start_timing"
@@ -2455,8 +2454,8 @@ def _no_equilibrium(_zone_id: str, _direction: str) -> float | None:
 class PlanningInputs:
     """What the adapter supplies to plan one 60 s sample (read-only).
 
-    ``approved`` is the explicitly approved stage set (the predictive-control
-    select); per-zone scored evidence (``zone_gates``) may only narrow it.
+    ``approved`` contains all capabilities in Automatic and none in Shadow.
+    Per-zone scored evidence (``zone_gates``) may only narrow it.
     ``withheld`` names adapter faults that withdraw every stage this sample:
     the plan is still made and recorded, with the authority of shadow.
     """

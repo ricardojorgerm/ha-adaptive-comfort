@@ -20,12 +20,12 @@ from tests.test_checkpoint import runtime
 from tests.test_planning_seam import Relaxing, skill
 
 
-def heat_runtime(hass, temp: float, level: str = "shadow"):
+def heat_runtime(hass, temp: float, mode: str = "shadow"):
     devices = Devices(hass, {"climate.head": ("off", 22.5, 22.5)})
     rt = runtime(hass)
     rt.settings.hvac_mode = "heat"
     rt.settings.adaptive_blend = 0
-    rt.settings.predictive_control = level
+    rt.settings.predictive_control = mode
     hass.states.async_set("sensor.indoor", str(temp), {"unit_of_measurement": "°C"})
     return rt, devices
 
@@ -110,10 +110,10 @@ def relaxing_model(monkeypatch, start_c: float) -> None:
     monkeypatch.setattr(coordinator.planning.PlanningInputs, "from_model", from_model)
 
 
-@pytest.mark.parametrize(("level", "starts"), [("shadow", True), ("start_timing", False)])
-async def test_approved_skilful_stage_commits_the_planners_choice(hass, monkeypatch, level, starts):
+@pytest.mark.parametrize(("mode", "starts"), [("shadow", True), ("automatic", False)])
+async def test_approved_skilful_stage_commits_the_planners_choice(hass, monkeypatch, mode, starts):
     # 0.1 K below the band and recovering; a minimum heat run would overshoot.
-    rt, devices = heat_runtime(hass, 21.7, level)
+    rt, devices = heat_runtime(hass, 21.7, mode)
     relaxing_model(monkeypatch, 21.7)
     monkeypatch.setattr(rt, "_planning_faults", lambda snapshot: ())
     monkeypatch.setattr(rt.prediction.scorer, "evidence", lambda key, now: skill())
@@ -124,18 +124,18 @@ async def test_approved_skilful_stage_commits_the_planners_choice(hass, monkeypa
 
 
 async def test_approved_stage_without_evidence_withdraws_with_a_reason(hass, monkeypatch):
-    rt, devices = heat_runtime(hass, 21.7, "start_timing")
+    rt, devices = heat_runtime(hass, 21.7, "automatic")
     relaxing_model(monkeypatch, 21.7)
     monkeypatch.setattr(rt, "_planning_faults", lambda snapshot: ())
     await sample(hass, rt)
     assert ("set_hvac_mode", "climate.head", "heat") in devices.calls
     withdrawn = rt.last_diag["planning"]["withdrawn"]["room"]
-    assert withdrawn == {"start_timing": ["missing"], "stop_hold": ["missing"]}
+    assert withdrawn == {stage.value: ["missing"] for stage in planning.Stage}
     await rt.async_unload()
 
 
 async def test_unsafe_sample_evidence_withholds_every_stage(hass, monkeypatch):
-    rt, devices = heat_runtime(hass, 21.7, "start_timing")
+    rt, devices = heat_runtime(hass, 21.7, "automatic")
     relaxing_model(monkeypatch, 21.7)
     monkeypatch.setattr(rt.prediction.scorer, "evidence", lambda key, now: skill())
     await sample(hass, rt)
@@ -170,13 +170,21 @@ async def test_readiness_distinguishes_earned_enabled_and_paused(hass, monkeypat
         "evidence",
         lambda key, now: None if key.phase is Phase.QUIET else skill(),
     )
-    await rt.async_set_predictive_control("coordination")
+    await rt.async_set_predictive_control("automatic")
     await sample(hass, rt)
     assert desc.value_fn(rt) == "partial"
+    assert desc.attr_fn(rt)["approval_limit"] == "automatic"
     zone = desc.attr_fn(rt)["zones"]["room"]
     assert zone["ready"] == zone["enabled"] == ["stop_hold", "coordination"]
     assert zone["missing"]["start_timing"] == ["missing"]
     assert zone["missing"]["efficiency_timing"] == ["prerequisite"]
+    # No user intervention as evidence improves or becomes unreliable.
+    monkeypatch.setattr(rt.prediction.scorer, "evidence", lambda key, now: skill())
+    await sample(hass, rt)
+    assert desc.attr_fn(rt)["zones"]["room"]["enabled"] == [s.value for s in planning.Stage]
+    monkeypatch.setattr(rt.prediction.scorer, "evidence", lambda key, now: skill(bias_k=0.5))
+    await sample(hass, rt)
+    assert desc.attr_fn(rt)["zones"]["room"]["enabled"] == []
     await rt.async_apply_intent(UserIntent(preset="manual"))
     assert desc.value_fn(rt) == "paused"
     assert desc.attr_fn(rt)["reason"] == "manual"

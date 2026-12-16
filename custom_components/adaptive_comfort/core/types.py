@@ -200,6 +200,11 @@ class UnconditionedRoom:
         return self.area_m2 * self.height_m
 
 
+class PredictiveMode(StrEnum):
+    AUTOMATIC = "automatic"
+    SHADOW = "shadow"
+
+
 @dataclass
 class Settings:
     """Runtime-tunable settings, backed by HA number/switch/climate entities."""
@@ -263,8 +268,8 @@ class Settings:
     # conditioning hold edge (cool lo / heat hi). Mirrored heads defer together.
     zone_quiet_night: dict[str, bool] = field(default_factory=dict)
 
-    # Highest explicitly approved stage. Evidence may reduce this at each decision.
-    predictive_control: str = "shadow"
+    # Automatic uses only capabilities supported by the current evidence.
+    predictive_control: PredictiveMode = PredictiveMode.AUTOMATIC
 
     @property
     def limit_w(self) -> float:

@@ -177,13 +177,10 @@
   "entity": {
     "select": {
       "predictive_control": {
-        "name": "Predictive control limit",
+        "name": "Predictive control",
         "state": {
-          "shadow": "Shadow only",
-          "stop_hold": "Stop and hold",
-          "start_timing": "Start timing",
-          "coordination": "Room coordination",
-          "efficiency_timing": "Efficiency timing"
+          "automatic": "Automatic",
+          "shadow": "Shadow only"
         }
       }
     },

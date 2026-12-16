@@ -85,7 +85,7 @@ Add bathrooms and hallways as unconditioned rooms. Optional temperature sensors 
 | Predictive readiness | Forecast evidence, enabled capabilities and blockers by zone |
 | Daily comfort score | Percentage of observed zone-minutes inside the comfort band today |
 | Timer advice | Findings about minimum run and restart times |
-| Predictive control limit | Highest level of predictive control you approve |
+| Predictive control | Automatic or Shadow only |
 | Switches | Coordination, presence adaptation, shedding, tracking, park learning, auto regime, night ventilate, fan assist, window suggest, manual control |
 | Numbers | Comfort band, adaptive blend, min on/off, contracted kVA, shed thresholds, fan floor per head |
 
@@ -133,9 +133,14 @@ The sensor is `off` when recent evidence shows no change and `unknown` when evid
 
 ### Predictive control
 
-**Predictive control limit** defaults to **Shadow only**. Heat, Cool and Auto keep operating while the planner compares alternatives. Raising the limit allows the planner to change which rooms run or stop only when the relevant forecasts have demonstrated sufficient accuracy. The controller still sets each head's tracking or hold depth. You can return to **Shadow only** at any time. See [validation and rollback](docs/VALIDATION.md#rollback).
+Choose **Predictive control** under **Configuration** on the **Adaptive Comfort House** device. This setting is separate from the thermostat's Heat, Cool and Auto modes.
 
-**Predictive readiness** reflects the current heating or cooling direction. Learning means no capability has enough evidence yet. Partially ready means some have qualified. Ready means every evaluated zone qualifies for all four stages. Evaluation paused means there is no current plan to review. Check each zone's `ready`, `missing` and `enabled` attributes along with the house `approval_limit` and `withheld` reasons. Shadow can show Ready with no enabled stages.
+- **Automatic** is the default for new installs. Each room uses the capabilities its forecasts have earned. As evidence improves, the planner can adjust when rooms stop or start, coordinate rooms and account for energy use. If evidence becomes unreliable, the affected decisions return to the standard controller.
+- **Shadow only** keeps learning and evaluating alternatives. The standard controller operates the AC without applying the planner's choices.
+
+On upgrade, **Efficiency timing** becomes **Automatic**. **Shadow only** stays selected. The old partial permissions become **Shadow only** so an upgrade cannot grant additional control. Select **Automatic** once to let the system manage capabilities from then on. Home Assistant automations that set this option should use `automatic` or `shadow`.
+
+**Predictive readiness** reflects the current heating or cooling direction. Learning means no capability has enough evidence yet. Partially ready means some have qualified. Ready means every evaluated zone qualifies for all four capabilities. Evaluation paused means there is no current plan to review. Check each zone's `ready`, `missing` and `enabled` attributes and the house `withheld` reasons. The existing `approval_limit` attribute reports the selected mode. Shadow can show Ready with no enabled capabilities. See [validation and rollback](docs/VALIDATION.md#rollback).
 
 ### Daily comfort score
 

@@ -128,6 +128,7 @@ from .core.types import (
     HeadObservation,
     HouseSnapshot,
     ModeInputs,
+    PredictiveMode,
     RoomConfig,
     Settings,
     UnconditionedRoom,
@@ -1843,15 +1844,15 @@ class AdaptiveComfortRuntime:
 
     @property
     def approved_stages(self) -> frozenset[Stage]:
-        level = self.settings.predictive_control
-        if level == "shadow":
-            return frozenset()
-        stages = tuple(Stage)
-        return frozenset(stages[: stages.index(Stage(level)) + 1])
+        if self.settings.predictive_control == PredictiveMode.AUTOMATIC:
+            return frozenset(Stage)
+        return frozenset()
 
-    async def async_set_predictive_control(self, level: str) -> None:
+    async def async_set_predictive_control(self, option: str) -> None:
+        mode = PredictiveMode(option)
+
         def apply(settings: Settings) -> None:
-            settings.predictive_control = level
+            settings.predictive_control = mode
 
         await self.async_apply_intent(UserIntent(edit=apply))
 

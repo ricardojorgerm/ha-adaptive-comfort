@@ -92,7 +92,7 @@ If you find yourself importing `homeassistant.*` inside `core/`, you are in the 
 | `presence.py`, `fans.py` | HA state readers for presence and ventilation fans. |
 | `diagnostics.py` | Anonymized diagnostics export. |
 | `config_flow.py` | Hub entry plus zone / unconditioned-room subentries. |
-| `select.py` | `predictive_control` approval ceiling: `shadow` (default) or a stage. |
+| `select.py` | `predictive_control` exposes `automatic` (new-install default) and `shadow`. |
 | `climate.py`, `sensor.py`, `binary_sensor.py`, `switch.py`, `number.py`, `entity.py` | Hub climate, sensors, switches, tunables; entity bases. |
 | `__init__.py`, `const.py` | Entry setup / unload; constants. |
 | `tests/` | Pytest suite. `conftest.py` loads `pytest-homeassistant-custom-component` for the whole suite; most `core/` tests do not exercise HA APIs. |
@@ -142,10 +142,12 @@ If you find yourself importing `homeassistant.*` inside `core/`, you are in the 
   `planning.skill_gate`. `ZoneSnapshot.free_float_trusted` = `planning.passive_gate`, read
   only via `comfort.forecast_trusted`: untrusted zones get the conservative observed-demand
   policy (no speculative starts, helpers, opposite-mode changes or fan assist).
-- **Predictive stages act only when approved AND evidence-gated.** `predictive_control`
-  (default `shadow`) approves `stop_hold → start_timing → coordination → efficiency_timing`
-  cumulatively; `planning.enabled_stages` keeps those whose `zone_gates` and prerequisites
-  pass; `_planning_faults` withhold all. The planner runs only on a fresh 60 s sample under
+- **Predictive capabilities require Automatic and sufficient evidence.** `automatic`
+  approves all stages and `shadow` approves none. On restore only `automatic` and the old
+  `efficiency_timing` allow automatic control. `planning.enabled_stages` checks `zone_gates`
+  and prerequisites for each capability. Start timing and coordination independently
+  require stop/hold. Efficiency timing requires both. `_planning_faults` withhold all.
+  The planner runs only on a fresh 60 s sample under
   `Authority.ADAPTIVE`, on a deep-copied `ControllerState` with a 2.5 s bound (else the
   baseline tick). A first action differing from the baseline needs its `required_stage`.
   **Shadow = commands identical to the conservative path**; the plan is still recorded.
