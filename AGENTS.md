@@ -39,7 +39,8 @@ If you find yourself importing `homeassistant.*` inside `core/`, you are in the 
 | `core/stats.py` | Bounded, exponentially forgotten sufficient statistics. |
 | `core/thermal.py` | Per-zone `ThermalModel`: a `PassiveFit` per door regime, `free_float_rate`, `sensible_power_w`, `q_transient`, solar/rain `q_eff`, `outdoor_airflow_m3h`, prior `c_eff_wh_per_k`, delivery evidence, zone COP. Learns only via `observe`. |
 | `core/passive_fit.py` | Passive 1R1C parameters: regularized fit, held-out promotion, validation, quarantine; `confidence()` / `stage` = fit maturity. |
-| `core/thermal_intervals.py` | `ZoneIntervalBuilder`: ~5 min intervals classified `PASSIVE` / `DELIVERY` / `TAIL` / discarded. |
+| `core/thermal_intervals.py` | `ZoneIntervalBuilder` classifies ~5 min intervals as `PASSIVE`, `SIBLING`, `DELIVERY`, `TAIL` or `UNSUPPORTED`. |
+| `core/exchange.py` | `ExchangeHistory` keeps up to 288 paired observations per off zone while one other zone conditions. |
 | `core/delivery.py` | Sign-checked AC response per interval, mode-split episode ledgers, prior-scaled `CopEstimate`. |
 | `core/response.py` | Delivery path (delay, ramp, coil store, duty), timing posteriors, episodes; owns `Direction` / `ZoneMode`. |
 | `core/moisture.py` | Zone moisture balance; indoor generation learned on qualified passive intervals (outdoor ACH only). |
@@ -125,6 +126,11 @@ If you find yourself importing `homeassistant.*` inside `core/`, you are in the 
   learned: derived watts are prior-scaled. Only `PASSIVE` intervals (every head off, plant
   quiet ≥ `PASSIVE_SETTLE_S`; idle beside a running sibling is *not* passive) train the fit;
   `DELIVERY`/`TAIL` become sign-checked `delivery` evidence. `q_transient` is never fit.
+- **Inter-room observations** start after the local heads have been off for `PASSIVE_SETTLE_S`.
+  `SIBLING` needs distinct external room sensors, stable paired observations and qualified
+  compression with exactly one other zone conditioning. The optional `exchange` checkpoint
+  keeps only closed windows. These observations are diagnostic only. Keep them out of
+  passive fits, moisture, delivery, COP and control until their predictive value is validated.
 - **Two kinds of trust — never conflate them.** Fit maturity (`ThermalModel.confidence`) is
   a diagnostic sensor only; no control path reads it. Forecast reliability is factual skill in
   `PredictorScorer` (forecasts resolve *before* estimators learn the sample), judged by

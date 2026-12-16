@@ -358,6 +358,7 @@ ZONE_SENSORS: tuple[ZoneSensorDescription, ...] = (
         state_class=SensorStateClass.MEASUREMENT,
         entity_category=EntityCategory.DIAGNOSTIC,
         value_fn=lambda z, r: _round(z.model.k_mix(z.door_open), 3),
+        attr_fn=lambda z, r: {"exchange_evidence": z.intervals.exchange.summary()},
     ),
     ZoneSensorDescription(
         key="ach",

@@ -18,7 +18,9 @@ Each closed interval is classified:
   wrong direction.
 * ``TAIL`` - this zone's own sole run just ended and the plant is otherwise
   quiet but not yet settled: post-run decay that belongs to that episode.
-* ``UNSUPPORTED`` - anything else (sibling running, fan only, unavailable
+* ``SIBLING`` - local heads off and settled, one other zone conditioning.
+  Exchange evidence only, never passive training or local AC delivery.
+* ``UNSUPPORTED`` - anything else (fan only, unavailable
   or ambiguous heads, still settling after someone else's run).
 """
 
@@ -30,11 +32,13 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Protocol
 
+from .drift import TempSource
+from .exchange import ExchangeHistory, ExchangeWindow, SiblingReading
 from .numeric import all_finite
 from .persisted import bump
 from .types import MODE_COOL, MODE_FAN, MODE_HEAT
+from .types import THERMAL_INTERVAL_S as INTERVAL_S
 
-INTERVAL_S = 300.0
 MAX_TICK_GAP_S = 150.0
 PASSIVE_SETTLE_S = 2700.0  # three ~15 min fast (air / coil / supply) time constants
 DELIVERY_LAG_S = 600.0
@@ -168,6 +172,7 @@ class ThermalTick:
     w_out: float | None = None  # outdoor humidity ratio paired with trusted ambient
     p_ac_w: float | None = None  # plant electrical residual; None when unqualified
     temp_observed_ts: float | None = None  # actual room report, when given by the adapter
+    sibling: SiblingReading | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -229,6 +234,7 @@ class ZoneInterval:
 
 class IntervalKind(StrEnum):
     PASSIVE = "passive"
+    SIBLING = "sibling_only"
     DELIVERY = "delivery"
     TAIL = "tail"
     UNSUPPORTED = "unsupported"
@@ -372,6 +378,8 @@ class ZoneIntervalBuilder:
         self.settle_s = settle_s
         self.lag_s = lag_s
         self.plant_quiet_since: float | None = None
+        self.off_since: float | None = None
+        self.exchange = ExchangeHistory()
         self.counts: dict[str, int] = {}
         self._ticks: list[ThermalTick] = []
         self._last_ts: float | None = None
@@ -385,7 +393,7 @@ class ZoneIntervalBuilder:
     def add(self, tick: ThermalTick) -> TickResult:
         previous = self._last_ts
         if not math.isfinite(tick.ts):
-            self._run, self.plant_quiet_since, self._ticks = None, None, []
+            self._reset()
             bump(self.counts, "discarded:clock_nonfinite")
             return TickResult(0.0, False, discarded="clock_nonfinite")
         if tick.ts == previous:
@@ -394,15 +402,14 @@ class ZoneIntervalBuilder:
         if previous is not None and tick.ts < previous:
             # Adopt the new timeline (no lockout after a clock step) but trust
             # nothing that spanned it.
-            self._run, self.plant_quiet_since, self._ticks = None, None, []
+            self._reset()
             bump(self.counts, "discarded:clock_backwards")
             return TickResult(0.0, False, discarded="clock_backwards")
         elapsed_s = 0.0 if previous is None else tick.ts - previous
         discarded = None
         if elapsed_s > MAX_TICK_GAP_S:
-            self._run, self.plant_quiet_since = None, None
             discarded = "gap" if self._ticks else None
-            self._ticks = []
+            self._reset()
         self._track(tick)
         problem = _tick_problem(tick)
         if problem is not None:
@@ -420,10 +427,18 @@ class ZoneIntervalBuilder:
             bump(self.counts, f"discarded:{discarded}")
         return TickResult(elapsed_s / 3600.0, self._settled(tick.ts), closed, discarded)
 
+    def _reset(self) -> None:
+        self._run = self.off_since = self.plant_quiet_since = None
+        self._ticks = []
+
     def _settled(self, ts: float) -> bool:
         return self.plant_quiet_since is not None and ts - self.plant_quiet_since >= self.settle_s
 
     def _track(self, tick: ThermalTick) -> None:
+        if tick.activity is not ZoneActivity.OFF:
+            self.off_since = None
+        elif self.off_since is None:
+            self.off_since = tick.ts
         if not tick.plant_quiet:
             self.plant_quiet_since = None
         elif self.plant_quiet_since is None:
@@ -444,11 +459,12 @@ class ZoneIntervalBuilder:
 
     def _close(self) -> IntervalOutcome:
         ticks = self._ticks
-        kind, reason, direction, phase = self._classify(ticks)
+        interval = _integrate(ticks)
+        kind, reason, direction, phase = self._classify(interval)
         bump(self.counts, kind.value if reason is None else f"{kind.value}:{reason}")
         run = self._run if direction is not None else None
         return IntervalOutcome(
-            interval=_integrate(ticks),
+            interval=interval,
             kind=kind,
             reason=reason,
             direction=direction,
@@ -458,9 +474,62 @@ class ZoneIntervalBuilder:
             run_started_ts=None if run is None else run.started_ts,
         )
 
+    def _exchange_window(self, interval: ZoneInterval) -> ExchangeWindow | None:
+        """Only off intervals reach here. Require fresh evidence from both rooms."""
+        if self.off_since is None or interval.start_ts - self.off_since < self.settle_s:
+            return None
+        ticks = self._ticks
+        first, last = ticks[0], ticks[-1]
+        if first.temp_source != TempSource.EXTERNAL or interval.t_house_mean is None:
+            return None
+        if first.indoor_fans_on or first.outdoor_exhaust_on:
+            return None
+        source = first.sibling
+        if source is None or interval.measurement_problem() is not None:
+            return None
+        room_ts = peer_ts = 0.0
+        for tick in ticks:
+            peer = tick.sibling
+            if peer is None or tick.plant_quiet or tick.sole_active:
+                return None
+            if tick.temp_observed_ts is None or tick.p_ac_w is None:
+                return None
+            if peer.zone_id != source.zone_id or peer.direction != source.direction:
+                return None
+            if peer.door_open != source.door_open:
+                return None
+            if tick.temp_observed_ts < room_ts or not peer_ts <= peer.observed_ts <= tick.ts:
+                return None
+            room_ts, peer_ts = tick.temp_observed_ts, peer.observed_ts
+        # Both sensors must have reported inside this interval, even if an
+        # older but still usable report arrived late.
+        if min(room_ts, peer_ts) <= first.ts:
+            return None
+        mean = _trapezoid_mean(ticks, lambda t: t.sibling.temp_c)
+        if mean is None:
+            return None
+        return ExchangeWindow(
+            start_ts=interval.start_ts,
+            end_ts=interval.end_ts,
+            sibling_id=source.zone_id,
+            direction=source.direction,
+            door_open=interval.door_open,
+            sibling_door_open=source.door_open,
+            local_hour=interval.local_hour_mid,
+            room_c=interval.t_in_mean,
+            sibling_c=mean,
+            outdoor_c=interval.t_out_mean,
+            house_other_c=interval.t_house_mean,
+            room_change_k=interval.t_end - interval.t_start,
+            sibling_change_k=last.sibling.temp_c - source.temp_c,
+            solar_scale=interval.solar_scale,
+            rain_sink_k_per_h=interval.rain_sink_k_per_h,
+        )
+
     def _classify(
-        self, ticks: Sequence[ThermalTick]
+        self, interval: ZoneInterval
     ) -> tuple[IntervalKind, str | None, str | None, DeliveryPhase | None]:
+        ticks = self._ticks
         first = ticks[0]
         start_report, end_report = first.temp_observed_ts, ticks[-1].temp_observed_ts
         if start_report is not None and end_report is not None and end_report <= start_report:
@@ -483,6 +552,9 @@ class ZoneIntervalBuilder:
         if activity is not ZoneActivity.OFF:
             return IntervalKind.UNSUPPORTED, activity.value, None, None
         if not all(t.plant_quiet for t in ticks):
+            window = self._exchange_window(interval)
+            if window is not None and self.exchange.add(window):
+                return IntervalKind.SIBLING, None, None, None
             return IntervalKind.UNSUPPORTED, "plant_active", None, None
         if self._settled(first.ts):
             return IntervalKind.PASSIVE, None, None, None
@@ -494,6 +566,8 @@ class ZoneIntervalBuilder:
         run = self._run
         return {
             "plant_quiet_since": self.plant_quiet_since,
+            "off_since": self.off_since,
+            "exchange": self.exchange.summary() | self.exchange.to_dict(),
             "open_start_ts": self.open_start_ts,
             "open_ticks": len(self._ticks),
             "run": None

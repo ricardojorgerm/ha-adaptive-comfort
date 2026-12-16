@@ -32,6 +32,8 @@ PRESET_MANUAL = "manual"
 ROOM_TYPE_REGULAR = "regular"
 ROOM_TYPE_WET = "wet"
 
+THERMAL_INTERVAL_S = 300.0
+
 
 # -- head observations and guard results (records shared by command and
 # assessment paths; ``heads`` and ``plant`` own the logic over them) ---------

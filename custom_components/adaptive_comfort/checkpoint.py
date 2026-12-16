@@ -192,6 +192,7 @@ def compatible(data: dict, current: dict[str, str]) -> dict:
     changed = {key for key in old.keys() | current.keys() if old.get(key) != current.get(key)}
     clean = dict(data)
     clean.pop("daily", None)
+    clean.pop("exchange", None)
     zones = dict(mapping(data.get("zones")))
     for key in changed:
         zones.pop(key, None)

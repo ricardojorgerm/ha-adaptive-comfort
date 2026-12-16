@@ -20,6 +20,7 @@ LAYERS = {
         "cop",
         "delivery",
         "drift",
+        "exchange",
         "linalg",
         "model",
         "moisture",

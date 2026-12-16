@@ -84,6 +84,7 @@ from .core.drift import (
     fuse_room_readings,
     head_room_reading,
 )
+from .core.exchange import ExchangeHistory, SiblingReading
 from .core.head_depth import release_hold
 from .core.planning import Stage
 from .core.power import BaselineModel, DrawEstimator, EnergyMerge
@@ -664,10 +665,19 @@ class AdaptiveComfortRuntime:
         )
         self._restore_ambient(checkpoint.mapping(data.get("ambient")))
         self.sources.restore(checkpoint.mapping(data.get("sources")), self._source_policies())
-        self.controller_state = checkpoint.controller_state(data.get("controller"), time.time())
+        now = time.time()
+        self.controller_state = checkpoint.controller_state(data.get("controller"), now)
         for zone_id, zone_data in checkpoint.mapping(data.get("zones")).items():
             if zone_id in self.zones and isinstance(zone_data, dict):
                 self.zones[zone_id].restore(zone_data)
+        exchange = checkpoint.mapping(data.get("exchange"))
+        for zid, zone in self.zones.items():
+            zone.intervals.exchange = checkpoint.section(
+                exchange,
+                zid,
+                lambda raw: ExchangeHistory.from_dict(raw, now),
+                zone.intervals.exchange,
+            )
         # Prefer the higher of controller-working and zone-persisted park depth
         # so a restart cannot forget a learned margin.
         for zid, zone in self.zones.items():
@@ -715,6 +725,11 @@ class AdaptiveComfortRuntime:
             "sources": self.sources.to_dict(),
             "controller": self.controller_state.to_dict(),
             "zones": {zid: zone.to_dict() for zid, zone in self.zones.items()},
+            "exchange": {
+                zid: zone.intervals.exchange.to_dict()
+                for zid, zone in self.zones.items()
+                if zone.intervals.exchange.windows
+            },
             **self.cop.to_persisted(),
             "starts": self.starts.to_dict(),
             "electrical": self.electrical.to_dict(),
@@ -1553,13 +1568,13 @@ class AdaptiveComfortRuntime:
         selected off and no compression is evidenced; unknown is never off.
         """
         zid = zone.config.zone_id
-        activity = zone_activity(zone.heads, at_ts=now_ts, max_age_s=source.POLICY_HEAD.max_stale_s)
-        sole_active = all(
-            zone_activity(other.heads, at_ts=now_ts, max_age_s=source.POLICY_HEAD.max_stale_s)
-            is ZoneActivity.OFF
-            for other_id, other in self.zones.items()
-            if other_id != zid
-        )
+        activities = {
+            key: zone_activity(z.heads, at_ts=now_ts, max_age_s=source.POLICY_HEAD.max_stale_s)
+            for key, z in self.zones.items()
+        }
+        activity = activities.pop(zid)
+        non_off = {k: a for k, a in activities.items() if a is not ZoneActivity.OFF}
+        sole_active = not non_off
         evidence = self.electrical.latest
         p_ac_w = evidence.p_ac_w if evidence.ts == now_ts else None
         plant_quiet = (
@@ -1609,6 +1624,28 @@ class AdaptiveComfortRuntime:
             w_in=zone.w_series.value_at(now_ts, max_age_s=source.POLICY_ROOM.max_stale_s),
             w_out=self._outdoor_humidity_ratio(),
             p_ac_w=p_ac_w,
+            sibling=self._sibling_reading(zone, non_off) if activity is ZoneActivity.OFF else None,
+        )
+
+    def _sibling_reading(
+        self, zone: ZoneRuntime, non_off: dict[str, ZoneActivity]
+    ) -> SiblingReading | None:
+        """Pair one identifiable conditioning zone with a dedicated room sensor."""
+        evidence = self.electrical.latest
+        if len(non_off) != 1 or not evidence.compressing or not evidence.settled_above:
+            return None
+        zid, activity = next(iter(non_off.items()))
+        peer = self.zones[zid]
+        if not peer.config.temp_sensor or peer.config.temp_sensor == zone.config.temp_sensor:
+            return None
+        if not activity.reported_active or peer.temp_source is not TempSource.EXTERNAL:
+            return None
+        if not peer.temp_trusted or peer.temp is None or peer.temp_observed_ts is None:
+            return None
+        if peer.indoor_fans_on or peer.outdoor_exhaust_on:
+            return None
+        return SiblingReading(
+            zid, activity.direction, peer.door_open, peer.temp, peer.temp_observed_ts
         )
 
     def _update_park_learners(self, now_ts: float) -> None:

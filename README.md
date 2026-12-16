@@ -93,6 +93,14 @@ Add bathrooms and hallways as unconditioned rooms. Optional temperature sensors 
 
 Corrected temperature, predicted +60 min, k, ACH, UA, COP, sensible/latent power, drift offset, fit confidence, want/control_state (with park/track attributes), head internal temp, park margin/extraction/classification, conditioning/shed/window-suggestion/occupied binary sensors, comfort offset, zone enabled.
 
+### Inter-room exchange
+
+When one zone heats or cools, another zone can record how the two room temperatures change together. Both zones need separate room temperature sensors. After the observing zone's heads have been off for 45 minutes, each complete five-minute interval can count if the sensors report, the meter confirms steady compression in the shared system, and no other zone is active. Door changes and circulation or exhaust fans in either zone can interrupt collection.
+
+Open **House mixing constant k** and check its `exchange_evidence` attribute. A negative `last_sibling_minus_room_k` means the active room was cooler on average. The diagnostics download includes the latest 288 qualifying intervals per zone under `thermal_intervals.exchange.windows`.
+
+These observations help investigate mixing. Outdoor losses, sunlight and stored heat also affect each room, so the observations alone cannot tell us how many watts moved between rooms. The passive model still learns its mixing rate during settled periods with the whole system off.
+
 ### Regime and parking (summary)
 
 With **auto regime** on, the controller picks `ventilate` / `continuous` / `cycling` from outdoor vs target and standing load. Parking holds a satisfied multi-split head above its internal sensor to learn idle vs residual behavior (electrically gated); see AGENTS.md for the full semantics.
