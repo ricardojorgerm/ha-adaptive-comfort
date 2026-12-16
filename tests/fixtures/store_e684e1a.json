@@ -1,0 +1,107 @@
+{
+ "baseline": {
+  "slots": [180.0, null, null, null, null, null, 186.0, null, null, null, null, null, 192.0, null, null, null, null, null, 198.0, null, null, null, null, null, 204.0, null, null, null, null, null, 210.0, null, null, null, null, null, 216.0, null, null, null, null, null, 222.0, null, null, null, null, null]
+ },
+ "controller": {
+  "mode": "cool",
+  "mode_since": 1750000000.0,
+  "zone_on": {
+   "room": true
+  },
+  "zone_since": {
+   "room": 1750000600.0
+  }
+ },
+ "cop_table": {
+  "2": [3.1, 40]
+ },
+ "draws": {
+  "events": {}
+ },
+ "outdoor_diurnal": {
+  "lam": 0.999,
+  "p": [
+   [100.0, 0.0, 0.0, 0.0, 0.0],
+   [0.0, 100.0, 0.0, 0.0, 0.0],
+   [0.0, 0.0, 100.0, 0.0, 0.0],
+   [0.0, 0.0, 0.0, 100.0, 0.0],
+   [0.0, 0.0, 0.0, 0.0, 100.0]
+  ],
+  "samples": 0,
+  "theta": [0.0, 0.0, 0.0, 0.0, 0.0]
+ },
+ "settings": {
+  "adaptive_blend": 0.3,
+  "band_k": 1.0,
+  "contracted_kva": 3.45,
+  "coordination": true,
+  "fan_assist": false,
+  "hvac_mode": "cool",
+  "min_off_min": 10.0,
+  "min_on_min": 25.0,
+  "power_factor": 1.0,
+  "presence_adaptation": true,
+  "preset": "eco",
+  "shed_restore_pct": 0.75,
+  "shed_start_pct": 0.92,
+  "shedding_enabled": false,
+  "target": 21.5,
+  "window_suggest": false,
+  "zone_enabled": {
+   "room": true
+  },
+  "zone_offsets": {
+   "room": 0.5
+  }
+ },
+ "t_rm": 19.25,
+ "zones": {
+  "room": {
+   "drift": {
+    "climate.head": {
+     "counts": {
+      "cooling": 40,
+      "standby": 120
+     },
+     "offsets": {
+      "cooling": -2.8,
+      "standby": -0.4
+     }
+    }
+   },
+   "moisture_sources_kg_h": 0.3,
+   "thermal": {
+    "cop": 3.4,
+    "cop_samples": 12,
+    "fit_closed": {
+     "lam": 0.998,
+     "p": [
+      [0.01, 0.0, 0.0, 0.0, 0.0, 0.0],
+      [0.0, 0.01, 0.0, 0.0, 0.0, 0.0],
+      [0.0, 0.0, 0.01, 0.0, 0.0, 0.0],
+      [0.0, 0.0, 0.0, 0.01, 0.0, 0.0],
+      [0.0, 0.0, 0.0, 0.0, 0.01, 0.0],
+      [0.0, 0.0, 0.0, 0.0, 0.0, 0.01]
+     ],
+     "samples": 400,
+     "theta": [0.3, 0.2, 0.1, -0.1, 0.05, 0.0]
+    },
+    "fit_open": {
+     "lam": 0.998,
+     "p": [
+      [100.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+      [0.0, 100.0, 0.0, 0.0, 0.0, 0.0],
+      [0.0, 0.0, 100.0, 0.0, 0.0, 0.0],
+      [0.0, 0.0, 0.0, 100.0, 0.0, 0.0],
+      [0.0, 0.0, 0.0, 0.0, 100.0, 0.0],
+      [0.0, 0.0, 0.0, 0.0, 0.0, 100.0]
+     ],
+     "samples": 0,
+     "theta": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    },
+    "furniture_factor": 4.0,
+    "volume_m3": 31.200000000000003
+   }
+  }
+ }
+}

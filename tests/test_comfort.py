@@ -10,14 +10,14 @@ from custom_components.adaptive_comfort.core.types import (
 )
 
 
-def make_zone(zone_id="z1", temp=22.5, free_float=(), confidence=0.9, **kwargs):
+def make_zone(zone_id="z1", temp=22.5, free_float=(), free_float_trusted=True, **kwargs):
     return ZoneSnapshot(
         zone_id=zone_id,
         name=zone_id,
         n_rooms=1,
         temp=temp,
         free_float=tuple(free_float),
-        confidence=confidence,
+        free_float_trusted=free_float_trusted,
         **kwargs,
     )
 
@@ -224,7 +224,9 @@ def test_emergency_override_beats_dwell():
     state = ControllerState()
     state.mode = MODE_COOL
     state.mode_since = now - 3600.0
-    state.override_since = now - 2000.0  # sustained > 30 min
+    # z1 has been eligible for heat for > 30 min (timer scoped to zone + direction).
+    state.override_zone, state.override_mode = "z1", MODE_HEAT
+    state.override_since = now - 2000.0
     zone = make_zone(temp=18.0, occupied=True, free_float=[18.0] * 24)
     snap = make_snapshot([zone], now=now)
     decision = comfort.dominant_mode(snap, state, {"z1": (21.8, 23.2)})
@@ -234,7 +236,7 @@ def test_emergency_override_beats_dwell():
 
 def test_fallback_no_model_hot_room_in_summer():
     # Cold start: no fitted model — seasonal fallback cools a hot summer room.
-    zone = make_zone(temp=25.5, confidence=0.0, free_float=())
+    zone = make_zone(temp=25.5, free_float_trusted=False, free_float=())
     snap = make_snapshot([zone], t_rm=23.5)
     state = ControllerState()
     decision = comfort.dominant_mode(snap, state, {"z1": (21.8, 23.2)})
@@ -244,7 +246,7 @@ def test_fallback_no_model_hot_room_in_summer():
 
 def test_fallback_does_not_fight_season_on_small_error():
     # Mild winter, room slightly warm: stay off rather than cool.
-    zone = make_zone(temp=23.5, confidence=0.0, free_float=())
+    zone = make_zone(temp=23.5, free_float_trusted=False, free_float=())
     snap = make_snapshot([zone], t_rm=12.0)
     state = ControllerState()
     decision = comfort.dominant_mode(snap, state, {"z1": (21.8, 23.2)})
@@ -254,7 +256,7 @@ def test_fallback_does_not_fight_season_on_small_error():
 def test_winter_cold_start_does_not_cool_on_persistence():
     """Regression: flat temp persistence must not command cool in winter."""
     # 0.4 K over band x 8 h = 3.2 K.h would cross MODE_DEADBAND if treated as model.
-    zone = make_zone(temp=23.6, confidence=0.0, free_float=())
+    zone = make_zone(temp=23.6, free_float_trusted=False, free_float=())
     snap = make_snapshot([zone], t_rm=9.0)
     state = ControllerState()
     decision = comfort.dominant_mode(snap, state, {"z1": (21.8, 23.2)})
@@ -265,7 +267,7 @@ def test_winter_cold_start_does_not_cool_on_persistence():
 def test_seasonal_guard_demotes_latched_cool_in_winter():
     """Exit hysteresis must not re-promote cool after seasonal demotion."""
     # Room in band now; forecast-only warm free-float would hold via EXIT otherwise.
-    zone = make_zone(temp=22.0, free_float=[24.5] * 24, confidence=0.9)
+    zone = make_zone(temp=22.0, free_float=[24.5] * 24, free_float_trusted=True)
     snap = make_snapshot([zone], t_rm=10.0)
     state = ControllerState(mode=MODE_COOL, mode_since=0.0)
     decision = comfort.dominant_mode(snap, state, {"z1": (21.8, 23.2)})
@@ -275,7 +277,7 @@ def test_seasonal_guard_demotes_latched_cool_in_winter():
 def test_fallback_uses_aux_bathroom_sensor():
     # Zone sensors missing entirely; the bathroom sensor alone shows the
     # house is far too cold, so cold-start arbitration heats.
-    zone = make_zone(temp=None, confidence=0.0, free_float=())
+    zone = make_zone(temp=None, free_float_trusted=False, free_float=())
     snap = make_snapshot([zone], t_rm=12.0, aux=((17.0, 0.25),))
     state = ControllerState()
     decision = comfort.dominant_mode(snap, state, {"z1": (21.8, 23.2)})
@@ -340,7 +342,7 @@ def test_cooling_overshoot_does_not_elect_heat_in_summer():
         is_on=True,
         occupied=True,
         head_mode=MODE_COOL,
-        confidence=0.9,
+        free_float_trusted=True,
     )
     snap = make_snapshot([zone], t_rm=23.5)
     state = ControllerState(mode=MODE_COOL, mode_since=0.0)
@@ -356,7 +358,7 @@ def test_hot_on_zone_keeps_cool_mode():
         free_float=[27.0] * 24,
         is_on=True,
         occupied=True,
-        confidence=0.9,
+        free_float_trusted=True,
     )
     snap = make_snapshot([zone])
     state = ControllerState(mode=MODE_COOL, mode_since=0.0)
@@ -397,8 +399,8 @@ def test_seasonal_guard_does_not_silence_hot_room():
     assert decision.mode == MODE_COOL
 
 
-def test_low_confidence_uses_temp_persistence():
-    zone = make_zone(temp=27.0, free_float=(), confidence=0.0, is_on=True)
+def test_untrusted_forecast_uses_temp_persistence():
+    zone = make_zone(temp=27.0, free_float=(), free_float_trusted=False, is_on=True)
     warm, _cold = comfort.demand_integrals([zone], {"z1": (21.8, 23.2)})
     assert abs(warm - 8 * (27.0 - 23.2)) < 1e-9
 
@@ -458,5 +460,5 @@ def test_skip_manufactured_leftover_positive_depth_without_session():
     state = ControllerState()
     state.mode = MODE_COOL
     state.zone_head_depth_k["west"] = 1.5
-    assert comfort._skip_manufactured(zone, cold=True, state=state, now_ts=1_000_000.0)
-    assert not comfort._skip_manufactured(zone, cold=False, state=state, now_ts=1_000_000.0)
+    assert comfort.excursion_manufactured(zone, cold=True, state=state, now_ts=1_000_000.0)
+    assert not comfort.excursion_manufactured(zone, cold=False, state=state, now_ts=1_000_000.0)

@@ -67,7 +67,7 @@ def test_cold_start_summer_day_controls_decently():
                 temp=obs["temps"][room.name],
                 occupied=None,
                 is_on=active[room.name] is not None,
-                confidence=0.0,  # cold start: no fitted model
+                free_float_trusted=False,  # cold start: no fitted model
                 free_float=(),
             )
             for room in rooms
@@ -152,7 +152,7 @@ def test_cold_start_winter_night_heats():
                     n_rooms=1,
                     temp=obs["temps"]["bed"],
                     is_on=active is not None,
-                    confidence=0.0,
+                    free_float_trusted=False,
                     free_float=(),
                 )
             ],

@@ -175,6 +175,18 @@
     }
   },
   "entity": {
+    "select": {
+      "predictive_control": {
+        "name": "Limite de controlo preditivo",
+        "state": {
+          "shadow": "Apenas simulação",
+          "stop_hold": "Paragem e manutenção",
+          "start_timing": "Momento de arranque",
+          "coordination": "Coordenação entre divisões",
+          "efficiency_timing": "Otimização de eficiência"
+        }
+      }
+    },
     "climate": {
       "house_climate": {
         "state_attributes": {
@@ -228,6 +240,26 @@
         }
       },
       "compressor_starts_per_hour": { "name": "Arranques do compressor por hora" },
+      "equipment_assessment": {
+        "name": "Avaliação do equipamento",
+        "state": {
+          "insufficient_evidence": "Evidência insuficiente",
+          "no_detected_change": "Sem alteração detetada",
+          "measurement_suspect": "Medição suspeita",
+          "room_response_change": "Resposta da divisão alterada",
+          "system_review": "Revisão do sistema"
+        }
+      },
+      "timer_advice": {
+        "name": "Conselho de temporizadores",
+        "state": {
+          "none": "Nenhum",
+          "min_on_costly": "Tempo mínimo ligado penaliza",
+          "min_off_costly": "Tempo mínimo desligado penaliza",
+          "low_output_sufficient": "Baixa potência suficiente",
+          "uncertain": "Incerto"
+        }
+      },
       "zone_temperature": { "name": "Temperatura (corrigida)" },
       "predicted_60m": { "name": "Temperatura prevista +60 min" },
       "predictor_error": { "name": "Erro do previsor (MAE, 30 min)" },
@@ -279,6 +311,7 @@
       "park_extraction": { "name": "Extração em park" }
     },
     "binary_sensor": {
+      "equipment_alert": { "name": "Alerta do equipamento" },
       "shedding_active": { "name": "Limitação de potência ativa" },
       "house_occupied": { "name": "Casa ocupada" },
       "conditioning_active": { "name": "Climatização" },

@@ -1,4 +1,4 @@
-"""Power pipeline: load composition, baseline, event deltas, shedding math.
+"""Power pipeline: acquisition, qualified electrical evidence, baseline, shedding.
 
 The house only has a meter-side (grid) power sensor. The AC draw is
 inferred by combining a time-of-day baseline (learned while all heads
@@ -6,18 +6,32 @@ are off) with robust step deltas measured when heads switch. An optional
 battery sensor is signed: discharge adds to house load (AC on battery
 stays visible); charge subtracts (charging is not AC). Do not also list
 the battery entity as a known load — that double-subtracts.
+
+Compression has one definition (``above_compression_floor``) and one
+debounce (``ElectricalTracker``). Plant, start counting and park duty all
+read the same ``ElectricalEvidence`` record; shedding keeps its own
+conservative best-effort inputs and never waits on qualification.
 """
 
 from __future__ import annotations
 
+import math
 from collections import deque
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
+from enum import StrEnum
 from statistics import median
 
+from .numeric import finite_float
+from .source import Observation, Quality
+from .types import STATE_COOLING, STATE_HEATING, STATE_STANDBY
+
 BASELINE_SLOTS = 48  # 30-minute time-of-day slots
-EVENT_PRE_S = (-240.0, -15.0)
-EVENT_POST_S = (60.0, 240.0)
 MIN_PLAUSIBLE_STEP_W = 60.0
 MAX_PLAUSIBLE_STEP_W = 4000.0
+
+
+OUTDOOR_BANDS = ("mild", "warm", "hot")  # below 25 °C, below 30 °C, above
 
 
 def outdoor_band(t_out: float | None) -> str | None:
@@ -30,289 +44,13 @@ def outdoor_band(t_out: float | None) -> str | None:
     if t_out is None:
         return None
     if t_out < 25.0:
-        return "mild"
+        return OUTDOOR_BANDS[0]
     if t_out < 30.0:
-        return "warm"
-    return "hot"
+        return OUTDOOR_BANDS[1]
+    return OUTDOOR_BANDS[2]
 
 
-def cop_heads_key(mode: str, n_heads: int) -> str:
-    """Persist/lookup key for head-count COP: '{cool|heat}|{n}'."""
-    return f"{mode}|{int(n_heads)}"
-
-
-def cop_banded_key(mode: str, n_heads: int, band: str) -> str:
-    """Persist/lookup key for banded COP: '{cool|heat}|{n}|{mild|warm|hot}'."""
-    return f"{mode}|{int(n_heads)}|{band}"
-
-
-def cop_state_key(mode: str, state: str) -> str:
-    """Persist/lookup key for control-state COP: '{cool|heat}|{conditioning|park|mixed}'."""
-    return f"{mode}|{state}"
-
-
-def cop_depth_key(mode: str, depth_k: float) -> str:
-    """Persist/lookup key for depth-binned COP: '{cool|heat}|{±0.5}'."""
-    stepped = round(float(depth_k) * 2.0) / 2.0
-    return f"{mode}|{stepped:+.1f}"
-
-
-def cop_sample_mode(
-    controller_mode: str,
-    *,
-    any_heating: bool,
-    any_cooling: bool,
-) -> str | None:
-    """Ledger mode for a house COP sample, or None to skip filing.
-
-    Snapshot hints filter by controller heat/cool. Samples must use that same
-    key — but only when at least one active head reports the matching
-    action, so a lagged ``hvac_action`` during a mode change cannot file
-    cool-physics watts under ``heat|…`` (or the reverse). Disagree → skip.
-    """
-    if controller_mode == "heat" and any_heating:
-        return "heat"
-    if controller_mode == "cool" and any_cooling:
-        return "cool"
-    return None
-
-
-def migrate_cop_table_keys(table: dict, *, kind: str) -> dict[str, tuple[float, int]]:
-    """Rewrite schema-2 (unprefixed) COP keys into mode-prefixed form.
-
-    Pre-split field data is cooling-dominated; unprefixed keys land under
-    ``cool|…``. Already-prefixed keys pass through. ``kind`` is
-    ``heads`` | ``banded`` | ``state``.
-    """
-    out: dict[str, tuple[float, int]] = {}
-    for raw_key, value in table.items():
-        try:
-            cop, n = float(value[0]), int(value[1])
-        except (TypeError, ValueError, IndexError):
-            continue
-        key = str(raw_key)
-        if key.startswith("cool|") or key.startswith("heat|"):
-            out[key] = (cop, n)
-            continue
-        if kind == "heads":
-            try:
-                out[cop_heads_key("cool", int(key))] = (cop, n)
-            except (TypeError, ValueError):
-                continue
-        elif kind == "banded":
-            # "{n}|{band}"
-            if "|" not in key:
-                continue
-            heads, _, band = key.partition("|")
-            try:
-                out[cop_banded_key("cool", int(heads), band)] = (cop, n)
-            except (TypeError, ValueError):
-                continue
-        elif kind == "state":
-            out[cop_state_key("cool", key)] = (cop, n)
-    return out
-
-
-def cop_by_head_count(
-    table: dict[str, tuple[float, int]], mode: str, min_samples: int
-) -> dict[int, float]:
-    """Sample-gated head-count COP map for one HVAC mode."""
-    prefix = f"{mode}|"
-    out: dict[int, float] = {}
-    for key, (cop, count) in table.items():
-        if count < min_samples or not key.startswith(prefix):
-            continue
-        rest = key[len(prefix) :]
-        if "|" in rest:
-            continue  # banded / other
-        try:
-            out[int(rest)] = cop
-        except ValueError:
-            continue
-    return out
-
-
-def cop_by_band(
-    table: dict[str, tuple[float, int]], mode: str, min_samples: int
-) -> dict[str, float]:
-    """Sample-gated outdoor-band COP (mean across head counts) for one mode."""
-    totals: dict[str, list[float]] = {}
-    prefix = f"{mode}|"
-    for key, (cop, count) in table.items():
-        if not key.startswith(prefix):
-            continue
-        parts = key.split("|")
-        if len(parts) != 3:
-            continue
-        band = parts[2]
-        acc = totals.setdefault(band, [0.0, 0])
-        acc[0] += cop * count
-        acc[1] += count
-    return {band: acc[0] / acc[1] for band, acc in totals.items() if acc[1] >= min_samples}
-
-
-def cop_by_depth(
-    table: dict[str, tuple[float, int]],
-    mode: str,
-    min_samples: int,
-) -> dict[float, float]:
-    """Sample-gated COP by signed depth bin for one mode."""
-    prefix = f"{mode}|"
-    out: dict[float, float] = {}
-    for key, (cop, count) in table.items():
-        if count < min_samples or not key.startswith(prefix):
-            continue
-        rest = key[len(prefix) :]
-        if "|" in rest:
-            continue
-        try:
-            out[float(rest)] = cop
-        except ValueError:
-            continue
-    return out
-
-
-def cop_by_head_count_banded(
-    table: dict[str, tuple[float, int]],
-    mode: str,
-    band: str,
-    min_samples: int,
-) -> dict[int, float]:
-    """Sample-gated head-count COP for one mode and outdoor band."""
-    prefix = f"{mode}|"
-    suffix = f"|{band}"
-    out: dict[int, float] = {}
-    for key, (cop, count) in table.items():
-        if count < min_samples or not key.startswith(prefix) or not key.endswith(suffix):
-            continue
-        rest = key[len(prefix) : len(key) - len(suffix)]
-        try:
-            out[int(rest)] = cop
-        except ValueError:
-            continue
-    return out
-
-
-COMPRESSION_FLOOR_W = 75.0  # default = fan_floor_w(1); callers pass live floor
-START_DEBOUNCE_S = 180.0  # power must stay below the floor this long to arm
-START_WINDOW_S = 24.0 * 3600.0
-
-
-class StartCounter:
-    """Counts compressor starts from the electrical record.
-
-    A start is a rising edge of (ac_power > floor) after the draw has been
-    below the floor for at least START_DEBOUNCE_S — brief dips from modulation
-    do not re-arm. Pass the same fan_floor_w(open_heads) used for park gating
-    so multi-head fan-type parks are not counted as compression restarts. Events carry
-    the control-state key so inner-loop (park hysteresis) restarts are
-    separable from outer-loop (controller cycling) restarts.
-    """
-
-    def __init__(self) -> None:
-        self.events: list[tuple[float, str]] = []  # (ts, state_key)
-        self._above = False
-        self._below_since: float | None = None
-
-    def update(
-        self,
-        now: float,
-        ac_w: float | None,
-        state_key: str | None,
-        floor_w: float | None = None,
-    ) -> bool:
-        if ac_w is None:
-            return False
-        floor = COMPRESSION_FLOOR_W if floor_w is None else floor_w
-        started = False
-        if ac_w > floor:
-            armed = self._below_since is not None and now - self._below_since >= START_DEBOUNCE_S
-            if not self._above and (armed or not self.events):
-                self.events.append((now, state_key or "unknown"))
-                started = True
-            self._above = True
-            self._below_since = None
-        else:
-            if self._above or self._below_since is None:
-                self._below_since = now
-            self._above = False
-        cutoff = now - 2 * START_WINDOW_S
-        while self.events and self.events[0][0] < cutoff:
-            self.events.pop(0)
-        return started
-
-    def per_hour(self, now: float, window_s: float = START_WINDOW_S) -> float:
-        n = sum(1 for ts, _ in self.events if ts >= now - window_s)
-        return n / (window_s / 3600.0)
-
-    def current_run_started_at(self) -> float | None:
-        """Start timestamp of the compressor run in progress (None if idle).
-
-        The plant-level minimum-run-time policy needs "how long has the
-        compressor been continuously above the floor", not per-zone
-        `zone_since`: this is that answer straight from the electrical edge
-        detector, no separate bookkeeping required (the last recorded start
-        event *is* the current run's start while `_above` holds).
-        """
-        if not self._above or not self.events:
-            return None
-        return self.events[-1][0]
-
-    def by_state(self, now: float, window_s: float = START_WINDOW_S) -> dict[str, int]:
-        out: dict[str, int] = {}
-        for ts, key in self.events:
-            if ts >= now - window_s:
-                out[key] = out.get(key, 0) + 1
-        return out
-
-    def to_dict(self) -> dict:
-        return {
-            "events": [[ts, key] for ts, key in self.events[-500:]],
-            "above": self._above,
-            "below_since": self._below_since,
-        }
-
-    @classmethod
-    def from_dict(cls, data: dict) -> StartCounter:
-        c = cls()
-        for item in data.get("events", []):
-            try:
-                c.events.append((float(item[0]), str(item[1])))
-            except (TypeError, ValueError, IndexError):
-                continue
-        # Restore edge state so a restart mid-run does not recount the same start.
-        if "above" in data:
-            c._above = bool(data["above"])
-        elif c.events:
-            c._above = True
-        if data.get("below_since") is not None:
-            try:
-                c._below_since = float(data["below_since"])
-            except (TypeError, ValueError):
-                c._below_since = None
-        return c
-
-
-def control_state_key(any_conditioning: bool, any_parked: bool) -> str | None:
-    """House-wide control-state label for COP bookkeeping.
-
-    ``any_conditioning`` = any active head at depth_k ≤ 0 (chase / zero hold).
-    ``any_parked`` = any active head at depth_k > 0 (hysteresis hold).
-    """
-    if any_conditioning and any_parked:
-        return "mixed"
-    if any_conditioning:
-        return "conditioning"
-    if any_parked:
-        return "park"
-    return None
-
-
-def zone_depth_is_park(depth_k: float | None, *, parked_fallback: bool = False) -> bool:
-    """True when signed head depth is a positive hysteresis hold."""
-    if depth_k is not None:
-        return float(depth_k) > 0.0
-    return parked_fallback
+# -- load composition -------------------------------------------------------------
 
 
 def battery_discharge_w(
@@ -325,24 +63,346 @@ def battery_discharge_w(
     return p_battery if battery_positive_discharging else -p_battery
 
 
-def compose_load(
-    p_grid: float,
-    p_battery: float | None = None,
-    battery_positive_discharging: bool = True,
-    known_loads: list[float] | None = None,
+def signed_load_w(
+    p_grid: float, discharge_w: float = 0.0, known_loads: Iterable[float] = ()
 ) -> float:
-    """Total house load attributable to unmonitored devices (incl. the AC).
+    """Grid + battery discharge - known loads, unclamped (negative = accounting error)."""
+    return p_grid + discharge_w - sum(known_loads)
 
-    Discharge (positive) is added so AC-on-battery remains in ``p_load``.
-    Charge (negative discharge) is subtracted — charging is not AC. The
-    battery entity must not also appear in ``known_loads``.
+
+# -- compression evidence -----------------------------------------------------------
+
+COMPRESSION_FLOOR_W = 75.0  # default = fan_floor_w(1); callers pass the live floor
+# A rise must hold this long to start a run; park duty samples need the same settle.
+COMPRESSION_SETTLE_S = 60.0
+# A run ends only after this long continuously below the floor. It is also the
+# longest gap across which a run state may be carried without observation.
+START_DEBOUNCE_S = 180.0
+START_WINDOW_S = 24.0 * 3600.0
+# Electrical samples further apart than this cannot be integrated as one segment.
+MAX_SAMPLE_GAP_S = 180.0
+# Battery / known-load change between samples that makes composition depend on
+# meter report skew (a step lands in one meter before the other). Samples stay
+# quarantined this long after the step so a late grid report cannot pass as AC.
+ACCOUNTING_STEP_W = 150.0
+ACCOUNTING_SETTLE_S = 60.0
+# Load below the learned baseline by more than this is an accounting error.
+NEGATIVE_RESIDUAL_TOL_W = 150.0
+P_AC_MAX_PLAUSIBLE_W = 6000.0
+
+
+def above_compression_floor(p_ac_w: float, floor_w: float) -> bool:
+    """The one compression edge (inclusive), shared by plant, starts and park."""
+    return p_ac_w >= floor_w
+
+
+@dataclass(frozen=True)
+class HeadActivity:
+    """One zone's heads on this tick, shared by the electrical and COP paths."""
+
+    zone_id: str
+    n_heads: int
+    action: str  # STATE_COOLING | STATE_HEATING | STATE_FAN_ONLY | STATE_STANDBY
+    off_for_s: float | None = None  # seconds in standby; None while any head runs
+    depth_k: float | None = None  # signed commanded depth (None when not commanded)
+    parked: bool = False
+
+    @property
+    def conditioning(self) -> bool:
+        return self.action in (STATE_COOLING, STATE_HEATING)
+
+    @property
+    def drawing(self) -> bool:
+        """Fans (and possibly compression) draw power for these heads."""
+        return self.action != STATE_STANDBY or self.parked
+
+
+def drawing_heads(activities: Iterable[HeadActivity]) -> int:
+    """Head count behind the fan floor: running, fan-only and parked heads."""
+    return sum(a.n_heads for a in activities if a.drawing)
+
+
+class EvidenceIssue(StrEnum):
+    """Why a sample cannot stand as AC electrical evidence."""
+
+    NO_GRID = "no_grid"
+    GRID_STALE = "grid_stale"
+    BATTERY_UNAVAILABLE = "battery_unavailable"
+    KNOWN_LOAD_UNAVAILABLE = "known_load_unavailable"
+    ACCOUNTING_STEP = "accounting_step"
+    BASELINE_UNLEARNED = "baseline_unlearned"
+    NEGATIVE_RESIDUAL = "negative_residual"
+    IMPLAUSIBLE = "implausible"
+
+
+# Issues that make the composed load itself untrustworthy (not just the residual).
+ACCOUNTING_ISSUES = frozenset(
+    {
+        EvidenceIssue.NO_GRID,
+        EvidenceIssue.GRID_STALE,
+        EvidenceIssue.BATTERY_UNAVAILABLE,
+        EvidenceIssue.KNOWN_LOAD_UNAVAILABLE,
+        EvidenceIssue.ACCOUNTING_STEP,
+    }
+)
+
+
+@dataclass(frozen=True)
+class PowerSample:
+    """One electrical observation, built from qualified meter readings (W)."""
+
+    ts: float
+    grid: Observation
+    battery: Observation | None = None  # None = no battery configured
+    battery_positive_discharging: bool = True
+    known: tuple[Observation, ...] = ()  # one per configured known load
+    baseline_w: float | None = None  # learned slot only, never a cross-slot median
+    floor_w: float = COMPRESSION_FLOOR_W
+    conditioning: bool = False  # some head reports heating or cooling
+
+    @property
+    def discharge_w(self) -> float | None:
+        """Signed battery term (+ discharge / - charge); None while unreadable."""
+        if self.battery is None:
+            return 0.0
+        if self.battery.value is None:
+            return None
+        return battery_discharge_w(self.battery.value, self.battery_positive_discharging)
+
+    @property
+    def accounting(self) -> tuple[float | None, ...]:
+        return (self.discharge_w, *(obs.value for obs in self.known))
+
+    @property
+    def load_w(self) -> float | None:
+        """Signed composed load from every readable term; None without a grid value."""
+        if self.grid.value is None:
+            return None
+        known = (obs.value for obs in self.known if obs.value is not None)
+        return signed_load_w(self.grid.value, self.discharge_w or 0.0, known)
+
+
+@dataclass(frozen=True)
+class ElectricalEvidence:
+    """One quality-qualified, debounced compression record (plant, starts, park)."""
+
+    ts: float
+    floor_w: float = COMPRESSION_FLOOR_W
+    p_ac_w: float | None = None  # qualified AC residual; None while any issue holds
+    residual_w: float | None = None  # raw signed load - learned baseline (diagnostic)
+    load_w: float | None = None  # composed load (>= 0) only while accounting is clean
+    issues: tuple[EvidenceIssue, ...] = ()
+    # Debounced run state. None until the phase is known: a run held the
+    # settle, or a stop held the debounce (after start-up or a hidden gap).
+    compressing: bool | None = None
+    run_since: float | None = None  # first above-floor sample of the current run
+    start_observed: bool = False  # the run began after a settled stop we saw
+    settled_above: bool | None = None  # this sample's side, held >= COMPRESSION_SETTLE_S
+
+    @property
+    def qualified(self) -> bool:
+        return self.p_ac_w is not None
+
+
+def _accounting_stepped(before: tuple[float | None, ...], after: tuple[float | None, ...]) -> bool:
+    if len(before) != len(after):
+        return True
+    return any(
+        a is not None and b is not None and abs(a - b) >= ACCOUNTING_STEP_W
+        for a, b in zip(before, after, strict=True)
+    )
+
+
+def qualify_sample(
+    sample: PowerSample, previous: PowerSample | None
+) -> tuple[float | None, tuple[EvidenceIssue, ...]]:
+    """Raw signed AC residual and every reason it cannot stand as evidence.
+
+    The grid must be a fresh report (a silent meter is dead, not steady).
+    Battery and known loads only need a readable value: change-only plugs
+    and an idle battery legitimately go quiet, but a step in either between
+    samples depends on meter report skew.
     """
-    load = p_grid
-    if p_battery is not None:
-        load += battery_discharge_w(p_battery, battery_positive_discharging)
-    for p in known_loads or []:
-        load -= p
-    return max(0.0, load)
+    load = sample.load_w
+    if load is None:
+        return None, (EvidenceIssue.NO_GRID,)
+    issues: list[EvidenceIssue] = []
+    if sample.grid.quality is not Quality.OK:
+        issues.append(EvidenceIssue.GRID_STALE)
+    if sample.discharge_w is None:
+        issues.append(EvidenceIssue.BATTERY_UNAVAILABLE)
+    if any(obs.value is None for obs in sample.known):
+        issues.append(EvidenceIssue.KNOWN_LOAD_UNAVAILABLE)
+    if previous is not None and _accounting_stepped(previous.accounting, sample.accounting):
+        issues.append(EvidenceIssue.ACCOUNTING_STEP)
+    if sample.baseline_w is None:
+        issues.append(EvidenceIssue.BASELINE_UNLEARNED)
+        return None, tuple(issues)
+    residual = load - sample.baseline_w
+    if residual < -NEGATIVE_RESIDUAL_TOL_W:
+        issues.append(EvidenceIssue.NEGATIVE_RESIDUAL)
+    elif residual > P_AC_MAX_PLAUSIBLE_W:
+        issues.append(EvidenceIssue.IMPLAUSIBLE)
+    return residual, tuple(issues)
+
+
+class ElectricalTracker:
+    """The one compression debounce, fed only by qualified evidence.
+
+    A run starts once the qualified draw holds at/above the floor for
+    ``COMPRESSION_SETTLE_S`` (backdated to its first such sample) while some
+    head is conditioning, and ends after ``START_DEBOUNCE_S`` continuously
+    below — inverter dips do not end it. A start counts as observed only after
+    a settled stop, so a restart, a clock step or a gap that hides the phase
+    never recounts a run. Unqualified samples hold the state for at most
+    ``START_DEBOUNCE_S``; then it becomes unknown. An accounting step keeps
+    samples unqualified for ``ACCOUNTING_SETTLE_S`` whichever meter reports
+    it first.
+    """
+
+    def __init__(self) -> None:
+        self._above: bool | None = None
+        self._side_since = 0.0
+        self._run_since: float | None = None
+        self._run_observed = False
+        self._armed = False
+        self._last_qualified_ts: float | None = None
+        self._accounting_until = 0.0
+        self._previous: PowerSample | None = None
+        self.latest = ElectricalEvidence(ts=0.0)
+
+    def observe(self, sample: PowerSample) -> ElectricalEvidence:
+        """Qualify one sample and advance the debounce; a repeated timestamp is a no-op."""
+        previous = self._previous
+        if previous is not None and sample.ts == previous.ts:
+            return self.latest
+        if previous is not None and sample.ts < previous.ts:
+            self._forget()
+            previous = None
+        self._previous = sample
+        last = self._last_qualified_ts
+        if last is not None and sample.ts - last > START_DEBOUNCE_S:
+            self._forget()
+        residual, issues = qualify_sample(sample, previous)
+        if EvidenceIssue.ACCOUNTING_STEP in issues:
+            self._accounting_until = sample.ts + ACCOUNTING_SETTLE_S
+        elif sample.ts < self._accounting_until:
+            issues = (*issues, EvidenceIssue.ACCOUNTING_STEP)
+        p_ac = None if issues or residual is None else max(0.0, residual)
+        load = None if ACCOUNTING_ISSUES.intersection(issues) else sample.load_w
+        if p_ac is not None:
+            above = above_compression_floor(p_ac, sample.floor_w) and sample.conditioning
+            self._advance(sample.ts, above)
+            self._last_qualified_ts = sample.ts
+        held = sample.ts - self._side_since
+        running = self._run_since is not None
+        self.latest = ElectricalEvidence(
+            ts=sample.ts,
+            floor_w=sample.floor_w,
+            p_ac_w=p_ac,
+            residual_w=residual,
+            load_w=None if load is None else max(0.0, load),
+            issues=issues,
+            compressing=True if running else (False if self._armed else None),
+            run_since=self._run_since,
+            start_observed=running and self._run_observed,
+            settled_above=(
+                self._above if p_ac is not None and held >= COMPRESSION_SETTLE_S else None
+            ),
+        )
+        return self.latest
+
+    def _advance(self, ts: float, above: bool) -> None:
+        if above != self._above:
+            self._above, self._side_since = above, ts
+        held = ts - self._side_since
+        if above and self._run_since is None and held >= COMPRESSION_SETTLE_S:
+            self._run_since, self._run_observed, self._armed = self._side_since, self._armed, False
+        elif not above and held >= START_DEBOUNCE_S:
+            self._run_since, self._armed = None, True
+
+    def _forget(self) -> None:
+        """Phase hidden: neither a run in progress nor a settled stop is known."""
+        self._above, self._run_since, self._run_observed, self._armed = None, None, False, False
+        self._last_qualified_ts = None
+        self._accounting_until = 0.0
+
+    def to_dict(self) -> dict:
+        return {
+            "above": self._above,
+            "side_since": self._side_since,
+            "run_since": self._run_since,
+            "run_observed": self._run_observed,
+            "armed": self._armed,
+            "last_qualified_ts": self._last_qualified_ts,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping) -> ElectricalTracker:
+        """Restore the edge state; anything inconsistent restores as unknown."""
+        tracker = cls()
+        above = data.get("above")
+        side_since = finite_float(data.get("side_since"))
+        last = finite_float(data.get("last_qualified_ts"))
+        run_since = finite_float(data.get("run_since"))
+        if not isinstance(above, bool) or side_since is None or last is None:
+            return tracker
+        if side_since > last or (run_since is not None and run_since > last):
+            return tracker
+        tracker._above, tracker._side_since, tracker._last_qualified_ts = above, side_since, last
+        tracker._run_since = run_since
+        tracker._run_observed = run_since is not None and data.get("run_observed") is True
+        tracker._armed = data.get("armed") is True
+        return tracker
+
+
+class StartCounter:
+    """Compressor starts read from the shared electrical evidence (no own detector).
+
+    A start is a run whose rising edge followed a settled stop. Events carry
+    the control-state key so inner-loop (park hysteresis) restarts are
+    separable from outer-loop (controller cycling) restarts.
+    """
+
+    def __init__(self) -> None:
+        self.events: list[tuple[float, str]] = []  # (run start ts, state_key)
+
+    def record(self, evidence: ElectricalEvidence, state_key: str | None) -> bool:
+        """Count the evidence's run once; replaying the same run is a no-op."""
+        run = evidence.run_since
+        if run is None or not (evidence.compressing and evidence.start_observed):
+            return False
+        if self.events and self.events[-1][0] >= run:
+            return False
+        self.events.append((run, state_key or "unknown"))
+        cutoff = evidence.ts - 2 * START_WINDOW_S
+        self.events = [event for event in self.events if event[0] >= cutoff]
+        return True
+
+    def per_hour(self, now: float, window_s: float = START_WINDOW_S) -> float:
+        n = sum(1 for ts, _ in self.events if ts >= now - window_s)
+        return n / (window_s / 3600.0)
+
+    def by_state(self, now: float, window_s: float = START_WINDOW_S) -> dict[str, int]:
+        out: dict[str, int] = {}
+        for ts, key in self.events:
+            if ts >= now - window_s:
+                out[key] = out.get(key, 0) + 1
+        return out
+
+    def to_dict(self) -> dict:
+        return {"events": [[ts, key] for ts, key in self.events[-500:]]}
+
+    @classmethod
+    def from_dict(cls, data: Mapping) -> StartCounter:
+        counter = cls()
+        for item in data.get("events", []):
+            pair = isinstance(item, (list, tuple)) and len(item) == 2
+            ts = finite_float(item[0]) if pair else None
+            if ts is not None:
+                counter.events.append((ts, str(item[1])))
+        counter.events.sort()
+        return counter
 
 
 ENERGY_MERGE_MAX = "max"
@@ -353,29 +413,49 @@ class EnergyMerge:
     """House Wh from optional consumption counters. Never a 60 s wattmeter.
 
     ``max``: each head duplicates outdoor energy (this WF-RAC). ``sum``:
-    heads partition real kWh. Ignore NaN/negative; a downward reset is a
-    new origin (add 0).
+    heads partition real kWh. Non-finite / negative readings are ignored. A
+    downward step is an unresolved reset until the next reading: back at or
+    above the pre-drop total it was a glitch (count from the old total);
+    continuing from the low value confirms a new origin (count from there).
     """
 
     def __init__(self, mode: str = ENERGY_MERGE_MAX) -> None:
         self.mode = mode if mode in (ENERGY_MERGE_MAX, ENERGY_MERGE_SUM) else ENERGY_MERGE_MAX
         self.last_wh: dict[str, float] = {}
+        self.pending_reset_wh: dict[str, float] = {}
         self.house_wh: float = 0.0
 
-    def update(self, readings_wh: dict[str, float | None]) -> float:
-        """Integrate one sample. Returns Wh added this call (0 if none)."""
-        positives: list[float] = []
-        for eid, raw in readings_wh.items():
-            if raw is None or raw != raw or raw < 0.0:
-                continue
-            prev = self.last_wh.get(eid)
+    @property
+    def unresolved_reset(self) -> bool:
+        return bool(self.pending_reset_wh)
+
+    def _advance(self, eid: str, raw: float) -> float | None:
+        prev = self.last_wh.get(eid)
+        if prev is None or raw >= prev:
+            self.pending_reset_wh.pop(eid, None)
             self.last_wh[eid] = raw
-            if prev is None or raw < prev:
-                continue
-            positives.append(raw - prev)
-        if not positives:
+            return None if prev is None else raw - prev
+        low = self.pending_reset_wh.get(eid)
+        if low is None or raw < low:
+            self.pending_reset_wh[eid] = raw
+            return None
+        del self.pending_reset_wh[eid]
+        self.last_wh[eid] = raw
+        return raw - low
+
+    def update(self, readings_wh: Mapping[str, float | None]) -> float:
+        """Integrate one sample. Returns Wh added this call (0 if none)."""
+        deltas = [
+            delta
+            for eid, raw in readings_wh.items()
+            if raw is not None
+            and math.isfinite(raw)
+            and raw >= 0.0
+            and (delta := self._advance(eid, raw)) is not None
+        ]
+        if not deltas:
             return 0.0
-        delta = max(positives) if self.mode == ENERGY_MERGE_MAX else sum(positives)
+        delta = max(deltas) if self.mode == ENERGY_MERGE_MAX else sum(deltas)
         self.house_wh += delta
         return delta
 
@@ -383,23 +463,22 @@ class EnergyMerge:
         return {
             "mode": self.mode,
             "last_wh": dict(self.last_wh),
+            "pending_reset_wh": dict(self.pending_reset_wh),
             "house_wh": self.house_wh,
         }
 
     @classmethod
-    def from_dict(cls, data: dict, *, mode: str | None = None) -> EnergyMerge:
+    def from_dict(cls, data: Mapping, *, mode: str | None = None) -> EnergyMerge:
         merge = cls(mode=str(mode or data.get("mode") or ENERGY_MERGE_MAX))
-        try:
-            merge.house_wh = float(data.get("house_wh") or 0.0)
-        except (TypeError, ValueError):
-            merge.house_wh = 0.0
-        last = data.get("last_wh") or {}
-        if isinstance(last, dict):
-            for key, value in last.items():
-                try:
-                    merge.last_wh[str(key)] = float(value)
-                except (TypeError, ValueError):
-                    continue
+        merge.house_wh = finite_float(data.get("house_wh")) or 0.0
+        for attr in ("last_wh", "pending_reset_wh"):
+            raw = data.get(attr)
+            if not isinstance(raw, Mapping):
+                continue
+            store = getattr(merge, attr)
+            for key, value in raw.items():
+                if (wh := finite_float(value)) is not None and wh >= 0.0:
+                    store[str(key)] = wh
         return merge
 
 
@@ -556,12 +635,50 @@ def allocate_power(
     return {z: p_ac_w * w / total for z, w in weights.items()}
 
 
+class IntervalEnergy:
+    """Mean qualified power over one matched interval (step hold between samples).
+
+    Each sample's watts are held over (previous sample, sample]. One
+    unqualified sample or a gap over ``MAX_SAMPLE_GAP_S`` voids the interval:
+    a partly unknown input must not masquerade as a lower draw.
+    """
+
+    def __init__(self) -> None:
+        self._start: float | None = None
+        self._last_ts: float | None = None
+        self._wh = 0.0
+        self._valid = True
+
+    def restart(self, ts: float) -> None:
+        self._start = self._last_ts = ts
+        self._wh, self._valid = 0.0, True
+
+    def add(self, ts: float, watts: float | None) -> None:
+        """Hold ``watts`` over (previous sample, ts]; None marks it unknown."""
+        last = self._last_ts
+        if last is None:
+            self.restart(ts)
+            return
+        if ts <= last:
+            return
+        if watts is None or ts - last > MAX_SAMPLE_GAP_S:
+            self._valid = False
+        else:
+            self._wh += watts * (ts - last) / 3600.0
+        self._last_ts = ts
+
+    def mean_w(self) -> float | None:
+        if self._start is None or self._last_ts is None or not self._valid:
+            return None
+        span = self._last_ts - self._start
+        return self._wh * 3600.0 / span if span > 0.0 else None
+
+
 # -- contracted-power shedding ------------------------------------------------
 
 SHED_SUSTAINED_S = 30.0
 SHED_CRITICAL_PCT = 0.96
 SHED_PEAK_WINDOW_S = 120.0
-SHED_DEFAULT_START_PCT = 0.88
 KNOWN_LOAD_SPIKE_W = 800.0
 DEFAULT_AC_DRAW_W = 400.0
 

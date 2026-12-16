@@ -24,13 +24,12 @@ _BAND_RANK = {"mild": 0, "warm": 1, "hot": 2}
 def _band_cop(snap: HouseSnapshot, band: str, mode: str) -> float | None:
     """Learned COP for ``band`` in ``mode``; cool priors only as cool fallback.
 
-    ``snap.cop_by_band`` is filtered to the mode at snapshot build (prior
-    tick's controller mode). Use it only when that tag matches ``mode`` —
-    otherwise a cool↔heat flip this tick would arbitrage on the wrong
-    season's table and skip cool priors because keys exist.
+    Reads the direction's own ledger (``HouseSnapshot.inputs_for``), so a
+    cool↔heat flip never arbitrages on the other season's table.
     """
-    if snap.cop_by_band_mode == mode and band in snap.cop_by_band:
-        return snap.cop_by_band[band]
+    learned = snap.inputs_for(mode).cop_by_band
+    if band in learned:
+        return learned[band]
     if mode == MODE_COOL:
         return DEFAULT_BAND_COP_COOL.get(band)
     return None

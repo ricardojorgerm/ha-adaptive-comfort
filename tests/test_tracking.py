@@ -3,8 +3,8 @@
 from custom_components.adaptive_comfort.core import controller, power
 from custom_components.adaptive_comfort.core.types import (
     MODE_COOL,
-    MODE_HEAT,
     ControllerState,
+    HeadObservation,
     HouseSnapshot,
     Settings,
     ZoneSnapshot,
@@ -21,7 +21,7 @@ def make_zone(zone_id, temp, is_on=False, **kw):
         temp=temp,
         is_on=is_on,
         free_float=tuple([temp] * 24),
-        confidence=0.9,
+        free_float_trusted=True,
         **kw,
     )
 
@@ -108,15 +108,26 @@ def test_running_zone_gets_refresh_commands_at_spacing():
 
 
 def test_head_anchor_drift_refreshes_before_spacing():
-    """Inflated entry internal→SP must re-anchor when the head sensor collapses."""
-    # Cool chase depth -0.7 → ideal SP = internal - 0.7.
-    # Device still at 26.3 from a 27°C entry; live internal is now 24.
+    """Inflated entry internal→SP must re-anchor when the head sensor collapses.
+
+    The adapter flags the head (device SP 26.3 from a 27 °C entry, live
+    internal now 24); core re-sends the chase before COMMAND_SPACING_S.
+    """
     zone = make_zone(
         "z1",
         26.0,
         is_on=True,
-        head_internal_temp=24.0,
-        device_setpoint=26.3,
+        heads=(
+            HeadObservation(
+                entity_id="climate.z1",
+                available=True,
+                selected_mode="cool",
+                reported_action="cooling",
+                observed_ts=NOW,
+                state_since=NOW - 3600.0,
+                reanchor_due=True,
+            ),
+        ),
     )
     state = warmed_state([zone])
     state.zone_on["z1"] = True
@@ -131,13 +142,22 @@ def test_head_anchor_drift_refreshes_before_spacing():
 
 
 def test_head_anchor_stable_waits_for_spacing():
-    # OOB deepen 0.7→1.2 this tick; device SP already matches the post-adapt depth.
+    # No head flags a re-anchor: wait for COMMAND_SPACING_S.
     zone = make_zone(
         "z1",
         26.0,
         is_on=True,
-        head_internal_temp=24.0,
-        device_setpoint=24.0 - 1.2,
+        heads=(
+            HeadObservation(
+                entity_id="climate.z1",
+                available=True,
+                selected_mode="cool",
+                reported_action="cooling",
+                observed_ts=NOW,
+                state_since=NOW - 3600.0,
+                reanchor_due=False,
+            ),
+        ),
     )
     state = warmed_state([zone])
     state.zone_on["z1"] = True
@@ -147,13 +167,6 @@ def test_head_anchor_stable_waits_for_spacing():
     decision = tick([zone], state)
     cmd = find_cmd(decision, "z1")
     assert cmd is None, "aligned head anchor must not spam before COMMAND_SPACING_S"
-
-
-def test_ideal_device_setpoint_signed_depth():
-    assert controller._ideal_device_setpoint(24.0, -0.7, MODE_COOL) == 23.3
-    assert controller._ideal_device_setpoint(24.0, 2.0, MODE_COOL) == 26.0
-    assert controller._ideal_device_setpoint(22.0, -0.5, MODE_HEAT) == 22.5
-    assert controller._ideal_device_setpoint(22.0, 1.5, MODE_HEAT) == 20.5
 
 
 def test_tracking_disabled_yields_no_delta_and_no_refresh():

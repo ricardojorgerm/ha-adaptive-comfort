@@ -1,0 +1,814 @@
+"""Passive (no-AC) 1R1C parameters: qualified, regularized, held-out promoted.
+
+    dT/dt = k_out*(T_out - T_in) + k_mix*(T_house - T_in) + q(t)      [K/h]
+    q(t)  = a0 + s(t)*(a1*cos wt + b1*sin wt + a2*cos 2wt + b2*sin 2wt)
+
+``PassiveFit`` holds three generations of exponentially forgotten
+sufficient statistics:
+
+* **committed** - the statistics the published parameters are solved from;
+* **candidate** - committed merged with the previous block, solved and
+  physically validated, waiting to be scored;
+* **pending** - the block being collected now. Each sample is first scored
+  (prequentially) by the committed and candidate parameters, then staged.
+
+When a block closes the candidate is promoted only if it did not materially
+worsen the held-out error on that block. A rejected candidate, an
+ill-conditioned or nonfinite solve, or a physically implausible solution
+leaves committed statistics, parameters and covariance untouched.
+
+Estimation is one jointly box-constrained ridge (MAP) problem: the prior
+regularizes weakly excited directions (k_mix in a solo zone, harmonics
+collinear with the outdoor swing) and the bounds act jointly through the
+active set - never per-coordinate clipping after an unconstrained step,
+which is what diverged before (plan S7).
+"""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Sequence
+from dataclasses import dataclass, field, replace
+from enum import StrEnum
+from typing import Any
+
+from .numeric import all_finite, finite_float
+from .persisted import bump, counts, decode
+from .rls import BoxRidgeSolution, NormalEquations, solve_box_ridge
+from .thermal_intervals import ZoneInterval
+
+# -- parameters --------------------------------------------------------------------
+# theta = (k_out, k_mix, a0, a1, b1, a2, b2): exchange in 1/h, gains in K/h.
+N_PARAMS = 7
+N_PARAMS_LEGACY = 6  # schema-1 fits without k_mix
+OMEGA = 2.0 * math.pi / 24.0  # rad per hour of local time
+K_MIN, K_MAX = 0.02, 3.0
+K_MIX_MIN, K_MIX_MAX = 0.0, 2.0
+GAIN_MEAN_MAX = 3.0  # |a0|
+GAIN_MEAN_INDEX = 2
+GAIN_HARMONIC_MAX = 2.0  # |a1|, |b1|, |a2|, |b2|
+THETA_LOWER = (K_MIN, K_MIX_MIN, -GAIN_MEAN_MAX, *(-GAIN_HARMONIC_MAX,) * 4)
+THETA_UPPER = (K_MAX, K_MIX_MAX, GAIN_MEAN_MAX, *(GAIN_HARMONIC_MAX,) * 4)
+THETA_NAMES = ("k_out_h", "k_mix_h", "a0", "a1", "b1", "a2", "b2")
+DEFAULT_PRIOR = (0.2, 0.15, 0.0, 0.0, 0.0, 0.0, 0.0)
+# Prior std: about a day of excited data dominates it; unexcited directions stay put.
+# a0 rides a constant regressor that every sample excites, so its prior is only
+# the physical box: a tighter one would act as a standing observation of zero
+# gain that outweighs the drifting evidence below and biases a0 (and, through
+# their collinearity, k_out). Harmonics keep a real prior for dark seasons.
+PRIOR_STD = (0.25, 0.25, GAIN_MEAN_MAX, 0.5, 0.5, 0.5, 0.5)
+PRIOR_PRECISION = tuple(1.0 / (s * s) for s in PRIOR_STD)
+PRIOR_DEFAULT = "default"
+PRIOR_CONFIGURED = "configured"
+PRIOR_LEGACY = "legacy_fit"  # validated pre-qualification fit, used as prior centre only
+# Effective exchange boost while configured vent fans are running.
+OUTDOOR_FAN_K_OUT_MULT = 2.5
+INDOOR_FAN_K_MIX_MULT = 2.0
+
+# -- admission & physical validation ------------------------------------------------------
+# A fit may not predict faster passive drift than it is allowed to learn from.
+RATE_ADMIT_MAX_K_H = 8.0
+DELTA_OUT_ADMIT_K = 40.0
+DELTA_HOUSE_ADMIT_K = 15.0
+GAIN_PLAUSIBLE_MAX_K_H = 3.0
+GAIN_GRID = 96  # 15 min resolution for the extreme of q(t)
+# Validation box: the support seen in training widened by a margin, never
+# smaller than a moderate reference day nor larger than a severe one.
+ENVELOPE_MIN_OUT_K = 10.0
+ENVELOPE_MIN_HOUSE_K = 3.0
+ENVELOPE_MARGIN = 0.25
+ENVELOPE_CAP_OUT_K = 25.0
+ENVELOPE_CAP_HOUSE_K = 8.0
+CONDITION_MAX = 1e10
+
+# -- estimation pipeline --------------------------------------------------------------
+FIT_NOISE_K_H = 0.5  # initial 5 min increment noise (0.1 K sensor resolution)
+NOISE_FLOOR_K_H = 0.1
+NOISE_CEIL_K_H = 3.0
+PASSIVE_FORGET = 0.9995  # per sample: ~2000 samples (about a week of quiet) of memory
+BLOCK_SAMPLES = 12  # one hour of qualified 5 min intervals per checkpoint
+HOLDOUT_REL_TOL = 0.10
+HOLDOUT_ABS_TOL = 0.02  # (K/h)^2
+HUBER_Z = 2.0
+EPISODE_GAP_S = 450.0  # quiet samples further apart start a new independent episode
+MATURE_WEIGHT = 300.0
+MATURE_DAYS = 4
+DAYS_TRACKED = 60
+RELIABILITY_MIN_BLOCKS = 3
+RELIABILITY_ALPHA = 0.2
+SKILL_TARGET = 0.1
+CALIBRATION_MAX = 4.0  # mean z^2 of held-out residuals
+BIAS_REVOKE_K_H = 0.3  # twice the 0.15 K/h shadow-release bias target
+# Gains drift (occupancy, appliances, season); the envelope does not. Random
+# walk variances in (K/h)^2 per hour of elapsed time for a0 and each solar
+# harmonic: about 0.2 and 0.05 K/h per sqrt(day) (~1 K/h of a0 over a month).
+# Without it a gain step is explained for weeks by bending k_out against the
+# old regime's statistics; k_out-a0 collinearity still slows it to days.
+GAIN_DRIFT_VAR_PER_H = (0.0, 0.0, 0.2**2 / 24.0, *(0.05**2 / 24.0,) * 4)
+DRIFT_MAX_H = 24.0 * 30.0
+
+
+def regressors(
+    delta_out_in: float,
+    delta_house_in: float,
+    local_hour: float,
+    solar_scale: float = 1.0,
+) -> list[float]:
+    """k_out, k_mix, a0, then clear-sky harmonics times contemporaneous clearness."""
+    scale = min(max(float(solar_scale), 0.0), 1.0)
+    wt = OMEGA * local_hour
+    return [
+        delta_out_in,
+        delta_house_in,
+        1.0,
+        scale * math.cos(wt),
+        scale * math.sin(wt),
+        scale * math.cos(2 * wt),
+        scale * math.sin(2 * wt),
+    ]
+
+
+def harmonic(theta: Sequence[float], local_hour: float) -> float:
+    """Clear-sky diurnal part of q(t) (K/h)."""
+    wt = OMEGA * local_hour
+    return (
+        theta[3] * math.cos(wt)
+        + theta[4] * math.sin(wt)
+        + theta[5] * math.cos(2 * wt)
+        + theta[6] * math.sin(2 * wt)
+    )
+
+
+def passive_sample(interval: ZoneInterval) -> tuple[list[float], float]:
+    """Regressors and target (K/h) of one synchronized interval."""
+    delta_out = interval.t_out_mean - interval.t_in_mean
+    if interval.outdoor_exhaust_on:
+        delta_out *= OUTDOOR_FAN_K_OUT_MULT
+    delta_house = 0.0
+    if interval.t_house_mean is not None:
+        delta_house = interval.t_house_mean - interval.t_in_mean
+        if interval.indoor_fans_on:
+            delta_house *= INDOOR_FAN_K_MIX_MULT
+    phi = regressors(delta_out, delta_house, interval.local_hour_mid, interval.solar_scale)
+    return phi, interval.rate_k_per_h - interval.rain_sink_k_per_h
+
+
+def _admission_problem(phi: Sequence[float], y: float) -> str | None:
+    if not (all_finite(phi) and math.isfinite(y)):
+        return "nonfinite"
+    if abs(y) > RATE_ADMIT_MAX_K_H:
+        return "rate_limit"
+    if abs(phi[0]) > DELTA_OUT_ADMIT_K or abs(phi[1]) > DELTA_HOUSE_ADMIT_K:
+        return "regressor_range"
+    return None
+
+
+@dataclass(frozen=True, slots=True)
+class Envelope:
+    """Largest |regressor| seen for the outdoor and house legs (K)."""
+
+    out_k: float = 0.0
+    house_k: float = 0.0
+
+    def including(self, phi: Sequence[float]) -> Envelope:
+        return Envelope(max(self.out_k, abs(phi[0])), max(self.house_k, abs(phi[1])))
+
+    def union(self, other: Envelope) -> Envelope:
+        return Envelope(max(self.out_k, other.out_k), max(self.house_k, other.house_k))
+
+    def validation_box(self) -> tuple[float, float]:
+        def widen(seen: float, floor: float, cap: float) -> float:
+            return min(cap, max(floor, seen * (1.0 + ENVELOPE_MARGIN)))
+
+        return (
+            widen(self.out_k, ENVELOPE_MIN_OUT_K, ENVELOPE_CAP_OUT_K),
+            widen(self.house_k, ENVELOPE_MIN_HOUSE_K, ENVELOPE_CAP_HOUSE_K),
+        )
+
+
+def max_gain_k_per_h(theta: Sequence[float]) -> float:
+    """max |q(t)| over the day for any clearness in [0, 1] (q is linear in clearness)."""
+    a0 = theta[GAIN_MEAN_INDEX]
+    worst = abs(a0)
+    for i in range(GAIN_GRID):
+        worst = max(worst, abs(a0 + harmonic(theta, 24.0 * i / GAIN_GRID)))
+    return worst
+
+
+def validate_theta(theta: Sequence[float], envelope: Envelope | None = None) -> str | None:
+    """Why a parameter vector is physically unusable, or None.
+
+    Finiteness, the joint box, the gain extreme, and the largest passive rate
+    it predicts anywhere in the (widened) support envelope.
+    """
+    if len(theta) != N_PARAMS or not all_finite(theta):
+        return "nonfinite"
+    for value, low, high in zip(theta, THETA_LOWER, THETA_UPPER, strict=True):
+        if not low - 1e-9 <= value <= high + 1e-9:
+            return "out_of_bounds"
+    gain = max_gain_k_per_h(theta)
+    if gain > GAIN_PLAUSIBLE_MAX_K_H:
+        return "gain_implausible"
+    out_k, house_k = (envelope or Envelope()).validation_box()
+    if gain + theta[0] * out_k + theta[1] * house_k > RATE_ADMIT_MAX_K_H:
+        return "rate_implausible"
+    return None
+
+
+def _solution_problem(solution: BoxRidgeSolution | None, envelope: Envelope) -> str | None:
+    if solution is None:
+        return "solve_failed"
+    if solution.condition > CONDITION_MAX:
+        return "ill_conditioned"
+    return validate_theta(solution.theta, envelope)
+
+
+def _residual_variance(stats: NormalEquations, theta: Sequence[float]) -> float:
+    dof = stats.weight - N_PARAMS
+    if dof < 1.0:
+        return FIT_NOISE_K_H**2
+    return min(max(stats.rss(theta) / dof, NOISE_FLOOR_K_H**2), NOISE_CEIL_K_H**2)
+
+
+@dataclass(frozen=True, slots=True)
+class Support:
+    """Independent evidence behind a block: quiet episodes, local days, recency."""
+
+    episodes: int = 0
+    days: tuple[int, ...] = ()
+    last_ts: float | None = None
+
+    def observed(self, interval: ZoneInterval, new_episode: bool) -> Support:
+        days = self.days if interval.day in self.days else (*self.days, interval.day)
+        return Support(self.episodes + int(new_episode), days[-DAYS_TRACKED:], interval.end_ts)
+
+    def merged(self, newer: Support) -> Support:
+        days = tuple(sorted(set(self.days) | set(newer.days)))[-DAYS_TRACKED:]
+        last = max((t for t in (self.last_ts, newer.last_ts) if t is not None), default=None)
+        return Support(self.episodes + newer.episodes, days, last)
+
+
+@dataclass
+class _Block:
+    stats: NormalEquations
+    envelope: Envelope = Envelope()
+    support: Support = Support()
+
+    @classmethod
+    def empty(cls) -> _Block:
+        return cls(NormalEquations.zeros(N_PARAMS))
+
+    def merged(self, newer: _Block, forget: float) -> _Block:
+        return _Block(
+            self.stats.merged(newer.stats, forget),
+            self.envelope.union(newer.envelope),
+            self.support.merged(newer.support),
+        )
+
+    def to_dict(self) -> dict:
+        return {
+            "stats": self.stats.to_dict(),
+            "envelope": [self.envelope.out_k, self.envelope.house_k],
+            "episodes": self.support.episodes,
+            "days": list(self.support.days),
+            "last_ts": self.support.last_ts,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict) -> _Block:
+        out_k, house_k = (float(v) for v in data["envelope"])
+        last = data.get("last_ts")
+        episodes = int(data["episodes"])
+        block = cls(
+            NormalEquations.from_dict(data["stats"], N_PARAMS),
+            Envelope(out_k, house_k),
+            Support(
+                episodes,
+                tuple(int(d) for d in data["days"])[-DAYS_TRACKED:],
+                None if last is None else float(last),
+            ),
+        )
+        finite = all_finite([out_k, house_k]) and (last is None or math.isfinite(float(last)))
+        if not finite or out_k < 0 or house_k < 0 or episodes < 0:
+            raise ValueError("invalid block support")
+        return block
+
+
+@dataclass
+class _Candidate:
+    block: _Block
+    solution: BoxRidgeSolution
+    noise_var: float
+    solve_noise_var: float
+
+
+@dataclass(frozen=True, slots=True)
+class HoldoutSummary:
+    mse: float
+    mse_zero: float  # error of predicting zero drift
+    bias: float
+    calibration: float  # mean z^2 against the model's own predictive variance
+
+
+@dataclass
+class _Holdout:
+    """Prequential scores of the block being collected: committed and candidate."""
+
+    weight: float = 0.0
+    sse: list[float] = field(default_factory=lambda: [0.0, 0.0])
+    err: list[float] = field(default_factory=lambda: [0.0, 0.0])
+    z2: list[float] = field(default_factory=lambda: [0.0, 0.0])
+    sse_zero: float = 0.0
+
+    def add(self, w: float, y: float, scored: Sequence[tuple[float, float] | None]) -> None:
+        self.weight += w
+        self.sse_zero += w * y * y
+        for i, pair in enumerate(scored):
+            if pair is None:
+                continue
+            e, var = pair
+            self.sse[i] += w * e * e
+            self.err[i] += w * e
+            self.z2[i] += w * e * e / var
+
+    def summary(self, index: int) -> HoldoutSummary:
+        w = self.weight
+        return HoldoutSummary(
+            self.sse[index] / w, self.sse_zero / w, self.err[index] / w, self.z2[index] / w
+        )
+
+    def to_dict(self) -> dict:
+        return {
+            "weight": self.weight,
+            "sse": self.sse,
+            "err": self.err,
+            "z2": self.z2,
+            "sse_zero": self.sse_zero,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict) -> _Holdout:
+        out = cls(
+            float(data["weight"]),
+            [float(v) for v in data["sse"]],
+            [float(v) for v in data["err"]],
+            [float(v) for v in data["z2"]],
+            float(data["sse_zero"]),
+        )
+        values = [out.weight, out.sse_zero, *out.sse, *out.err, *out.z2]
+        shapes = (len(out.sse), len(out.err), len(out.z2)) == (2, 2, 2)
+        if not shapes or not all_finite(values) or out.weight < 0:
+            raise ValueError("invalid holdout")
+        return out
+
+
+class Withheld(StrEnum):
+    """Why held-out evidence does not (yet) support predictive authority."""
+
+    UNVALIDATED = "unvalidated"  # fewer than RELIABILITY_MIN_BLOCKS scored blocks
+    CALIBRATION = "calibration"  # residuals far beyond the model's own uncertainty
+    BIAS = "bias"
+    NO_SKILL = "no_skill"  # no better than assuming zero drift
+
+
+@dataclass
+class Reliability:
+    """EWMA over held-out blocks of whichever learned model was committed at the time."""
+
+    blocks: int = 0
+    mse: float = 0.0
+    mse_zero: float = 0.0
+    bias: float = 0.0
+    calibration: float = 0.0
+
+    def add(self, summary: HoldoutSummary) -> None:
+        values = (summary.mse, summary.mse_zero, summary.bias, summary.calibration)
+        if self.blocks == 0:
+            self.mse, self.mse_zero, self.bias, self.calibration = values
+        else:
+            a = RELIABILITY_ALPHA
+            self.mse += a * (summary.mse - self.mse)
+            self.mse_zero += a * (summary.mse_zero - self.mse_zero)
+            self.bias += a * (summary.bias - self.bias)
+            self.calibration += a * (summary.calibration - self.calibration)
+        self.blocks += 1
+
+    @property
+    def skill(self) -> float | None:
+        if self.blocks == 0 or self.mse_zero <= 0.0:
+            return None
+        return 1.0 - self.mse / self.mse_zero
+
+    @property
+    def revoked(self) -> Withheld | None:
+        """Abnormal held-out residuals: the fit must not be relied on at all."""
+        if self.blocks < RELIABILITY_MIN_BLOCKS:
+            return None
+        if self.calibration > CALIBRATION_MAX:
+            return Withheld.CALIBRATION
+        if abs(self.bias) > BIAS_REVOKE_K_H:
+            return Withheld.BIAS
+        return None
+
+    def assess(self) -> tuple[float, Withheld | None]:
+        if self.blocks < RELIABILITY_MIN_BLOCKS:
+            return 0.0, Withheld.UNVALIDATED
+        revoked = self.revoked
+        if revoked is not None:
+            return 0.0, revoked
+        skill = self.skill
+        if skill is None or skill <= 0.0:
+            return 0.0, Withheld.NO_SKILL
+        return min(1.0, skill / SKILL_TARGET), None
+
+    def to_dict(self) -> dict:
+        return {
+            "blocks": self.blocks,
+            "mse": self.mse,
+            "mse_zero": self.mse_zero,
+            "bias": self.bias,
+            "calibration": self.calibration,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict) -> Reliability:
+        out = cls(
+            int(data["blocks"]),
+            float(data["mse"]),
+            float(data["mse_zero"]),
+            float(data["bias"]),
+            float(data["calibration"]),
+        )
+        values = [out.mse, out.mse_zero, out.bias, out.calibration]
+        if out.blocks < 0 or not all_finite(values) or min(out.mse, out.mse_zero) < 0:
+            raise ValueError("invalid reliability")
+        return out
+
+
+@dataclass(frozen=True, slots=True)
+class Quarantine:
+    """A fit withheld from use, kept for audit."""
+
+    reason: str
+    source: str  # "restore" | "legacy"
+    theta: tuple[float, ...] | None = None
+
+    def to_dict(self) -> dict:
+        return {
+            "reason": self.reason,
+            "source": self.source,
+            "theta": None if self.theta is None else list(self.theta),
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict) -> Quarantine:
+        theta = data.get("theta")
+        return cls(
+            str(data["reason"]),
+            str(data["source"]),
+            None if theta is None else tuple(float(v) for v in theta),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class PassiveUpdate:
+    accepted: bool
+    reason: str | None = None
+    innovation_k_per_h: float | None = None  # against the committed parameters
+    weight: float = 0.0  # robust (Huber) weight the sample entered with
+    block_closed: bool = False
+
+
+class PassiveFit:
+    """One door regime's passive parameters: committed, candidate, pending."""
+
+    def __init__(
+        self, prior_mean: Sequence[float] = DEFAULT_PRIOR, prior_source: str = PRIOR_DEFAULT
+    ) -> None:
+        prior = tuple(float(v) for v in prior_mean)
+        problem = validate_theta(prior)
+        if problem is not None:
+            raise ValueError(f"invalid passive prior: {problem}")
+        self.prior_mean = prior
+        self.prior_source = prior_source
+        self.noise_var = FIT_NOISE_K_H**2
+        self.solve_noise_var = self.noise_var
+        self.committed = _Block.empty()
+        solution = self._solve(self.committed.stats, self.noise_var)
+        if solution is None:  # the diagonal prior Hessian is always SPD
+            raise ValueError("prior-only solve failed")
+        self.solution = solution
+        self.candidate: _Candidate | None = None
+        self.pending = _Block.empty()
+        self.holdout = _Holdout()
+        self.reliability = Reliability()
+        self.rejections: dict[str, int] = {}
+        self.quarantine: Quarantine | None = None
+        self._last_end_ts: float | None = None
+
+    # -- read side ----------------------------------------------------------------
+
+    @property
+    def samples(self) -> int:
+        return self.committed.stats.count
+
+    @property
+    def theta(self) -> tuple[float, ...]:
+        return self.solution.theta
+
+    def predict(self, phi: Sequence[float]) -> float:
+        return self.solution.predict(phi)
+
+    def predictive_variance(self, phi: Sequence[float]) -> float:
+        """Interval noise plus parameter uncertainty along ``phi`` ((K/h)^2)."""
+        return self.noise_var + self.solution.variance(phi)
+
+    def identification(self) -> float:
+        """Fraction of the prior k_out variance the data has removed."""
+        prior_var = 1.0 / PRIOR_PRECISION[0]
+        return min(1.0, max(0.0, 1.0 - self.solution.covariance[0][0] / prior_var))
+
+    def support_maturity(self) -> float:
+        weight = min(1.0, self.committed.stats.weight / MATURE_WEIGHT)
+        return weight * min(1.0, len(self.committed.support.days) / MATURE_DAYS)
+
+    def maturity(self) -> float:
+        return self.support_maturity() * self.identification()
+
+    def confidence(self) -> float:
+        """Maturity times held-out reliability: trust for forecasting."""
+        if self.samples == 0:
+            return 0.0
+        reliability, _ = self.reliability.assess()
+        return self.maturity() * reliability
+
+    @property
+    def stage(self) -> str:
+        if self.samples == 0:
+            return "quarantined" if self.quarantine is not None else "prior"
+        return "fitted" if self.support_maturity() >= 1.0 else "blending"
+
+    def delivery_basis_problem(self) -> str | None:
+        """Why this fit cannot be subtracted to isolate AC delivery (trust for delivery)."""
+        if self.samples == 0:
+            return "passive_unlearned"
+        _, withheld = self.reliability.assess()
+        return None if withheld is None else f"passive_{withheld.value}"
+
+    # -- learning ------------------------------------------------------------------
+
+    def _solve(self, stats: NormalEquations, noise_var: float) -> BoxRidgeSolution | None:
+        return solve_box_ridge(
+            stats,
+            noise_var=noise_var,
+            prior_mean=self.prior_mean,
+            prior_precision=PRIOR_PRECISION,
+            lower=THETA_LOWER,
+            upper=THETA_UPPER,
+        )
+
+    def observe(self, interval: ZoneInterval) -> PassiveUpdate:
+        """Admit one qualified passive interval: score it held-out, then stage it."""
+        problem = interval.measurement_problem()
+        if problem is not None:
+            bump(self.rejections, problem)
+            return PassiveUpdate(False, problem)
+        phi, y = passive_sample(interval)
+        problem = _admission_problem(phi, y)
+        if problem is not None:
+            bump(self.rejections, problem)
+            return PassiveUpdate(False, problem)
+        e = y - self.predict(phi)
+        var = self.predictive_variance(phi)
+        # Huber weight: a burst (shower, open window) is down-weighted, never
+        # refused outright - hard rejection could lock out a genuine change.
+        # The scale is the larger of the model's own variance and the error it
+        # actually shows out of sample, so a persistent shift (a new appliance)
+        # is learned at full weight rather than treated as a run of outliers.
+        z = abs(e) / math.sqrt(max(var, self.reliability.mse))
+        w = 1.0 if z <= HUBER_Z else HUBER_Z / z
+        candidate = self.candidate
+        scored_candidate = None
+        if candidate is not None:
+            scored_candidate = (
+                y - candidate.solution.predict(phi),
+                candidate.noise_var + candidate.solution.variance(phi),
+            )
+        self.holdout.add(w, y, ((e, var), scored_candidate))
+        new_episode = self._last_end_ts is None or (
+            interval.start_ts - self._last_end_ts > EPISODE_GAP_S
+        )
+        self._last_end_ts = interval.end_ts
+        self.pending.stats.add(phi, y, w, PASSIVE_FORGET)
+        self.pending.envelope = self.pending.envelope.including(phi)
+        self.pending.support = self.pending.support.observed(interval, new_episode)
+        closed = self.pending.stats.count >= BLOCK_SAMPLES
+        if closed:
+            self._close_block()
+        return PassiveUpdate(True, None, e, w, closed)
+
+    def _close_block(self) -> None:
+        scored = self.holdout.summary(0)
+        candidate = self.candidate
+        if candidate is not None:
+            challenger = self.holdout.summary(1)
+            if challenger.mse <= scored.mse * (1.0 + HOLDOUT_REL_TOL) + HOLDOUT_ABS_TOL:
+                self.committed = candidate.block
+                self.solution = candidate.solution
+                self.noise_var = candidate.noise_var
+                self.solve_noise_var = candidate.solve_noise_var
+                scored = challenger
+            else:
+                bump(self.rejections, "holdout_worse")
+        if self.samples > 0:  # reliability describes learned fits, not the prior
+            self.reliability.add(scored)
+        # Held-out residuals far beyond the model's own uncertainty are evidence
+        # that the gains moved (a step, not the slow walk): release a0 by the
+        # block's mean error, its matched innovation, so the shift lands on a0
+        # instead of bending k_out / k_mix against the old regime.
+        shift_var = scored.bias**2 if scored.calibration > CALIBRATION_MAX else 0.0
+        merged = self._drifted_committed(shift_var).merged(self.pending, PASSIVE_FORGET)
+        solution = self._solve(merged.stats, self.noise_var)
+        problem = _solution_problem(solution, merged.envelope)
+        if problem is not None or solution is None:
+            bump(self.rejections, problem or "solve_failed")
+            self.candidate = None
+        else:
+            noise = _residual_variance(merged.stats, solution.theta)
+            self.candidate = _Candidate(merged, solution, noise, self.noise_var)
+        self.pending = _Block.empty()
+        self.holdout = _Holdout()
+
+    def _drifted_committed(self, shift_var: float) -> _Block:
+        """Committed statistics after the gain random walk up to the pending block.
+
+        ``shift_var``: extra a0 variance ((K/h)^2) for a detected gain step.
+        """
+        start, end = self.committed.support.last_ts, self.pending.support.last_ts
+        if start is None or end is None:
+            return self.committed
+        elapsed_h = min(max(end - start, 0.0) / 3600.0, DRIFT_MAX_H)
+        stats = self.committed.stats
+        for index, rate in enumerate(GAIN_DRIFT_VAR_PER_H):
+            var = rate * elapsed_h + (shift_var if index == GAIN_MEAN_INDEX else 0.0)
+            stats = stats.diffused(index, var / self.noise_var)
+        return replace(self.committed, stats=stats)
+
+    # -- persistence ------------------------------------------------------------------
+
+    def to_dict(self) -> dict:
+        candidate = self.candidate
+        return {
+            "prior": list(self.prior_mean),
+            "prior_source": self.prior_source,
+            "noise_var": self.noise_var,
+            "solve_noise_var": self.solve_noise_var,
+            "committed": self.committed.to_dict(),
+            "candidate": None
+            if candidate is None
+            else {
+                "block": candidate.block.to_dict(),
+                "noise_var": candidate.noise_var,
+                "solve_noise_var": candidate.solve_noise_var,
+            },
+            "pending": self.pending.to_dict(),
+            "holdout": self.holdout.to_dict(),
+            "last_end_ts": self._last_end_ts,
+            "reliability": self.reliability.to_dict(),
+            "rejections": dict(self.rejections),
+            "quarantine": None if self.quarantine is None else self.quarantine.to_dict(),
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict) -> PassiveFit:
+        """Restore by re-solving stored statistics; anything invalid is quarantined.
+
+        Parameters are never read back: they are re-derived from the stored
+        statistics and must pass the same validation a live update does.
+        """
+        try:
+            fit = cls(data["prior"], str(data.get("prior_source", PRIOR_DEFAULT)))
+        except (KeyError, TypeError, ValueError):
+            fit = cls()
+            fit.quarantine = Quarantine("prior_invalid", "restore")
+        fit.rejections = counts(data.get("rejections"))
+        noise_var = finite_float(data.get("noise_var"))
+        if noise_var is None or not NOISE_FLOOR_K_H**2 <= noise_var <= NOISE_CEIL_K_H**2:
+            noise_var = FIT_NOISE_K_H**2
+        solve_noise = finite_float(data.get("solve_noise_var", noise_var))
+        committed = decode(_Block.from_dict, data.get("committed"))
+        if committed is None:
+            fit.quarantine = Quarantine("corrupt_statistics", "restore")
+            return fit
+        if committed.stats.count > 0:
+            if solve_noise is None or not NOISE_FLOOR_K_H**2 <= solve_noise <= NOISE_CEIL_K_H**2:
+                fit.quarantine = Quarantine("invalid_solve_variance", "restore")
+                return fit
+            solution = fit._solve(committed.stats, solve_noise)
+            problem = _solution_problem(solution, committed.envelope)
+            if problem is not None or solution is None:
+                theta = None if solution is None else solution.theta
+                fit.quarantine = Quarantine(problem or "solve_failed", "restore", theta)
+                return fit
+            fit.committed, fit.solution, fit.noise_var = committed, solution, noise_var
+            fit.solve_noise_var = solve_noise
+            fit.reliability = decode(Reliability.from_dict, data.get("reliability")) or (
+                Reliability()
+            )
+        if fit.quarantine is None:
+            fit.quarantine = decode(Quarantine.from_dict, data.get("quarantine"))
+        fit._restore_candidate(data.get("candidate"))
+        pending = decode(_Block.from_dict, data.get("pending"))
+        holdout = decode(_Holdout.from_dict, data.get("holdout"))
+        if pending is not None and holdout is not None:
+            fit.pending, fit.holdout = pending, holdout
+            fit._last_end_ts = finite_float(data.get("last_end_ts"))
+        return fit
+
+    def _restore_candidate(self, raw: Any) -> None:
+        if raw is None:
+            return
+        if not isinstance(raw, dict):
+            bump(self.rejections, "restore_candidate")
+            return
+        block = decode(_Block.from_dict, raw.get("block"))
+        noise = finite_float(raw.get("noise_var"))
+        solve_noise = finite_float(raw.get("solve_noise_var", self.noise_var))
+        if (
+            block is None
+            or noise is None
+            or not NOISE_FLOOR_K_H**2 <= noise <= NOISE_CEIL_K_H**2
+            or solve_noise is None
+            or not NOISE_FLOOR_K_H**2 <= solve_noise <= NOISE_CEIL_K_H**2
+        ):
+            bump(self.rejections, "restore_candidate")
+            return
+        solution = self._solve(block.stats, solve_noise)
+        if _solution_problem(solution, block.envelope) is not None:
+            bump(self.rejections, "restore_candidate")
+            return
+        assert solution is not None
+        self.candidate = _Candidate(block, solution, noise, solve_noise)
+
+    @classmethod
+    def from_legacy(cls, raw: Any) -> PassiveFit:
+        """Schema-1 RLS fit: a validated one centres the prior, an invalid one is quarantined.
+
+        Its samples were never qualified (sibling runs, post-run decay, biased
+        outdoor), so it seeds no statistics and earns no confidence.
+        """
+        if not isinstance(raw, dict):
+            return cls()
+        try:
+            theta = [float(v) for v in raw.get("theta") or ()]
+            samples = int(raw.get("samples", 0))
+        except (TypeError, ValueError, OverflowError):
+            fit = cls()
+            fit.quarantine = Quarantine("legacy_malformed", "legacy")
+            return fit
+        if len(theta) == N_PARAMS_LEGACY:
+            theta = [theta[0], 0.0, *theta[1:]]
+        if samples <= 0 or len(theta) != N_PARAMS:
+            return cls()
+        problem = validate_theta(theta)
+        if problem is not None:
+            fit = cls()
+            fit.quarantine = Quarantine(problem, "legacy", tuple(theta))
+            return fit
+        return cls(theta, PRIOR_LEGACY)
+
+    def diagnostics(self) -> dict:
+        reliability, withheld = self.reliability.assess()
+        cov = self.solution.covariance
+        box_out, box_house = self.committed.envelope.validation_box()
+        skill = self.reliability.skill
+        return {
+            "stage": self.stage,
+            "prior_source": self.prior_source,
+            "samples": self.samples,
+            "effective_weight": round(self.committed.stats.weight, 1),
+            "episodes": self.committed.support.episodes,
+            "days": len(self.committed.support.days),
+            "last_sample_ts": self.committed.support.last_ts,
+            "theta": {n: round(v, 5) for n, v in zip(THETA_NAMES, self.theta, strict=True)},
+            "std": {n: round(math.sqrt(max(cov[i][i], 0.0)), 5) for i, n in enumerate(THETA_NAMES)},
+            "at_bound": [n for n, b in zip(THETA_NAMES, self.solution.at_bound, strict=True) if b],
+            "identification": round(self.identification(), 3),
+            "condition": round(self.solution.condition, 1),
+            "noise_std_k_per_h": round(math.sqrt(self.noise_var), 3),
+            "validation_box_k": {"outdoor": round(box_out, 2), "house": round(box_house, 2)},
+            "maturity": round(self.maturity(), 3),
+            "reliability": {
+                "blocks": self.reliability.blocks,
+                "skill": None if skill is None else round(skill, 3),
+                "bias_k_per_h": round(self.reliability.bias, 4),
+                "calibration": round(self.reliability.calibration, 3),
+                "factor": round(reliability, 3),
+                "withheld": None if withheld is None else withheld.value,
+            },
+            "confidence": round(self.confidence(), 3),
+            "candidate_pending": self.candidate is not None,
+            "pending_samples": self.pending.stats.count,
+            "rejections": dict(self.rejections),
+            "quarantine": None if self.quarantine is None else self.quarantine.to_dict(),
+        }

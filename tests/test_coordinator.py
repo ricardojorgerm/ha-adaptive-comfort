@@ -1,204 +1,233 @@
-"""Coordinator command execution: room↔head frame, Manual, unexpressible hold."""
+"""Coordinator glue: commands → per-head delivery, Manual, unexpressible hold.
+
+Contract change (plan A9, approved): a positive-depth hold is frozen **per
+physical head**. Mirrors at 20 and 24 °C entering a +1 K cool hold get 21
+and 25 °C, and a depth step moves each head's own reference by Δdepth. The
+previous contract shared one zone-wide frozen setpoint across mirrors.
+"""
 
 from __future__ import annotations
 
-import asyncio
+import time
 from types import SimpleNamespace
 
-from custom_components.adaptive_comfort.coordinator import (
-    AdaptiveComfortRuntime,
-    ZoneRuntime,
-)
+from custom_components.adaptive_comfort.actuation import authority_for
+from custom_components.adaptive_comfort.coordinator import AdaptiveComfortRuntime
+from custom_components.adaptive_comfort.core.head_depth import HeadDepth
+from custom_components.adaptive_comfort.core.heads import DeliveryStatus
 from custom_components.adaptive_comfort.core.types import (
     MODE_COOL,
     MODE_HEAT,
+    MODE_OFF,
+    PRESET_ECO,
     PRESET_MANUAL,
     PRESET_NONE,
     STATE_COOLING,
     Command,
-    ControllerState,
-    RoomConfig,
-    Settings,
-    ZoneConfig,
 )
+from custom_components.adaptive_comfort.intent import UserIntent
+from tests.test_actuation import Devices
 
 HEAD = "climate.a"
 
 
-def _climate(internal, hvac_mode="cool"):
-    return SimpleNamespace(
-        state=hvac_mode,
-        attributes={
-            "current_temperature": internal,
-            "min_temp": 16.0,
-            "max_temp": 30.0,
-            "target_temp_step": 0.5,
-            "hvac_modes": ["off", "cool", "heat", "fan_only"],
+def runtime(hass, heads=(HEAD,), zone="z") -> AdaptiveComfortRuntime:
+    sub = SimpleNamespace(
+        title="Zone",
+        subentry_type="zone",
+        data={
+            "climate_entities": list(heads),
+            "room_areas": [12] * len(heads),
+            "temp_sensor": "sensor.t",
         },
     )
+    entry = SimpleNamespace(entry_id="house", data={}, subentries={zone: sub})
+    return AdaptiveComfortRuntime(hass, entry)
 
 
-def _runtime(climates: dict | None = None, heads=(HEAD,)):
-    cfg = ZoneConfig(
-        zone_id="z",
-        name="z",
-        heads=heads,
-        rooms=(RoomConfig(12.0, 2.5),),
-    )
-    zone = ZoneRuntime(cfg)
-    rt = AdaptiveComfortRuntime.__new__(AdaptiveComfortRuntime)
-    rt.settings = Settings()
-    rt.controller_state = ControllerState()
-    rt.zones = {"z": zone}
-    rt._preset_before_manual = None
-    calls: list[tuple] = []
-
-    async def async_call(domain, service, data, blocking=False):
-        calls.append((domain, service, dict(data)))
-
-    climates = climates if climates is not None else {HEAD: _climate(20.0)}
-    rt.hass = SimpleNamespace(
-        states=SimpleNamespace(get=climates.get),
-        services=SimpleNamespace(async_call=async_call),
-    )
-    rt._calls = calls
-    return rt, zone
+async def execute(hass, rt, *commands, revision=0):
+    now = time.time()
+    rt._sample_head_states(now)
+    await rt._async_execute(list(commands), revision, now)
+    await hass.async_block_till_done()
+    rt._sample_head_states(time.time())
 
 
-def _setpoints(rt) -> list[float]:
-    return [data["temperature"] for _d, svc, data in rt._calls if svc == "set_temperature"]
+def hold(depth, mode=MODE_COOL):
+    return Command("z", mode, 23.0, "park", head_depth_k=depth)
 
 
-def test_execute_positive_depth_translates_internal_plus_depth():
-    rt, zone = _runtime()
-    cmd = Command("z", MODE_COOL, 23.0, "park", head_depth_k=1.5)
-    asyncio.run(AdaptiveComfortRuntime._async_execute(rt, cmd))
-    assert _setpoints(rt) == [21.5]
-    assert zone.last_hold_device_sp == 21.5
-    assert zone.last_hold_depth_k == 1.5
+async def test_positive_depth_translates_internal_plus_depth(hass):
+    devices = Devices(hass, {HEAD: ("cool", 20.0, 22.0)})
+    rt = runtime(hass)
+    await execute(hass, rt, hold(1.5))
+    assert devices.setpoints() == {HEAD: 21.5}
+    assert rt.actuator.links[HEAD].frozen.device_sp_c == 21.5
+    assert rt.zones["z"].last_control_reason == "park"
 
 
-def test_execute_positive_depth_does_not_reanchor_falling_internal():
+async def test_positive_depth_does_not_reanchor_falling_internal(hass):
     """West ladder: live internal falling must not rewrite a frozen hold SP."""
-    rt, _zone = _runtime({HEAD: _climate(20.0)})
-    cmd = Command("z", MODE_COOL, 23.0, "park", head_depth_k=1.5)
-    asyncio.run(AdaptiveComfortRuntime._async_execute(rt, cmd))
-    assert _setpoints(rt) == [21.5]
-
-    rt.hass.states.get = {HEAD: _climate(18.0)}.get
-    rt._calls.clear()
-    asyncio.run(AdaptiveComfortRuntime._async_execute(rt, cmd))
-    assert _setpoints(rt) == [21.5]
-
-
-def test_execute_heat_positive_depth_freezes_last_commanded_sp():
-    rt, _zone = _runtime({HEAD: _climate(20.0, hvac_mode="heat")})
-    cmd = Command("z", MODE_HEAT, 21.0, "park", head_depth_k=1.5)
-    asyncio.run(AdaptiveComfortRuntime._async_execute(rt, cmd))
-    assert _setpoints(rt) == [18.5]
-    rt.hass.states.get = {HEAD: _climate(22.0, hvac_mode="heat")}.get
-    rt._calls.clear()
-    asyncio.run(AdaptiveComfortRuntime._async_execute(rt, cmd))
-    assert _setpoints(rt) == [18.5]
+    devices = Devices(hass, {HEAD: ("cool", 20.0, 22.0)})
+    rt = runtime(hass)
+    await execute(hass, rt, hold(1.5))
+    devices.set(HEAD, "cool", internal=18.0)
+    devices.calls.clear()
+    await execute(hass, rt, hold(1.5))
+    assert devices.calls == []  # already at the frozen 21.5: nothing to write
+    assert rt.actuator.links[HEAD].delivery.status is DeliveryStatus.CONFIRMED
 
 
-def test_execute_negative_depth_chases_live_internal():
-    rt, _zone = _runtime({HEAD: _climate(20.0)})
-    cmd = Command("z", MODE_COOL, 23.0, "demand", head_depth_k=-0.5, track_delta=0.5)
-    asyncio.run(AdaptiveComfortRuntime._async_execute(rt, cmd))
-    assert _setpoints(rt) == [19.5]
-    rt.hass.states.get = {HEAD: _climate(18.0)}.get
-    rt._calls.clear()
-    asyncio.run(AdaptiveComfortRuntime._async_execute(rt, cmd))
-    assert _setpoints(rt) == [17.5]
+async def test_heat_positive_depth_freezes_last_commanded_sp(hass):
+    devices = Devices(hass, {HEAD: ("heat", 20.0, 22.0)})
+    rt = runtime(hass)
+    await execute(hass, rt, hold(1.5, MODE_HEAT))
+    assert devices.setpoints() == {HEAD: 18.5}
+    devices.set(HEAD, "heat", internal=22.0)
+    devices.calls.clear()
+    await execute(hass, rt, hold(1.5, MODE_HEAT))
+    assert devices.calls == []
 
 
-def test_execute_hold_without_internal_does_not_drift_fallback():
+async def test_negative_depth_chases_live_internal(hass):
+    devices = Devices(hass, {HEAD: ("cool", 20.0, 22.0)})
+    rt = runtime(hass)
+    chase = Command("z", MODE_COOL, 23.0, "demand", head_depth_k=-0.5)
+    await execute(hass, rt, chase)
+    assert devices.setpoints() == {HEAD: 19.5}
+    devices.set(HEAD, "cool", internal=18.0)
+    await execute(hass, rt, chase)
+    assert devices.setpoints() == {HEAD: 17.5}
+
+
+async def test_hold_without_internal_does_not_drift_fallback(hass):
     """Missing internal on a positive-depth command must not use room+drift."""
-    rt, zone = _runtime({HEAD: _climate(None)})
-    zone.drift[HEAD].offsets[STATE_COOLING] = -3.0
-    rt.controller_state.zone_head_depth_k["z"] = 1.5
-    rt.controller_state.zone_parked_since["z"] = 1_000_000.0
-    cmd = Command("z", MODE_COOL, 23.0, "park", head_depth_k=1.5)
-    asyncio.run(AdaptiveComfortRuntime._async_execute(rt, cmd))
-    assert _setpoints(rt) == []
+    devices = Devices(hass, {HEAD: ("cool", None, 22.0)})
+    rt = runtime(hass)
+    rt.zones["z"].drift[HEAD].offsets[STATE_COOLING] = -3.0
+    HeadDepth(rt.controller_state, "z").sync(1.5, time.time())
+    await execute(hass, rt, hold(1.5))
+    assert devices.calls == []
     assert "z" not in rt.controller_state.zone_head_depth_k
     assert "z" not in rt.controller_state.zone_parked_since
 
 
-def test_execute_hold_uses_sibling_with_internal():
+async def test_hold_on_unavailable_heads_is_released(hass):
+    Devices(hass, {HEAD: ("unavailable", None, 22.0)})
+    rt = runtime(hass)
+    HeadDepth(rt.controller_state, "z").sync(1.5, time.time())
+    await execute(hass, rt, hold(1.5))
+    assert "z" not in rt.controller_state.zone_parked_since
+
+
+async def test_hold_uses_sibling_with_internal(hass):
     other = "climate.b"
-    climates = {HEAD: _climate(None), other: _climate(20.0)}
-    rt, _zone = _runtime(climates, heads=(HEAD, other))
-    cmd = Command("z", MODE_COOL, 23.0, "park", head_depth_k=1.5)
-    asyncio.run(AdaptiveComfortRuntime._async_execute(rt, cmd))
-    temps = {
-        (data["entity_id"], data["temperature"])
-        for _d, svc, data in rt._calls
-        if svc == "set_temperature"
-    }
-    assert temps == {(other, 21.5)}
-
-
-def test_execute_both_heads_step_depth_from_frozen_sp():
-    """Both heads share the zone's last commanded SP; Δdepth steps that freeze."""
-    other = "climate.b"
-    climates = {HEAD: _climate(20.0), other: _climate(20.0)}
-    rt, _zone = _runtime(climates, heads=(HEAD, other))
-    cmd = Command("z", MODE_COOL, 23.0, "park", head_depth_k=1.0)
-    asyncio.run(AdaptiveComfortRuntime._async_execute(rt, cmd))
-    assert sorted(_setpoints(rt)) == [21.0, 21.0]
-
-    rt.hass.states.get = {HEAD: _climate(18.0), other: _climate(18.0)}.get
-    rt._calls.clear()
-    cmd = Command("z", MODE_COOL, 23.0, "park", head_depth_k=1.5)
-    asyncio.run(AdaptiveComfortRuntime._async_execute(rt, cmd))
-    assert sorted(_setpoints(rt)) == [21.5, 21.5]
-
-
-def test_execute_hold_survives_when_two_of_three_heads_express():
-    other, third = "climate.b", "climate.c"
-    climates = {HEAD: _climate(None), other: _climate(20.0), third: _climate(20.0)}
-    rt, _zone = _runtime(climates, heads=(HEAD, other, third))
-    rt.controller_state.zone_parked_since["z"] = 1.0
-    rt.controller_state.zone_head_depth_k["z"] = 1.5
-    cmd = Command("z", MODE_COOL, 23.0, "park", head_depth_k=1.5)
-    asyncio.run(AdaptiveComfortRuntime._async_execute(rt, cmd))
-    entities = {data["entity_id"] for _d, svc, data in rt._calls if svc == "set_temperature"}
-    assert entities == {other, third}
+    devices = Devices(hass, {HEAD: ("cool", None, 22.0), other: ("cool", 20.0, 22.0)})
+    rt = runtime(hass, heads=(HEAD, other))
+    HeadDepth(rt.controller_state, "z").sync(1.5, time.time())
+    await execute(hass, rt, hold(1.5))
+    assert devices.setpoints() == {other: 21.5}
     assert "z" in rt.controller_state.zone_parked_since
 
 
-def test_manual_enter_clears_leftover_depth_without_session():
+async def test_mirrors_freeze_their_own_setpoints_and_step_by_delta(hass):
+    """A9: heads at 20 and 24 °C enter +1 K cool at 21 and 25 °C."""
+    other = "climate.b"
+    devices = Devices(hass, {HEAD: ("cool", 20.0, 22.0), other: ("cool", 24.0, 22.0)})
+    rt = runtime(hass, heads=(HEAD, other))
+    await execute(hass, rt, hold(1.0))
+    assert devices.setpoints() == {HEAD: 21.0, other: 25.0}
+
+    devices.set(HEAD, "cool", internal=18.0)
+    devices.set(other, "cool", internal=18.0)
+    devices.calls.clear()
+    await execute(hass, rt, hold(1.5))
+    assert devices.setpoints() == {HEAD: 21.5, other: 25.5}
+
+
+async def test_hold_survives_when_two_of_three_heads_express(hass):
+    other, third = "climate.b", "climate.c"
+    devices = Devices(
+        hass, {HEAD: ("cool", None, 22.0), other: ("cool", 20.0, 22.0), third: ("cool", 20.0, 22.0)}
+    )
+    rt = runtime(hass, heads=(HEAD, other, third))
+    HeadDepth(rt.controller_state, "z").sync(1.5, time.time())
+    await execute(hass, rt, hold(1.5))
+    assert set(devices.setpoints()) == {other, third}
+    assert "z" in rt.controller_state.zone_parked_since
+
+
+async def test_depthless_command_uses_each_heads_drift_offset(hass):
+    other = "climate.b"
+    devices = Devices(hass, {HEAD: ("cool", 20.0, 22.0), other: ("cool", 20.0, 22.0)})
+    rt = runtime(hass, heads=(HEAD, other))
+    rt.zones["z"].drift[HEAD].offsets[STATE_COOLING] = -3.0
+    rt.zones["z"].drift[other].offsets[STATE_COOLING] = -2.0
+    await execute(hass, rt, Command("z", MODE_COOL, 23.0, "demand"))
+    assert devices.setpoints() == {HEAD: 20.0, other: 21.0}
+
+
+async def test_off_clears_conditioning_estimate_and_records_reason(hass):
+    devices = Devices(hass, {HEAD: ("cool", 20.0, 22.0)})
+    rt = runtime(hass)
+    rt.zones["z"].last_on_sensible_w = -900.0
+    await execute(hass, rt, Command("z", MODE_OFF, None, "satisfied"))
+    assert devices.sent() == [("set_hvac_mode", HEAD, "off")]
+    assert rt.zones["z"].last_on_sensible_w is None
+    assert rt.zones["z"].last_control_reason == "satisfied"
+
+
+async def test_refused_command_leaves_zone_bookkeeping_alone(hass):
+    devices = Devices(hass, {HEAD: ("cool", 20.0, 22.0)})
+    rt = runtime(hass)
+    rt._apply_intent(UserIntent(preset=PRESET_MANUAL), time.time())
+    rt.actuator.authorize(authority_for(rt.settings.hvac_mode, rt.settings.preset))
+    rt.zones["z"].last_on_sensible_w = -900.0
+    await execute(hass, rt, Command("z", MODE_OFF, None, "satisfied"))
+    assert devices.calls == []
+    assert rt.zones["z"].last_on_sensible_w == -900.0
+
+
+async def test_manual_enter_clears_leftover_depth_without_session(hass):
     """B1 leftover: positive depth with no parked_since still drops on Manual."""
-    rt, zone = _runtime()
-    zone.last_hold_device_sp = 21.5
-    zone.last_hold_depth_k = 1.5
+    rt = runtime(hass)
     rt.controller_state.zone_head_depth_k["z"] = 1.5
     rt.controller_state.zone_track_delta["z"] = 0.5
-    rt.settings.preset = PRESET_NONE
-    rt.set_preset(PRESET_MANUAL)
+    rt._apply_intent(UserIntent(preset=PRESET_MANUAL), time.time())
     assert rt.settings.preset == PRESET_MANUAL
     assert "z" not in rt.controller_state.zone_head_depth_k
     assert "z" not in rt.controller_state.zone_track_delta
-    assert zone.last_hold_device_sp is None
-    assert zone.last_hold_depth_k is None
 
 
-def test_manual_enter_clears_active_hold_session():
-    rt, zone = _runtime()
-    rt.controller_state.zone_parked_since["z"] = 1.0
-    rt.controller_state.zone_park_margin["z"] = 1.5
-    rt.controller_state.zone_head_depth_k["z"] = 1.5
-    rt.settings.preset = PRESET_NONE
-    rt.set_preset(PRESET_MANUAL)
+async def test_manual_enter_clears_active_hold_session_and_frozen_references(hass):
+    Devices(hass, {HEAD: ("cool", 20.0, 22.0)})
+    rt = runtime(hass)
+    await execute(hass, rt, hold(1.5))
+    HeadDepth(rt.controller_state, "z").sync(1.5, time.time())
+    rt._apply_intent(UserIntent(preset=PRESET_MANUAL), time.time())
+    rt.actuator.authorize(authority_for(rt.settings.hvac_mode, rt.settings.preset))
     assert "z" not in rt.controller_state.zone_parked_since
     assert "z" not in rt.controller_state.zone_head_depth_k
-    assert zone.last_hold_device_sp is None
+    assert rt.actuator.links[HEAD].frozen is None
 
 
-def test_zone_control_attrs_prefers_signed_head_depth():
-    rt, zone = _runtime()
+async def test_leaving_manual_resumes_the_replaced_preset(hass):
+    rt = runtime(hass)
+    rt.settings.preset = PRESET_ECO
+    rt._apply_intent(UserIntent(preset=PRESET_MANUAL), time.time())
+    rt._apply_intent(UserIntent(preset=PRESET_MANUAL), time.time())  # re-entry keeps eco
+    rt._apply_intent(UserIntent(leave_manual=True), time.time())
+    assert rt.settings.preset == PRESET_ECO
+    rt._apply_intent(UserIntent(leave_manual=True), time.time())  # not in Manual: no-op
+    assert rt.settings.preset == PRESET_ECO
+    rt._apply_intent(UserIntent(preset=PRESET_MANUAL), time.time())
+    rt._apply_intent(UserIntent(preset=PRESET_NONE), time.time())  # picker wins
+    assert rt.settings.preset == PRESET_NONE
+
+
+async def test_zone_control_attrs_prefers_signed_head_depth(hass):
+    rt = runtime(hass)
+    zone = rt.zones["z"]
     rt.controller_state.zone_head_depth_k["z"] = 0.0
     rt.controller_state.zone_track_delta["z"] = 0.5
     attrs = rt.zone_control_attrs(zone)

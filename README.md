@@ -9,7 +9,7 @@ Self-learning whole-home thermostat for Home Assistant. Coordinates multiple AC 
 ## Features
 
 - **One house climate entity** — set target, mode (off/heat/cool/auto), and presets (eco/away/boost/manual); the integration drives your existing AC `climate` entities.
-- **Minimal configuration** — only room floor areas are required model inputs; everything else (UA, capacitance, air exchange, COP, latent load) is inferred.
+- **Thermal learning** — room geometry supplies an estimate of heat capacity. The integration learns exchange rates from ordinary operation and uses them to estimate heat flow and COP.
 - **Multi-split aware** — all heads share one HVAC mode; optional fan assist for opposite-demand zones (respects wet-coil latent penalty).
 - **Model-driven mode selection** — predicts free-float drift instead of outdoor-temperature hysteresis; works from cold start with sensible priors and a climatology fallback.
 - **Power shedding** — sheds AC load against contracted kVA when grid power exceeds your limit.
@@ -50,13 +50,13 @@ Copy `custom_components/adaptive_comfort` into your Home Assistant `config/custo
 
 Add one zone per climatized area. Each zone can include **one or more AC heads** that mirror each other.
 
-For each head you enter the **room area in m²** separately — areas are **not summed**. A zone with two 12 m² rooms is modeled as two small rooms, not one 24 m² room.
+Enter each head's **room area in m²** separately. The model learns from the room with the temperature sensor and uses the combined volume for the zone forecast. A shared sensor cannot establish how comfortable the other rooms are.
 
 Optional per zone: external temperature sensor, humidity, door, presence, indoor circulation fans, outdoor exhaust fans.
 
 ### 3. Unconditioned rooms (subentries)
 
-Add bathrooms, hallways, etc. for whole-house volume and humidity accounting. An optional temperature sensor provides weak auxiliary evidence for mode selection on cold start (weight 0.3 vs 1.0 for conditioned zones).
+Add bathrooms and hallways as unconditioned rooms. Optional temperature sensors help estimate heat exchange with nearby rooms. Uncertain readings have less influence on mode selection.
 
 ### Reference setup (author)
 
@@ -80,6 +80,10 @@ Add bathrooms, hallways, etc. for whole-house volume and humidity accounting. An
 | `sensor.*_dominant_mode` | Current arbitration mode (off/heat/cool) |
 | `binary_sensor.*_window_suggestion` | Open windows suggested (with zone names attribute) |
 | `binary_sensor.*_shedding_active` | Load shedding in progress |
+| Equipment assessment | Current assessment, affected rooms and supporting evidence |
+| Equipment alert | Binary problem sensor for notification automations |
+| Timer advice | Findings about minimum run and restart times |
+| Predictive control limit | Highest level of predictive control you approve |
 | Switches | Coordination, presence adaptation, shedding, tracking, park learning, auto regime, night ventilate, fan assist, window suggest, manual control |
 | Numbers | Comfort band, adaptive blend, min on/off, contracted kVA, shed thresholds, fan floor per head |
 
@@ -96,6 +100,16 @@ With **auto regime** on, the controller picks `ventilate` / `continuous` / `cycl
 **Manual** (climate preset or switch) stops all adaptive actuation — comfort commands, parking, fan assist, and contracted-power shedding — and leaves heads as you set them. Estimators keep learning in the background. Hub HVAC **Off** still force-stops children even under Manual.
 
 ## Optional features
+
+### Equipment alerts
+
+Use the house **Equipment alert** binary sensor as an automation trigger when its state changes to `on`. Check **Equipment assessment** for the reason. A suspect measurement, a change in one room's response or a system review can trigger the alert. None establishes a specific hardware fault.
+
+The sensor is `off` when recent evidence shows no change and `unknown` when evidence is insufficient or stale. The integration sends no notifications itself. Assessment and timer advice never change AC commands or settings.
+
+### Predictive control
+
+**Predictive control limit** defaults to **Shadow only**. Heat, Cool and Auto keep operating while the planner compares alternatives. Raising the limit allows the planner to change which rooms run or stop only when the relevant forecasts have demonstrated sufficient accuracy. The controller still sets each head's tracking or hold depth. You can return to **Shadow only** at any time. See [validation and rollback](docs/VALIDATION.md#rollback).
 
 ### Suggest opening windows
 
@@ -136,11 +150,9 @@ Replace entity IDs with yours (Settings → Devices → Adaptive Comfort → cop
 
 ```bash
 python -m venv .venv && source .venv/bin/activate
-pip install pytest ruff
-pytest tests -q                    # core logic (no HA required)
-pip install -r requirements_test.txt
-pytest tests -q                    # includes config-flow tests (needs HA test harness)
-ruff check . && ruff format .
+pip install -r requirements_test.txt ruff
+python -m pytest -q tests
+ruff check . && ruff format --check .
 ```
 
 CI runs ruff, hassfest, HACS validation, and pytest on Python 3.13.

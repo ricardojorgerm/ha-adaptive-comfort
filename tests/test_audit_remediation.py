@@ -5,6 +5,8 @@ from __future__ import annotations
 import random
 import time
 
+import pytest
+
 from custom_components.adaptive_comfort.core import controller, power
 from custom_components.adaptive_comfort.core.controller import (
     WINDOW_GRACE_S,
@@ -12,6 +14,8 @@ from custom_components.adaptive_comfort.core.controller import (
     _window_would_help,
     quantize_setpoint,
 )
+from custom_components.adaptive_comfort.core.moisture import MoistureBaseline
+from custom_components.adaptive_comfort.core.passive_fit import PRIOR_CONFIGURED, PassiveFit
 from custom_components.adaptive_comfort.core.rls import RLS
 from custom_components.adaptive_comfort.core.thermal import ThermalModel
 from custom_components.adaptive_comfort.core.types import (
@@ -22,6 +26,7 @@ from custom_components.adaptive_comfort.core.types import (
     Settings,
 )
 from tests.test_controller import NOW, make_snapshot, make_zone, warmed_state
+from tests.thermal_fixtures import Moisture, trained_model
 
 
 def test_quantize_setpoint_honours_device_step():
@@ -45,36 +50,16 @@ def test_estimated_active_ac_draw_empty_active_ignores_pac():
 
 
 def test_outdoor_airflow_ignores_k_mix():
-    model = ThermalModel(volume_m3=30.0)
-    model.fits[False].theta[0] = 0.4
-    model.fits[False].theta[1] = 0.5
-    model.fits[False].samples = 1000
+    model = ThermalModel(30.0, prior=(0.4, 0.5, 0.0, 0.0, 0.0, 0.0, 0.0))
     assert abs(model.outdoor_airflow_m3h(False) - 0.4 * 30.0) < 1e-9
     assert model.outdoor_airflow_m3h(False) < model.airflow_m3h
 
 
-def test_update_c_eff_uses_door_open_ua():
-    """Regime-scaled UA for open vs closed must differ (the update_c_eff input)."""
-    model = ThermalModel(volume_m3=30.0)
-    model.fits[True].theta[0] = 0.8
-    model.fits[True].theta[1] = 0.05
-    model.fits[True].samples = 1000
-    model.fits[False].theta[0] = 0.15
-    model.fits[False].theta[1] = 0.05
-    model.fits[False].samples = 1000
-    assert model.ua_out_w_per_k(True) > model.ua_out_w_per_k(False) * 2
-    # Door-open path must not raise (uses ua_out_w_per_k, not closed-only props).
-    model.update_c_eff(
-        800.0,
-        False,
-        24.0,
-        30.0,
-        -3.0,
-        12.0,
-        door_open=True,
-        t_house_other=22.0,
-    )
-    assert 1.0 <= model.furniture_factor <= 12.0
+def test_outdoor_conductance_uses_the_door_regime():
+    model = ThermalModel(30.0, prior=(0.15, 0.05, 0.0, 0.0, 0.0, 0.0, 0.0))
+    model.fits[True] = PassiveFit((0.5, 0.05, 0.0, 0.0, 0.0, 0.0, 0.0), PRIOR_CONFIGURED)
+    assert model.ua_out_w_per_k(False) == pytest.approx(model.c_eff_wh_per_k * 0.15)
+    assert model.ua_out_w_per_k(True) == pytest.approx(model.c_eff_wh_per_k * 0.5)
 
 
 def test_rls_trace_capped_under_weak_excitation():
@@ -155,6 +140,7 @@ def test_controller_state_persists_restart_fields():
     st.window_suggest_out_since["a"] = 60.0
     st.override_mode = MODE_HEAT
     st.override_since = 999.0
+    st.override_zone = "a"
     restored = ControllerState.from_dict(st.to_dict())
     assert restored.zone_last_cool["a"] == 123.0
     assert restored.zone_mode_changes["a"] == [1.0, 2.0]
@@ -164,6 +150,12 @@ def test_controller_state_persists_restart_fields():
     assert restored.window_suggest_out_since["a"] == 60.0
     assert restored.override_mode == MODE_HEAT
     assert restored.override_since == 999.0
+    assert restored.override_zone == "a"
+    # An unscoped (pre-A5) override cannot be attributed to a room: dropped.
+    legacy = st.to_dict()
+    del legacy["override_zone"]
+    unscoped = ControllerState.from_dict(legacy)
+    assert (unscoped.override_mode, unscoped.override_since) == (None, 0.0)
     st.tevap_blocked = True
     st.tevap_active = {"edge"}
     restored = ControllerState.from_dict(st.to_dict())
@@ -253,158 +245,14 @@ def test_react_runs_on_shed_engage():
     assert AdaptiveComfortRuntime._react_should_run_control(rt)
 
 
-def test_park_learners_solo_stale_sensible_still_duty_samples():
-    """Solo parks: electrical gate runs even when sensible is stale (idler path)."""
-    from custom_components.adaptive_comfort.coordinator import (
-        FIT_STEP_S,
-        PARK_OBS_DELAY_S,
-        AdaptiveComfortRuntime,
-        ZoneRuntime,
-    )
-    from custom_components.adaptive_comfort.core.types import (
-        ControllerState,
-        RoomConfig,
-        Settings,
-        ZoneConfig,
-    )
-
-    cfg = ZoneConfig(
-        zone_id="z",
-        name="z",
-        heads=("climate.a",),
-        rooms=(RoomConfig(12.0, 2.5),),
-    )
-    zone = ZoneRuntime(cfg)
-    zone.sensible_w = -500.0  # stale full-conditioning extraction
-    zone.sensible_ts = NOW - FIT_STEP_S - 10.0
-    rt = AdaptiveComfortRuntime.__new__(AdaptiveComfortRuntime)
-    rt.settings = Settings()
-    rt.controller_state = ControllerState()
-    rt.controller_state.zone_parked_since["z"] = NOW - PARK_OBS_DELAY_S - 10.0
-    rt.controller_state.zone_park_margin["z"] = 1.0
-    rt.controller_state.mode = MODE_COOL
-    rt.zones = {"z": zone}
-    # Below fan floor → fan-type park: must still observe (extraction 0), not skip.
-    rt.p_load = 50.0
-    rt.baseline = power.BaselineModel()
-    rt.baseline.update(12.0, 40.0)
-    # Pre-settle PowerDebounce past PARK_DUTY_DEBOUNCE_S.
-    from custom_components.adaptive_comfort.core import park as park_mod
-
-    floor = park_mod.fan_floor_w(1, per_head_w=rt.settings.fan_floor_per_head_w)
-    pac = power.estimate_ac_power(50.0, 40.0)
-    assert pac is not None and pac < floor
-    zone.park_power.settle(NOW - 120.0, pac, floor_w=floor)
-    zone.park_power.settle(NOW - 60.0, pac, floor_w=floor)
-    samples_before = zone.park.samples
-    AdaptiveComfortRuntime._update_park_learners(rt, NOW, 12.0)
-    assert zone.park.samples == samples_before + 1
-    assert (zone.park.extraction_w or 0.0) < 60.0
-
-
-def test_park_learners_solo_stale_above_floor_does_not_write_fake_active():
-    """Electrically compressing + stale sensible must not record ext=0/active.
-
-    Duty-only samples must not create a virgin bin (that (0 W, duty high,
-    samples++) signature is how West's +3 K idle bin became residual_max).
-    """
-    from custom_components.adaptive_comfort.coordinator import (
-        FIT_STEP_S,
-        PARK_OBS_DELAY_S,
-        AdaptiveComfortRuntime,
-        ZoneRuntime,
-    )
-    from custom_components.adaptive_comfort.core.types import (
-        ControllerState,
-        RoomConfig,
-        Settings,
-        ZoneConfig,
-    )
-
-    cfg = ZoneConfig(
-        zone_id="z",
-        name="z",
-        heads=("climate.a",),
-        rooms=(RoomConfig(12.0, 2.5),),
-    )
-    zone = ZoneRuntime(cfg)
-    zone.sensible_w = -500.0
-    zone.sensible_ts = NOW - FIT_STEP_S - 10.0
-    rt = AdaptiveComfortRuntime.__new__(AdaptiveComfortRuntime)
-    rt.settings = Settings()
-    rt.controller_state = ControllerState()
-    rt.controller_state.zone_parked_since["z"] = NOW - PARK_OBS_DELAY_S - 10.0
-    rt.controller_state.zone_park_margin["z"] = 3.0
-    rt.controller_state.mode = MODE_COOL
-    rt.zones = {"z": zone}
-    rt.p_load = 400.0
-    rt.baseline = power.BaselineModel()
-    rt.baseline.update(12.0, 40.0)
-    from custom_components.adaptive_comfort.core import park as park_mod
-
-    floor = park_mod.fan_floor_w(1, per_head_w=rt.settings.fan_floor_per_head_w)
-    pac = power.estimate_ac_power(400.0, 40.0)
-    assert pac is not None and pac >= floor
-    zone.park_power.settle(NOW - 120.0, pac, floor_w=floor)
-    zone.park_power.settle(NOW - 60.0, pac, floor_w=floor)
-    samples_before = zone.park.samples
-    AdaptiveComfortRuntime._update_park_learners(rt, NOW, 12.0)
-    assert zone.park.samples == samples_before
-    assert "3.0" not in zone.park.margin_bins
-    assert zone.park.extraction_w is None
-
-
-def test_park_learners_nonsolo_skips_stale_sensible():
-    from custom_components.adaptive_comfort.coordinator import (
-        FIT_STEP_S,
-        PARK_OBS_DELAY_S,
-        AdaptiveComfortRuntime,
-        ZoneRuntime,
-    )
-    from custom_components.adaptive_comfort.core.types import (
-        STATE_COOLING,
-        ControllerState,
-        RoomConfig,
-        Settings,
-        ZoneConfig,
-    )
-
-    def _zone(zid: str) -> ZoneRuntime:
-        cfg = ZoneConfig(
-            zone_id=zid,
-            name=zid,
-            heads=(f"climate.{zid}",),
-            rooms=(RoomConfig(12.0, 2.5),),
-        )
-        return ZoneRuntime(cfg)
-
-    parked = _zone("park")
-    parked.sensible_w = -500.0
-    parked.sensible_ts = NOW - FIT_STEP_S - 10.0
-    sibling = _zone("sib")
-    sibling.head_state = STATE_COOLING
-    rt = AdaptiveComfortRuntime.__new__(AdaptiveComfortRuntime)
-    rt.settings = Settings()
-    rt.controller_state = ControllerState()
-    rt.controller_state.zone_parked_since["park"] = NOW - PARK_OBS_DELAY_S - 10.0
-    rt.controller_state.mode = MODE_COOL
-    rt.zones = {"park": parked, "sib": sibling}
-    rt.p_load = 900.0
-    rt.baseline = power.BaselineModel()
-    rt.baseline.update(12.0, 100.0)
-    before = parked.park.samples
-    AdaptiveComfortRuntime._update_park_learners(rt, NOW, 12.0)
-    assert parked.park.samples == before
-
-
 def test_clear_park_unexpressible_charges_abort():
-    from custom_components.adaptive_comfort.core.controller import _clear_park_session
+    from custom_components.adaptive_comfort.core.head_depth import release_hold
     from custom_components.adaptive_comfort.core.types import ControllerState
 
     state = ControllerState()
     state.zone_parked_since["z"] = NOW
     state.zone_park_probe_entry["z"] = 0
-    _clear_park_session(state, "z", None, NOW + 10.0)
+    release_hold(state, "z", NOW + 10.0)
     assert "z" not in state.zone_parked_since
     assert state.zone_last_park_abort.get("z") == NOW + 10.0
 
@@ -422,8 +270,8 @@ def test_rls_still_tracks_with_excitation():
     assert abs(rls.theta[0] - 4.0) < 0.15
 
 
-def test_moisture_schema_wipes_inflated_baseline():
-    from custom_components.adaptive_comfort.coordinator import MOISTURE_SCHEMA, ZoneRuntime
+def test_moisture_restore_drops_legacy_baselines_and_keeps_qualified_evidence():
+    from custom_components.adaptive_comfort.coordinator import ZoneRuntime
     from custom_components.adaptive_comfort.core.types import RoomConfig, ZoneConfig
 
     cfg = ZoneConfig(
@@ -432,24 +280,42 @@ def test_moisture_schema_wipes_inflated_baseline():
         heads=("climate.a",),
         rooms=(RoomConfig(12.0, 2.5),),
     )
+    learned = trained_model(days=1.0, moisture=Moisture(), volume_m3=cfg.sensed_room.volume_m3)
+    assert learned.moisture.supported
+    assert learned.moisture.sources_kg_h == pytest.approx(Moisture().source_kg_h, rel=0.1)
+    thermal = learned.to_dict()
+    for schema in (1, 2):
+        legacy = {"moisture_sources_kg_h": 1.5, "moisture_schema": schema}
+        fresh = ZoneRuntime(cfg)
+        fresh.restore(legacy)
+        assert fresh.model.moisture == MoistureBaseline()
+        zone = ZoneRuntime(cfg)
+        zone.restore({"thermal": thermal, **legacy})
+        assert zone.model.moisture == learned.moisture
+    # Schema-1 thermal moisture came from unqualified windows: never restored.
     zone = ZoneRuntime(cfg)
-    zone.restore({"moisture_sources_kg_h": 1.5, "moisture_schema": 1})
-    assert zone.moisture_sources_kg_h == 0.0
-    zone.restore({"moisture_sources_kg_h": 1.5, "moisture_schema": MOISTURE_SCHEMA})
-    assert zone.moisture_sources_kg_h == 1.5
+    zone.restore({"thermal": {**thermal, "schema": 1}})
+    assert zone.model.moisture == MoistureBaseline()
 
 
 def test_effective_forecast_reindexes():
     from custom_components.adaptive_comfort.coordinator import AdaptiveComfortRuntime
+    from custom_components.adaptive_comfort.core.ambient import (
+        AmbientEstimator,
+        ForecastRow,
+        HourCoverage,
+        WeatherForecast,
+    )
+    from custom_components.adaptive_comfort.core.thermal import DiurnalModel
 
     runtime = AdaptiveComfortRuntime.__new__(AdaptiveComfortRuntime)
-    runtime.forecast = [20.0 + i for i in range(24)]
-    runtime.forecast_precip = []
-    runtime.forecast_precip_prob = []
-    runtime._t_out_hist = []
-    runtime._forecast_fetched_ts = 1_000_000.0
+    rows = tuple(ForecastRow(1_000_000.0 + h * 3600.0, 20.0 + h) for h in range(24))
+    runtime.weather_forecast = WeatherForecast(rows, fetched_ts=1_000_000.0)
+    runtime.ambient = AmbientEstimator()
+    runtime.outdoor_diurnal = DiurnalModel()
+    runtime.diurnal_coverage = HourCoverage()
     runtime.t_out = 21.5
-    # 1.5 h after fetch: index 0 = live t_out; h=1 → pos 2.5 → blend 22/23.
+    # 1.5 h after fetch: index 0 = live t_out; h=1 reads the row times 2.5 h in.
     out = AdaptiveComfortRuntime._effective_forecast(runtime, 1_000_000.0 + 1.5 * 3600.0)
     assert out[0] == 21.5
     assert abs(out[1] - 22.5) < 0.01

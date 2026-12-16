@@ -1,6 +1,8 @@
-"""Binary sensors: shedding, per-zone conditioning state."""
+"""House and zone binary sensors for Home Assistant automations."""
 
 from __future__ import annotations
+
+import time
 
 from homeassistant.components.binary_sensor import (
     BinarySensorDeviceClass,
@@ -25,6 +27,7 @@ async def async_setup_entry(
     async_add_entities(
         [
             SheddingActiveSensor(runtime),
+            EquipmentAlertSensor(runtime),
             WindowSuggestionSensor(runtime),
             HouseOccupiedSensor(runtime),
         ]
@@ -59,6 +62,20 @@ class SheddingActiveSensor(AdaptiveComfortEntity, BinarySensorEntity):
             zid: self.runtime.zones[zid].config.name for zid in shed if zid in self.runtime.zones
         }
         return {"shed_zones": list(names.values())}
+
+
+class EquipmentAlertSensor(AdaptiveComfortEntity, BinarySensorEntity):
+    """A current assessment finding, independent of notification delivery."""
+
+    _attr_translation_key = "equipment_alert"
+    _attr_device_class = BinarySensorDeviceClass.PROBLEM
+
+    def __init__(self, runtime: AdaptiveComfortRuntime) -> None:
+        super().__init__(runtime, "equipment_alert")
+
+    @property
+    def is_on(self) -> bool | None:
+        return self.runtime.advisory.assessment.status(time.time()).alert_active
 
 
 class HouseOccupiedSensor(AdaptiveComfortEntity, BinarySensorEntity):

@@ -8,3 +8,7 @@ venv/
 htmlcov/
 .DS_Store
 .cursor/
+
+# Field exports (private data; never commit)
+config_entry-*.json
+history*.csv

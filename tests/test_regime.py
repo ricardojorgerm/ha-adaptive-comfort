@@ -1,6 +1,6 @@
-"""Regime policy and compressor start counting."""
+"""Regime policy."""
 
-from custom_components.adaptive_comfort.core import controller, power
+from custom_components.adaptive_comfort.core import controller
 from custom_components.adaptive_comfort.core.types import (
     MODE_COOL,
     ControllerState,
@@ -19,7 +19,7 @@ def make_zone(zone_id, temp, n_rooms=1, **kw):
         n_rooms=n_rooms,
         temp=temp,
         free_float=tuple([temp] * 24),
-        confidence=0.9,
+        free_float_trusted=True,
         **kw,
     )
 
@@ -104,30 +104,6 @@ def test_continuous_regime_parks_without_sibling():
     cmd = next((c for c in d.commands if c.zone_id == "sat"), None)
     assert cmd is not None and cmd.head_depth_k is not None and cmd.head_depth_k > 0
     assert "sat" in st.zone_parked_since
-
-
-def test_start_counter_debounce_and_rate():
-    c = power.StartCounter()
-    t = NOW
-    assert c.update(t, 400.0, "conditioning") is True  # first rise counts
-    assert c.update(t + 60, 40.0, "conditioning") is False
-    # Brief dip (< debounce) then rise again: not a new start.
-    assert c.update(t + 120, 400.0, "conditioning") is False
-    # Long fan-type draw then rise: a real restart, tagged with its state.
-    assert c.update(t + 200, 40.0, "park") is False
-    assert c.update(t + 200 + power.START_DEBOUNCE_S + 1, 400.0, "park") is True
-    assert c.per_hour(t + 600, window_s=3600.0) == 2.0
-    assert c.by_state(t + 600) == {"conditioning": 1, "park": 1}
-
-
-def test_start_counter_round_trip():
-    c = power.StartCounter()
-    c.update(NOW, 400.0, "park")
-    r = power.StartCounter.from_dict(c.to_dict())
-    assert r.events and r.events[0][1] == "park"
-    # Edge state restored: a mid-run restart must not recount the same start.
-    assert r._above is True
-    assert r.update(NOW + 30.0, 420.0, "park") is False
 
 
 def test_continuous_regime_in_heat():

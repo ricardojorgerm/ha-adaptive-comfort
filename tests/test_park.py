@@ -2,10 +2,9 @@
 
 from dataclasses import replace
 
-from custom_components.adaptive_comfort.core import controller
+from custom_components.adaptive_comfort.core import controller, head_depth
 from custom_components.adaptive_comfort.core.park import (
     CLASSIFY_MIN_SAMPLES,
-    MARGIN_SETTLE_ALPHA,
     ParkEstimator,
     pick_depth_k,
     shallowest_covering_margin_k,
@@ -14,12 +13,26 @@ from custom_components.adaptive_comfort.core.types import (
     MODE_COOL,
     MODE_HEAT,
     ControllerState,
+    HeadObservation,
     HouseSnapshot,
     Settings,
     ZoneSnapshot,
 )
 
 NOW = 1_000_000.0
+
+
+def drifting_head(entity_id, mode="cool"):
+    """A head whose device setpoint left its commanded depth (adapter flag)."""
+    return HeadObservation(
+        entity_id=entity_id,
+        available=True,
+        selected_mode=mode,
+        reported_action="cooling" if mode == "cool" else "heating",
+        observed_ts=NOW,
+        state_since=NOW - 3600.0,
+        reanchor_due=True,
+    )
 
 
 def make_zone(zone_id, temp, is_on=False, n_rooms=1, **kw):
@@ -30,7 +43,7 @@ def make_zone(zone_id, temp, is_on=False, n_rooms=1, **kw):
         temp=temp,
         is_on=is_on,
         free_float=tuple([temp] * 24),
-        confidence=0.9,
+        free_float_trusted=True,
         **kw,
     )
 
@@ -96,19 +109,11 @@ def test_estimator_round_trips():
     est = ParkEstimator()
     for _ in range(CLASSIFY_MIN_SAMPLES):
         est.update(90.0, True)
-    est.raise_preferred(2.0)
+    est.preferred_margin_k = 2.0
     restored = ParkEstimator.from_dict(est.to_dict())
     assert restored.residuals is est.residuals
     assert restored.samples == est.samples
     assert restored.preferred_margin_k == 2.0
-
-
-def test_estimator_settle_preferred_blends_down():
-    est = ParkEstimator()
-    est.preferred_margin_k = 2.0
-    est.settle_preferred(1.0)
-    expected = 2.0 + MARGIN_SETTLE_ALPHA * (1.0 - 2.0)
-    assert abs(est.preferred_margin_k - expected) < 1e-9
 
 
 def test_park_preferred_state_round_trips():
@@ -598,7 +603,7 @@ def test_parked_zone_does_not_refresh_from_live_internal_on_spacing():
         park_residuals=True,
         park_extraction_w=200.0,
         standing_load_w=100.0,
-        head_internal_temp=24.0,
+        heads=(drifting_head("climate.sat"),),
     )
     decision = tick([drifted, hot], state, now=later)
     assert find_cmd(decision, "sat") is None
@@ -609,9 +614,7 @@ def test_park_hold_survives_three_spacing_ticks_with_falling_internal():
         park_residuals=True, park_extraction_w=200.0, standing_load_w=100.0
     )
     tick([satisfied, hot], state)
-    internal = 27.0
     for i in range(1, 4):
-        internal -= 1.0
         later = NOW + i * (controller.COMMAND_SPACING_S + 10.0)
         drifted = make_zone(
             "sat",
@@ -620,7 +623,7 @@ def test_park_hold_survives_three_spacing_ticks_with_falling_internal():
             park_residuals=True,
             park_extraction_w=200.0,
             standing_load_w=100.0,
-            head_internal_temp=internal,
+            heads=(drifting_head("climate.sat"),),
         )
         decision = tick([drifted, hot], state, now=later)
         assert find_cmd(decision, "sat") is None
@@ -743,7 +746,6 @@ def test_park_head_anchor_does_not_chase_positive_depth():
         park_residuals=True, park_extraction_w=200.0, standing_load_w=100.0
     )
     tick([satisfied, hot], state)
-    margin = state.zone_park_margin["sat"]
     drifted = make_zone(
         "sat",
         23.0,
@@ -751,8 +753,7 @@ def test_park_head_anchor_does_not_chase_positive_depth():
         park_residuals=True,
         park_extraction_w=200.0,
         standing_load_w=100.0,
-        head_internal_temp=24.0,
-        device_setpoint=27.0 + margin,
+        heads=(drifting_head("climate.sat"),),
     )
     later = NOW + controller.HEAD_REANCHOR_MIN_S + 1.0
     state.zone_last_cmd["sat"] = NOW  # well inside COMMAND_SPACING_S
@@ -761,13 +762,7 @@ def test_park_head_anchor_does_not_chase_positive_depth():
 
 
 def test_chase_head_anchor_drift_refreshes_before_spacing():
-    zone = make_zone(
-        "hot",
-        25.0,
-        is_on=True,
-        head_internal_temp=24.0,
-        device_setpoint=24.0,
-    )
+    zone = make_zone("hot", 25.0, is_on=True, heads=(drifting_head("climate.hot"),))
     state = ControllerState()
     state.zone_last_cmd["hot"] = NOW
     later = NOW + controller.HEAD_REANCHOR_MIN_S + 1.0
@@ -1029,39 +1024,89 @@ def test_runout_falls_back_to_min_delta_when_park_learning_off():
 # --- power-gated observation and hysteresis learning ---------------------------
 
 
-def test_gate_observation_solo_fan_floor():
-    from custom_components.adaptive_comfort.core.park import fan_floor_w, gate_observation
+def test_solo_park_is_judged_by_the_settled_electrical_side():
+    from custom_components.adaptive_comfort.core.park import ParkObservation, park_observation
 
-    floor_1 = fan_floor_w(1)  # 20 + 55 = 75
-    # Solo park drawing fan-only power: extraction is phantom, forced to 0.
-    ext, active = gate_observation(floor_1 - 20.0, True, 250.0)
-    assert ext == 0.0 and active is False
-    # Solo park with real compression: extraction stands, active True.
-    ext, active = gate_observation(320.0, True, 250.0)
-    assert ext == 250.0 and active is True
-    # Sibling conditioning (ambiguous power): judge by extraction magnitude.
-    ext, active = gate_observation(600.0, False, 10.0)
-    assert active is False
-    ext, active = gate_observation(600.0, False, 200.0)
-    assert active is True
-    # No power reading at all: same magnitude fallback.
-    ext, active = gate_observation(None, True, 200.0)
-    assert active is True
+    # Fan-type: below the shared floor any thermal extraction is phantom.
+    assert park_observation(
+        solo=True, settled_compressing=False, extraction_w=250.0
+    ) == ParkObservation(0.0, False)
+    # Real compression with a fresh fit: extraction stands.
+    assert park_observation(
+        solo=True, settled_compressing=True, extraction_w=250.0
+    ) == ParkObservation(250.0, True)
+    # Compressing without a fresh fit is duty-only, never a fake 0 W active sample.
+    assert park_observation(
+        solo=True, settled_compressing=True, extraction_w=None
+    ) == ParkObservation(None, True)
+    # Unsettled or unqualified evidence teaches nothing (no thermal fallback).
+    assert park_observation(solo=True, settled_compressing=None, extraction_w=250.0) is None
 
 
-def test_gate_observation_scales_fan_floor_with_heads():
-    from custom_components.adaptive_comfort.core.park import fan_floor_w, gate_observation
+def test_shared_park_is_judged_by_fresh_extraction_only():
+    from custom_components.adaptive_comfort.core.park import (
+        IDLE_MAX_W,
+        ParkObservation,
+        park_observation,
+    )
 
-    # Two-head fan-type park ~100-130 W must stay below the gate (20+55*2=130).
-    floor_2 = fan_floor_w(2)
-    assert floor_2 == 130.0
-    ext, active = gate_observation(floor_2 - 10.0, True, 250.0, n_heads=2)
-    assert ext == 0.0 and active is False
-    ext, active = gate_observation(floor_2 + 50.0, True, 250.0, n_heads=2)
-    assert ext == 250.0 and active is True
-    # Tunable per-head: 20 + 70*2 = 160; 140 W fan-type park stays fan-only.
-    ext, active = gate_observation(140.0, True, 250.0, n_heads=2, per_head_w=70.0)
-    assert ext == 0.0 and active is False
+    assert park_observation(
+        solo=False, settled_compressing=True, extraction_w=10.0
+    ) == ParkObservation(10.0, False)
+    assert park_observation(
+        solo=False, settled_compressing=False, extraction_w=200.0
+    ) == ParkObservation(200.0, True)
+    assert park_observation(
+        solo=False, settled_compressing=True, extraction_w=IDLE_MAX_W
+    ) == ParkObservation(IDLE_MAX_W, False)
+    assert park_observation(solo=False, settled_compressing=True, extraction_w=None) is None
+
+
+def test_extraction_is_measured_in_the_park_direction():
+    from custom_components.adaptive_comfort.core.park import extraction_w
+
+    assert extraction_w(-300.0, MODE_COOL) == 300.0
+    assert extraction_w(300.0, MODE_COOL) == 0.0  # warming while cooling: none
+    assert extraction_w(300.0, MODE_HEAT) == 300.0
+    assert extraction_w(-300.0, MODE_HEAT) == 0.0
+
+
+def test_observe_files_duty_only_and_full_samples():
+    from custom_components.adaptive_comfort.core.park import ParkObservation
+
+    est = ParkEstimator()
+    est.observe(ParkObservation(None, True), 1.0)
+    assert est.samples == 0 and est.extraction_w is None  # duty only
+    est.observe(ParkObservation(200.0, True), 1.0)
+    assert est.samples == 1 and est.extraction_w == 200.0
+
+
+def test_mode_parks_keep_heat_and_cool_evidence_apart():
+    from custom_components.adaptive_comfort.core.park import ModeParks, ParkObservation
+
+    parks = ModeParks()
+    assert parks.active_mode == MODE_COOL
+    parks.active.observe(ParkObservation(300.0, True), 1.0)
+    assert parks.select(MODE_HEAT) is True
+    assert parks.select(MODE_HEAT) is False
+    assert parks.select("fan_only") is False and parks.active_mode == MODE_HEAT
+    assert parks.active.samples == 0  # heat starts from its own evidence
+    restored = ModeParks.from_dict(parks.to_dict())
+    assert restored.active_mode == MODE_HEAT
+    assert restored.by_mode[MODE_COOL].extraction_w == 300.0
+    assert restored.by_mode[MODE_HEAT].samples == 0
+
+
+def test_mode_parks_keep_pre_split_evidence_for_audit_only():
+    from custom_components.adaptive_comfort.core.park import ModeParks
+
+    mixed = ParkEstimator()
+    mixed.update(400.0, True, margin_k=1.0)
+    parks = ModeParks.from_dict(mixed.to_dict())
+    assert parks.legacy == mixed.to_dict()
+    assert all(est.samples == 0 for est in parks.by_mode.values())
+    again = ModeParks.from_dict(parks.to_dict())
+    assert again.legacy == mixed.to_dict()
 
 
 def test_multi_room_park_exploit_uses_per_room_load():
@@ -1150,20 +1195,24 @@ def test_margin_bin_edges():
 
 
 def test_control_state_key():
-    from custom_components.adaptive_comfort.core.power import (
-        control_state_key,
-        zone_depth_is_park,
-    )
+    from custom_components.adaptive_comfort.core.cop import activity_state, control_state_key
+    from custom_components.adaptive_comfort.core.power import HeadActivity
+    from custom_components.adaptive_comfort.core.types import STATE_COOLING, STATE_STANDBY
 
     assert control_state_key(True, False) == "conditioning"
     assert control_state_key(False, True) == "park"
     assert control_state_key(True, True) == "mixed"
     assert control_state_key(False, False) is None
-    assert zone_depth_is_park(-0.5) is False
-    assert zone_depth_is_park(0.0) is False
-    assert zone_depth_is_park(1.0) is True
-    assert zone_depth_is_park(None, parked_fallback=True) is True
-    assert zone_depth_is_park(None, parked_fallback=False) is False
+
+    def state(depth_k, parked=False, action=STATE_COOLING):
+        return activity_state([HeadActivity("z", 1, action, depth_k=depth_k, parked=parked)])
+
+    assert state(-0.5) == "conditioning"
+    assert state(0.0) == "conditioning"  # zero hold is not a positive hold
+    assert state(1.0) == "park"
+    assert state(None, parked=True) == "park"  # depth unknown: the park session decides
+    assert state(1.0, action=STATE_STANDBY) is None  # not running: no control state
+    assert state(None) == "conditioning"
 
 
 # --- residual-hold vs fan-type: entry target, live coil-dry, settle bounds -----
@@ -1368,27 +1417,6 @@ def test_want_off_undercond_steps_down_past_residual_edge():
     assert state.zone_park_margin["sat"] == 2.0 - controller.PARK_MARGIN_STEP_K
 
 
-def test_power_debounce_ignores_brief_crossings():
-    from custom_components.adaptive_comfort.core.park import (
-        PARK_DUTY_DEBOUNCE_S,
-        PowerDebounce,
-    )
-
-    d = PowerDebounce()
-    t = NOW
-    assert d.settle(t, 320.0) is None  # first sighting arms, no sample yet
-    assert d.settle(t + PARK_DUTY_DEBOUNCE_S - 1.0, 320.0) is None  # still settling
-    assert d.settle(t + PARK_DUTY_DEBOUNCE_S, 320.0) is True
-    # Brief dip below the floor: re-arm, no false inactive sample.
-    assert d.settle(t + PARK_DUTY_DEBOUNCE_S + 60.0, 40.0) is None
-    assert d.settle(t + PARK_DUTY_DEBOUNCE_S + 90.0, 320.0) is None  # flipped back
-    # Sustained fan-type draw then settles inactive.
-    assert d.settle(t + 500.0, 40.0) is None
-    assert d.settle(t + 500.0 + PARK_DUTY_DEBOUNCE_S, 40.0) is False
-    d.reset()
-    assert d.above is None and d.since is None
-
-
 def test_unintentional_overshoot_walks_past_idle_shelf():
     """Below lo lifts the mapped idle 0.5 K shelf one step (West field case)."""
     bins = _residual_bins(**{"0.5": 20.0})
@@ -1531,7 +1559,7 @@ def test_clear_park_session_pops_head_depth():
     state.zone_park_margin["z1"] = 1.5
     state.zone_park_ref["z1"] = 23.0
     state.zone_head_depth_k["z1"] = 1.5
-    controller._clear_park_session(state, "z1")
+    head_depth.release_hold(state, "z1", NOW)
     assert "z1" not in state.zone_head_depth_k
     assert "z1" not in state.zone_parked_since
     assert "z1" not in state.zone_park_margin
@@ -1649,20 +1677,6 @@ def test_stale_positive_depth_in_band_does_not_resurrect_session():
     assert "z1" not in state.zone_parked_since
     cmd = find_cmd(d, "z1")
     assert not holding(cmd)
-
-
-def test_hold_device_setpoint_monotone_on_falling_internal():
-    first = controller.hold_device_setpoint(22.9, 1.5, MODE_COOL, None, None)
-    assert first == 24.4
-    # Supply-air falls; depth unchanged → frozen last SP (not 21.0+1.5).
-    held = controller.hold_device_setpoint(21.0, 1.5, MODE_COOL, first, 1.5)
-    assert held == first
-    stepped = controller.hold_device_setpoint(21.0, 2.0, MODE_COOL, first, 1.5)
-    assert stepped == first + 0.5
-    stepped_down = controller.hold_device_setpoint(21.0, 1.0, MODE_COOL, first, 1.5)
-    assert stepped_down == first - 0.5
-    heat = controller.hold_device_setpoint(20.0, 2.0, MODE_HEAT, 18.0, 1.5)
-    assert heat == 17.5
 
 
 def test_park_overcorrected_held_emits():

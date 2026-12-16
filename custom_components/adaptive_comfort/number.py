@@ -16,6 +16,7 @@ from .const import DOMAIN
 from .coordinator import AdaptiveComfortRuntime
 from .core.types import Settings
 from .entity import AdaptiveComfortEntity, AdaptiveComfortZoneEntity
+from .intent import UserIntent
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -151,9 +152,8 @@ class HouseNumber(AdaptiveComfortEntity, NumberEntity):
         return self.entity_description.get_fn(self.runtime.settings)
 
     async def async_set_native_value(self, value: float) -> None:
-        self.entity_description.set_fn(self.runtime.settings, value)
-        self.runtime.request_save()
-        self.runtime.notify()
+        set_fn = self.entity_description.set_fn
+        await self.runtime.async_apply_intent(UserIntent(edit=lambda s: set_fn(s, value)))
 
 
 class ZoneOffsetNumber(AdaptiveComfortZoneEntity, NumberEntity):
@@ -173,6 +173,9 @@ class ZoneOffsetNumber(AdaptiveComfortZoneEntity, NumberEntity):
         return self.runtime.settings.zone_offsets.get(self.zone.config.zone_id, 0.0)
 
     async def async_set_native_value(self, value: float) -> None:
-        self.runtime.settings.zone_offsets[self.zone.config.zone_id] = value
-        self.runtime.request_save()
-        self.runtime.notify()
+        zid = self.zone.config.zone_id
+
+        def edit(settings: Settings) -> None:
+            settings.zone_offsets[zid] = value
+
+        await self.runtime.async_apply_intent(UserIntent(edit=edit))

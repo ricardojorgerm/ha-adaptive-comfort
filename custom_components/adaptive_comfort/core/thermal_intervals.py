@@ -1,0 +1,509 @@
+"""Synchronized thermal intervals: which ticks may teach which estimator.
+
+The HA adapter emits one ``ThermalTick`` per zone per control tick. The
+``ZoneIntervalBuilder`` integrates ticks into ~5 min ``ZoneInterval``s: the
+temperature increment over [t0, t1] paired with the time-averaged outdoor,
+house and indoor temperatures of exactly those ticks (no smoothed endpoints
+against a current outdoor reading). Any discontinuity drops the open
+interval, so a derivative never spans an unknown transition.
+
+Each closed interval is classified:
+
+* ``PASSIVE`` - every head in the house available and selected off, no
+  compression evidence, and the plant quiet for ``PASSIVE_SETTLE_S`` (coil,
+  supply-air and fabric decay after any head's run). Only these train the
+  passive model. A zone left idle while a sibling runs is *not* passive.
+* ``DELIVERY`` - this zone selects a compressor direction, with a phase
+  (start-up lag, steady, hold) so a lagging response is not read as the
+  wrong direction.
+* ``TAIL`` - this zone's own sole run just ended and the plant is otherwise
+  quiet but not yet settled: post-run decay that belongs to that episode.
+* ``UNSUPPORTED`` - anything else (sibling running, fan only, unavailable
+  or ambiguous heads, still settling after someone else's run).
+"""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from enum import StrEnum
+from typing import Protocol
+
+from .numeric import all_finite
+from .persisted import bump
+from .types import MODE_COOL, MODE_FAN, MODE_HEAT
+
+INTERVAL_S = 300.0
+MAX_TICK_GAP_S = 150.0
+PASSIVE_SETTLE_S = 2700.0  # three ~15 min fast (air / coil / supply) time constants
+DELIVERY_LAG_S = 600.0
+_REPORTED_DIRECTIONS = {"heating": MODE_HEAT, "cooling": MODE_COOL, "drying": MODE_COOL}
+
+
+def local_day(ts: float, local_hour: float) -> int:
+    """Local calendar day of an epoch instant (stable for UTC offsets < 12 h)."""
+    return round((ts - local_hour * 3600.0) / 86400.0)
+
+
+# -- head activity ----------------------------------------------------------------------
+
+
+class HeadReading(Protocol):
+    """Per-head observation consumed here (``heads.HeadObservation`` conforms)."""
+
+    @property
+    def available(self) -> bool: ...
+
+    @property
+    def selected_mode(self) -> str | None: ...
+
+    @property
+    def directions(self) -> frozenset[str] | None: ...
+
+    @property
+    def reported_action(self) -> str | None: ...
+
+    @property
+    def observed_ts(self) -> float: ...
+
+
+class ZoneActivity(StrEnum):
+    """What one zone's heads do this tick, from selection and reported action."""
+
+    OFF = "off"  # every head available and selected off
+    FAN = "fan"  # fan-only selected, no compressor direction
+    HEAT = "heat"
+    HEAT_IDLE = "heat_idle"  # heat selected, no head reports heating (hold / idle)
+    COOL = "cool"
+    COOL_IDLE = "cool_idle"
+    CONFLICT = "conflict"  # opposite compressor directions selected in one zone
+    UNKNOWN = "unknown"  # unavailable head, unknown or ambiguous (auto) selection
+
+    @property
+    def direction(self) -> str | None:
+        if self in (ZoneActivity.HEAT, ZoneActivity.HEAT_IDLE):
+            return MODE_HEAT
+        if self in (ZoneActivity.COOL, ZoneActivity.COOL_IDLE):
+            return MODE_COOL
+        return None
+
+    @property
+    def reported_active(self) -> bool:
+        return self in (ZoneActivity.HEAT, ZoneActivity.COOL)
+
+    @property
+    def group(self) -> str:
+        """Segment group: a direction, or the activity itself."""
+        return self.direction or self.value
+
+
+def zone_activity(
+    heads: Sequence[HeadReading], *, at_ts: float | None = None, max_age_s: float = 1800.0
+) -> ZoneActivity:
+    """Classify a zone's heads. Unknown is never mistaken for off."""
+    if not heads or not all(h.available for h in heads):
+        return ZoneActivity.UNKNOWN
+    if at_ts is not None and any(not 0.0 <= at_ts - h.observed_ts <= max_age_s for h in heads):
+        return ZoneActivity.UNKNOWN
+    selections = [h.directions for h in heads]
+    if any(d is None or len(d) > 1 for d in selections):
+        return ZoneActivity.UNKNOWN
+    directions: set[str] = set()
+    for d in selections:
+        directions |= d or frozenset()
+    reports = {h.reported_action for h in heads}
+    if reports.intersection({"preheating", "defrosting"}):
+        return ZoneActivity.UNKNOWN
+    active_modes = set()
+    for head, selected in zip(heads, selections, strict=True):
+        reported = _REPORTED_DIRECTIONS.get(head.reported_action)
+        if reported is None:
+            continue
+        if reported not in (selected or ()):
+            return ZoneActivity.CONFLICT
+        active_modes.add(reported)
+    if len(directions) > 1:
+        return ZoneActivity.CONFLICT
+    if not directions:
+        if "fan" in reports or any(h.selected_mode == MODE_FAN for h in heads):
+            return ZoneActivity.FAN
+        return ZoneActivity.OFF
+    direction = directions.pop()
+    if direction == MODE_HEAT:
+        return ZoneActivity.HEAT if direction in active_modes else ZoneActivity.HEAT_IDLE
+    return ZoneActivity.COOL if direction in active_modes else ZoneActivity.COOL_IDLE
+
+
+# -- ticks and intervals ------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class ThermalTick:
+    """One control-tick observation for one zone, built by the HA adapter.
+
+    ``plant_quiet``: every head in the house is available and selected off
+    and no compression evidence exists. ``sole_active``: every head outside
+    this zone is available and selected off.
+    """
+
+    ts: float
+    local_hour: float
+    t_in: float | None
+    temp_source: str | None
+    temp_trusted: bool
+    t_out: float | None
+    ambient_trusted: bool
+    activity: ZoneActivity
+    plant_quiet: bool
+    sole_active: bool
+    t_house: float | None = None
+    house_key: str | None = None  # composition of the house-other mean
+    door_open: bool = True
+    indoor_fans_on: bool = False
+    outdoor_exhaust_on: bool = False
+    solar_scale: float = 1.0
+    rain_sink_k_per_h: float = 0.0
+    w_in: float | None = None  # indoor humidity ratio from a trusted reading
+    w_out: float | None = None  # outdoor humidity ratio paired with trusted ambient
+    p_ac_w: float | None = None  # plant electrical residual; None when unqualified
+    temp_observed_ts: float | None = None  # actual room report, when given by the adapter
+
+
+@dataclass(frozen=True, slots=True)
+class ZoneInterval:
+    """Synchronized interval: endpoint temperatures and time-averaged inputs."""
+
+    start_ts: float
+    end_ts: float
+    t_start: float
+    t_end: float
+    t_in_mean: float
+    t_out_mean: float
+    t_house_mean: float | None
+    local_hour_mid: float
+    solar_scale: float = 1.0
+    rain_sink_k_per_h: float = 0.0
+    door_open: bool = True
+    indoor_fans_on: bool = False
+    outdoor_exhaust_on: bool = False
+    w_start: float | None = None
+    w_end: float | None = None
+    w_out_mean: float | None = None
+    w_in_mean: float | None = None
+
+    @property
+    def dt_h(self) -> float:
+        return (self.end_ts - self.start_ts) / 3600.0
+
+    @property
+    def rate_k_per_h(self) -> float:
+        return (self.t_end - self.t_start) / self.dt_h
+
+    @property
+    def day(self) -> int:
+        return local_day(0.5 * (self.start_ts + self.end_ts), self.local_hour_mid)
+
+    def measurement_problem(self) -> str | None:
+        """Check operands before computing a derivative or evaluating harmonics."""
+        optional = () if self.t_house_mean is None else (self.t_house_mean,)
+        if not all_finite(
+            (
+                *optional,
+                self.start_ts,
+                self.end_ts,
+                self.t_start,
+                self.t_end,
+                self.t_in_mean,
+                self.t_out_mean,
+                self.local_hour_mid,
+                self.solar_scale,
+                self.rain_sink_k_per_h,
+            )
+        ):
+            return "nonfinite"
+        if not INTERVAL_S <= self.end_ts - self.start_ts <= 2.0 * INTERVAL_S:
+            return "duration"
+        return None
+
+
+class IntervalKind(StrEnum):
+    PASSIVE = "passive"
+    DELIVERY = "delivery"
+    TAIL = "tail"
+    UNSUPPORTED = "unsupported"
+
+
+class DeliveryPhase(StrEnum):
+    STARTUP = "startup"  # within DELIVERY_LAG_S of the run's first reported activity
+    STEADY = "steady"
+    HOLD = "hold"  # direction selected, no head reports compression
+    TAIL = "tail"
+
+
+@dataclass(frozen=True, slots=True)
+class IntervalOutcome:
+    interval: ZoneInterval
+    kind: IntervalKind
+    reason: str | None = None  # why an interval is unsupported
+    direction: str | None = None
+    phase: DeliveryPhase | None = None
+    sole_active: bool = False
+    # Plant electrical Wh over exactly this interval (trapezoid over the same
+    # ticks); None when any tick lacked a qualified reading.
+    energy_wh: float | None = None
+    # Identity of the run a delivery or tail interval belongs to: the first
+    # tick that selected its direction (episodes never span two runs).
+    run_started_ts: float | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class TickResult:
+    elapsed_h: float
+    passive_observable: bool  # the plant is quiet and settled at this tick
+    closed: IntervalOutcome | None = None
+    discarded: str | None = None  # why an open interval was dropped
+
+
+@dataclass
+class _Run:
+    """This zone's current or last run in one direction."""
+
+    direction: str
+    started_ts: float  # first tick that selected the direction
+    active_since: float | None = None  # first tick a head reported compression
+    ended_ts: float | None = None
+    sole: bool = True  # no other zone ran at any tick of the run
+
+
+def _tick_problem(tick: ThermalTick) -> str | None:
+    if tick.t_in is None or not math.isfinite(tick.t_in):
+        return "temp_missing"
+    if not tick.temp_trusted:
+        return "temp_untrusted"
+    if tick.temp_observed_ts is not None and not (
+        math.isfinite(tick.temp_observed_ts) and tick.temp_observed_ts <= tick.ts
+    ):
+        return "temp_report_time"
+    if tick.t_out is None or not math.isfinite(tick.t_out) or not tick.ambient_trusted:
+        return "ambient_untrusted"
+    house = () if tick.t_house is None else (tick.t_house,)
+    if not all_finite((*house, tick.local_hour, tick.solar_scale, tick.rain_sink_k_per_h)):
+        return "inputs_nonfinite"
+    return None
+
+
+def _segment_key(tick: ThermalTick) -> tuple:
+    return (
+        tick.activity.group,
+        tick.temp_source,
+        tick.house_key,
+        tick.t_house is None,
+        tick.door_open,
+        tick.indoor_fans_on,
+        tick.outdoor_exhaust_on,
+    )
+
+
+def _trapezoid_mean(
+    ticks: Sequence[ThermalTick], value: Callable[[ThermalTick], float | None]
+) -> float | None:
+    """Time-weighted mean over the ticks; None when any value is missing."""
+    values = [value(t) for t in ticks]
+    if any(v is None or not math.isfinite(v) for v in values):
+        return None
+    total = sum(
+        0.5 * (values[i] + values[i + 1]) * (ticks[i + 1].ts - ticks[i].ts)
+        for i in range(len(ticks) - 1)
+    )
+    return total / (ticks[-1].ts - ticks[0].ts)
+
+
+def _integrate(ticks: Sequence[ThermalTick]) -> ZoneInterval:
+    first, last = ticks[0], ticks[-1]
+    span_h = (last.ts - first.ts) / 3600.0
+    w_in_mean = _trapezoid_mean(ticks, lambda t: t.w_in)
+    return ZoneInterval(
+        start_ts=first.ts,
+        end_ts=last.ts,
+        t_start=first.t_in,
+        t_end=last.t_in,
+        t_in_mean=_trapezoid_mean(ticks, lambda t: t.t_in),
+        t_out_mean=_trapezoid_mean(ticks, lambda t: t.t_out),
+        t_house_mean=_trapezoid_mean(ticks, lambda t: t.t_house),
+        # Elapsed epoch time, not averaged clock hours: robust to a DST jump.
+        local_hour_mid=(first.local_hour + 0.5 * span_h) % 24.0,
+        solar_scale=_trapezoid_mean(ticks, lambda t: t.solar_scale),
+        rain_sink_k_per_h=_trapezoid_mean(ticks, lambda t: t.rain_sink_k_per_h),
+        door_open=first.door_open,
+        indoor_fans_on=first.indoor_fans_on,
+        outdoor_exhaust_on=first.outdoor_exhaust_on,
+        w_start=first.w_in if w_in_mean is not None else None,
+        w_end=last.w_in if w_in_mean is not None else None,
+        w_out_mean=_trapezoid_mean(ticks, lambda t: t.w_out),
+        w_in_mean=w_in_mean,
+    )
+
+
+def _energy_wh(ticks: Sequence[ThermalTick]) -> float | None:
+    mean_w = _trapezoid_mean(ticks, lambda t: t.p_ac_w)
+    if mean_w is None:
+        return None
+    return mean_w * (ticks[-1].ts - ticks[0].ts) / 3600.0
+
+
+class ZoneIntervalBuilder:
+    """Accumulates one zone's ticks into synchronized intervals and classifies them.
+
+    Any discontinuity (tick gap, clock step, untrusted or switched source,
+    door / fan / house-composition change, change of activity group) drops
+    the open interval. Plant quiet time and the zone's run are tracked
+    across intervals; a gap resets both because what happened is unknown.
+    """
+
+    def __init__(
+        self,
+        *,
+        length_s: float = INTERVAL_S,
+        settle_s: float = PASSIVE_SETTLE_S,
+        lag_s: float = DELIVERY_LAG_S,
+    ) -> None:
+        self.length_s = length_s
+        self.settle_s = settle_s
+        self.lag_s = lag_s
+        self.plant_quiet_since: float | None = None
+        self.counts: dict[str, int] = {}
+        self._ticks: list[ThermalTick] = []
+        self._last_ts: float | None = None
+        self._run: _Run | None = None
+
+    @property
+    def open_start_ts(self) -> float | None:
+        """Start of the open interval: the boundary electrical energy integrates from."""
+        return self._ticks[0].ts if self._ticks else None
+
+    def add(self, tick: ThermalTick) -> TickResult:
+        previous = self._last_ts
+        if not math.isfinite(tick.ts):
+            self._run, self.plant_quiet_since, self._ticks = None, None, []
+            bump(self.counts, "discarded:clock_nonfinite")
+            return TickResult(0.0, False, discarded="clock_nonfinite")
+        if tick.ts == previous:
+            return TickResult(0.0, self._settled(tick.ts))
+        self._last_ts = tick.ts
+        if previous is not None and tick.ts < previous:
+            # Adopt the new timeline (no lockout after a clock step) but trust
+            # nothing that spanned it.
+            self._run, self.plant_quiet_since, self._ticks = None, None, []
+            bump(self.counts, "discarded:clock_backwards")
+            return TickResult(0.0, False, discarded="clock_backwards")
+        elapsed_s = 0.0 if previous is None else tick.ts - previous
+        discarded = None
+        if elapsed_s > MAX_TICK_GAP_S:
+            self._run, self.plant_quiet_since = None, None
+            discarded = "gap" if self._ticks else None
+            self._ticks = []
+        self._track(tick)
+        problem = _tick_problem(tick)
+        if problem is not None:
+            discarded = problem if self._ticks else discarded
+            self._ticks = []
+        elif self._ticks and _segment_key(self._ticks[0]) != _segment_key(tick):
+            discarded, self._ticks = "segment_change", []
+        closed = None
+        if problem is None:
+            self._ticks.append(tick)
+            if tick.ts - self._ticks[0].ts >= self.length_s:
+                closed = self._close()
+                self._ticks = [tick]
+        if discarded is not None:
+            bump(self.counts, f"discarded:{discarded}")
+        return TickResult(elapsed_s / 3600.0, self._settled(tick.ts), closed, discarded)
+
+    def _settled(self, ts: float) -> bool:
+        return self.plant_quiet_since is not None and ts - self.plant_quiet_since >= self.settle_s
+
+    def _track(self, tick: ThermalTick) -> None:
+        if not tick.plant_quiet:
+            self.plant_quiet_since = None
+        elif self.plant_quiet_since is None:
+            self.plant_quiet_since = tick.ts
+        direction = tick.activity.direction
+        run = self._run
+        if direction is None:
+            if not tick.sole_active:
+                self._run = None  # a sibling runs: the old tail is no longer this zone's alone
+            elif run is not None and run.ended_ts is None:
+                run.ended_ts = tick.ts
+            return
+        if run is None or run.direction != direction or run.ended_ts is not None:
+            run = self._run = _Run(direction, tick.ts)
+        if tick.activity.reported_active and run.active_since is None:
+            run.active_since = tick.ts
+        run.sole = run.sole and tick.sole_active
+
+    def _close(self) -> IntervalOutcome:
+        ticks = self._ticks
+        kind, reason, direction, phase = self._classify(ticks)
+        bump(self.counts, kind.value if reason is None else f"{kind.value}:{reason}")
+        run = self._run if direction is not None else None
+        return IntervalOutcome(
+            interval=_integrate(ticks),
+            kind=kind,
+            reason=reason,
+            direction=direction,
+            phase=phase,
+            sole_active=all(t.sole_active for t in ticks),
+            energy_wh=_energy_wh(ticks),
+            run_started_ts=None if run is None else run.started_ts,
+        )
+
+    def _classify(
+        self, ticks: Sequence[ThermalTick]
+    ) -> tuple[IntervalKind, str | None, str | None, DeliveryPhase | None]:
+        first = ticks[0]
+        start_report, end_report = first.temp_observed_ts, ticks[-1].temp_observed_ts
+        if start_report is not None and end_report is not None and end_report <= start_report:
+            return IntervalKind.UNSUPPORTED, "temp_report_repeated", None, None
+        activity = first.activity
+        direction = activity.direction
+        run = self._run
+        if direction is not None:
+            if not any(t.activity.reported_active for t in ticks):
+                phase = DeliveryPhase.HOLD
+            elif (
+                run is not None
+                and run.active_since is not None
+                and (first.ts - run.active_since < self.lag_s)
+            ):
+                phase = DeliveryPhase.STARTUP
+            else:
+                phase = DeliveryPhase.STEADY
+            return IntervalKind.DELIVERY, None, direction, phase
+        if activity is not ZoneActivity.OFF:
+            return IntervalKind.UNSUPPORTED, activity.value, None, None
+        if not all(t.plant_quiet for t in ticks):
+            return IntervalKind.UNSUPPORTED, "plant_active", None, None
+        if self._settled(first.ts):
+            return IntervalKind.PASSIVE, None, None, None
+        if run is not None and run.ended_ts is not None and run.sole:
+            return IntervalKind.TAIL, None, run.direction, DeliveryPhase.TAIL
+        return IntervalKind.UNSUPPORTED, "settling", None, None
+
+    def diagnostics(self) -> dict:
+        run = self._run
+        return {
+            "plant_quiet_since": self.plant_quiet_since,
+            "open_start_ts": self.open_start_ts,
+            "open_ticks": len(self._ticks),
+            "run": None
+            if run is None
+            else {
+                "direction": run.direction,
+                "started_ts": run.started_ts,
+                "active_since": run.active_since,
+                "ended_ts": run.ended_ts,
+                "sole": run.sole,
+            },
+            "counts": dict(self.counts),
+        }

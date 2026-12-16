@@ -2,7 +2,13 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
+from enum import StrEnum
+from typing import TYPE_CHECKING, Protocol
+
+if TYPE_CHECKING:
+    from .power import ElectricalEvidence
 
 # Head operating-state categories used for drift learning and gating.
 STATE_STANDBY = "standby"
@@ -25,6 +31,114 @@ PRESET_MANUAL = "manual"
 
 ROOM_TYPE_REGULAR = "regular"
 ROOM_TYPE_WET = "wet"
+
+
+# -- head observations and guard results (records shared by command and
+# assessment paths; ``heads`` and ``plant`` own the logic over them) ---------
+
+COMPRESSOR_DIRECTIONS = frozenset({MODE_HEAT, MODE_COOL})
+# Compressor directions a selected HA hvac mode can request. Modes absent
+# here (or no reading at all) are unknown and treated conservatively.
+_SELECTED_DIRECTIONS: dict[str, frozenset[str]] = {
+    "off": frozenset(),
+    "fan_only": frozenset(),
+    "heat": frozenset({MODE_HEAT}),
+    "cool": frozenset({MODE_COOL}),
+    "dry": frozenset({MODE_COOL}),
+    "heat_cool": COMPRESSOR_DIRECTIONS,
+    "auto": COMPRESSOR_DIRECTIONS,
+}
+_ACTION_STATES = {
+    "cooling": STATE_COOLING,
+    "drying": STATE_COOLING,
+    "heating": STATE_HEATING,
+    "preheating": STATE_HEATING,
+    "defrosting": STATE_HEATING,
+    "fan": STATE_FAN_ONLY,
+    "idle": STATE_STANDBY,
+    "off": STATE_STANDBY,
+}
+_SELECTED_STATES = {"cool": STATE_COOLING, "heat": STATE_HEATING, "fan_only": STATE_FAN_ONLY}
+
+
+def operating_state(selected_mode: str | None, reported_action: str | None) -> str:
+    """Drift/activity category: the reported action, else the selected mode."""
+    if selected_mode in (None, MODE_OFF):
+        return STATE_STANDBY
+    if reported_action in _ACTION_STATES:
+        return _ACTION_STATES[reported_action]
+    return _SELECTED_STATES.get(selected_mode, STATE_STANDBY)
+
+
+_CONDITIONING_MODES = {STATE_HEATING: MODE_HEAT, STATE_COOLING: MODE_COOL}
+
+
+def conditioning_mode(state: str | None) -> str | None:
+    """Plant direction an operating state conditions in; None when not conditioning."""
+    return _CONDITIONING_MODES.get(state)  # type: ignore[arg-type]
+
+
+@dataclass(frozen=True, slots=True)
+class HeadObservation:
+    """What one physical head reports, plus its device-frame error.
+
+    ``selected_mode`` keeps the last known value while ``available`` is
+    false so a lost head is never mistaken for an idle one.
+    ``achieved_depth_k`` is the signed depth its device setpoint realizes
+    against the live internal reading (cool ``sp - internal``, heat
+    ``internal - sp``). ``saturated`` marks a commanded depth the device
+    limits cannot express; ``reanchor_due`` marks a chase/zero-hold head
+    whose device setpoint left the commanded depth by the re-anchor epsilon.
+    """
+
+    entity_id: str
+    available: bool
+    selected_mode: str | None
+    reported_action: str | None
+    observed_ts: float
+    state_since: float
+    internal_c: float | None = None
+    device_sp_c: float | None = None
+    fan_setting: str | None = None
+    achieved_depth_k: float | None = None
+    saturated: bool = False
+    reanchor_due: bool = False
+
+    @property
+    def directions(self) -> frozenset[str] | None:
+        """Compressor directions the selection can request; None if unknown."""
+        if self.selected_mode is None:
+            return None
+        return _SELECTED_DIRECTIONS.get(self.selected_mode)
+
+    @property
+    def operating_state(self) -> str:
+        return operating_state(self.selected_mode if self.available else None, self.reported_action)
+
+
+@dataclass(frozen=True)
+class GuardResult:
+    """Legality of one action. ``release_ts`` is when it becomes legal."""
+
+    allowed: bool
+    guard: str | None = None
+    release_ts: float | None = None
+    scope: str = "zone"
+
+    @classmethod
+    def ok(cls) -> GuardResult:
+        return cls(True)
+
+    def as_dict(self) -> dict:
+        return {"guard": self.guard, "release_ts": self.release_ts, "scope": self.scope}
+
+
+class Handoff(StrEnum):
+    CLEAR = "clear"
+    CONFLICT = "conflict"
+    WAITING_FOR_LEGAL_STOP = "waiting_for_legal_stop"
+    STOPPING_OPPOSITE = "stopping_opposite"
+    CONFIRMING_CLEAR = "confirming_clear"
 
 
 @dataclass(frozen=True)
@@ -82,22 +196,6 @@ class UnconditionedRoom:
     @property
     def volume_m3(self) -> float:
         return self.area_m2 * self.height_m
-
-
-@dataclass(frozen=True)
-class HouseConfig:
-    grid_power_entity: str
-    battery_power_entity: str | None = None
-    battery_positive_discharging: bool = True
-    known_load_entities: tuple[str, ...] = ()
-    outdoor_temp_entity: str | None = None
-    weather_entity: str | None = None
-    presence_entity: str | None = None
-    multisplit: bool = True
-    contracted_kva: float = 3.45
-    power_factor: float = 1.0
-    default_target: float = 22.5
-    unconditioned: tuple[UnconditionedRoom, ...] = ()
 
 
 @dataclass
@@ -163,6 +261,9 @@ class Settings:
     # conditioning hold edge (cool lo / heat hi). Mirrored heads defer together.
     zone_quiet_night: dict[str, bool] = field(default_factory=dict)
 
+    # Highest explicitly approved stage. Evidence may reduce this at each decision.
+    predictive_control: str = "shadow"
+
     @property
     def limit_w(self) -> float:
         # 3.45 kVA -> 3450 W at PF 1.0 (Portuguese contracted power convention).
@@ -182,9 +283,13 @@ class ZoneSnapshot:
     occupied: bool | None = None  # None = no presence sensor
     is_on: bool = False  # any head actively conditioning
     head_state: str = STATE_STANDBY
-    pred_60m: float | None = None  # free-float prediction 60 min ahead
-    free_float: tuple[float, ...] = ()  # hourly free-float trajectory (24 h)
-    confidence: float = 0.0
+    # The house model's all-off forecast: ``free_float[i]`` is i hours from
+    # now (index 0 = now); ``pred_60m`` is its one-hour point.
+    pred_60m: float | None = None
+    free_float: tuple[float, ...] = ()
+    # The scorer's skill gate passed for this zone's passive forecast
+    # (``planning.passive_gate``). The only forecast-trust input.
+    free_float_trusted: bool = False
     draw_w: float | None = None  # learned total electrical draw of the zone
     enabled: bool = True
     # Park-behavior knowledge (from ParkEstimator): None until classified.
@@ -197,9 +302,10 @@ class ZoneSnapshot:
     # controller keep tracking a zone that is running out its minimum
     # runtime after the house has gone idle.
     head_mode: str | None = None
-    # Live head-frame readings (mean across mirrored heads) for depth re-anchor.
-    head_internal_temp: float | None = None
-    device_setpoint: float | None = None
+    # One observation per physical head (mirrors included). Device-frame
+    # translation stays in the adapter; core reads selected direction,
+    # availability, and the per-head re-anchor / saturation flags.
+    heads: tuple[HeadObservation, ...] = ()
     park_extraction_w: float | None = None  # sensed-room / per-head parked output (W)
     # Learned park depth (K) to start from on the next park entry.
     park_preferred_margin_k: float | None = None
@@ -228,9 +334,24 @@ class ZoneSnapshot:
     # instantaneous ΔT - a "how thermally central is this room to the rest
     # of the house" proxy (used as an anchor-selection tie-break).
     mixing_coupling_w_per_k: float | None = None
-    # AC overlay for demand cost (K/h): last on-period sensible / c_eff, else
-    # ± standing/c_eff (hold). None → controller keeps the pre-cost OOB rule.
-    q_hvac_k_per_h: float | None = None
+
+
+@dataclass(frozen=True)
+class ModeInputs:
+    """Inputs that depend on the conditioning direction (plan M6).
+
+    The adapter fills one record per direction before arbitration; the
+    controller resolves the elected direction's record after selection, so
+    a reversal never reuses the previous season's ledgers or loads. Missing
+    keys mean "no evidence for this direction" (priors apply).
+    """
+
+    cop_by_head_count: Mapping[int, float] = field(default_factory=dict)
+    cop_by_head_count_banded: Mapping[int, float] = field(default_factory=dict)
+    cop_by_depth: Mapping[float, float] = field(default_factory=dict)
+    cop_by_band: Mapping[str, float] = field(default_factory=dict)
+    # Zone id → zone-total standing load (W) in this direction.
+    standing_load_w: Mapping[str, float] = field(default_factory=dict)
 
 
 @dataclass
@@ -273,9 +394,42 @@ class HouseSnapshot:
     # threshold — plant-level min_on keys off these, not per-zone timers.
     p_ac: float | None = None
     compression_floor_w: float = 75.0
+    # Qualified compression evidence from the power pipeline. ``None`` means
+    # not supplied: the plant falls back to the shared p_ac threshold, and
+    # with no p_ac either the run clock holds (missing evidence).
+    compression_active: bool | None = None
+    # When present, even an unknown qualified phase supersedes raw watts.
+    electrical: ElectricalEvidence | None = None
     # 24 h compressor start rate (StartCounter.per_hour). Tevap-loading
     # helpers roll back above TEVAP_STARTS_MAX.
     starts_per_hour: float | None = None
+    # Direction-specific inputs (M6); empty → legacy flat fields above.
+    mode_inputs: Mapping[str, ModeInputs] = field(default_factory=dict)
+    # False on same-sample callbacks (user intent, meter react): decide and
+    # act, but do not step once-per-sample learning or depth adaptation.
+    adapt: bool = True
+
+    def inputs_for(self, mode: str) -> ModeInputs:
+        """Direction-specific inputs for ``mode`` (plan M6).
+
+        With ``mode_inputs`` populated, a direction without a record has no
+        evidence (never the other season's). Legacy snapshots carry flat
+        maps built for ``cop_by_band_mode``; they are reused only when that
+        tag is unset or matches.
+        """
+        if self.mode_inputs:
+            return self.mode_inputs.get(mode, ModeInputs())
+        if self.cop_by_band_mode not in (None, mode):
+            return ModeInputs()
+        return ModeInputs(
+            cop_by_head_count=self.cop_by_head_count,
+            cop_by_head_count_banded=self.cop_by_head_count_banded,
+            cop_by_depth=self.cop_by_depth,
+            cop_by_band=self.cop_by_band,
+            standing_load_w={
+                z.zone_id: z.standing_load_w for z in self.zones if z.standing_load_w is not None
+            },
+        )
 
 
 @dataclass
@@ -303,14 +457,28 @@ class ControllerState:
 
     mode: str = MODE_OFF  # active dominant mode: off/heat/cool
     mode_since: float = 0.0
+    # How ``mode`` was set: model | fallback | override | forced. Only a
+    # model/fallback election is protected by the Auto mode dwell.
+    mode_source: str = "model"
+    # Emergency reversal, scoped to one zone and one direction: the timer
+    # (override_since) never transfers between zones or directions.
     override_mode: str | None = None
     override_since: float = 0.0
+    override_zone: str | None = None
+    # A proposed reversal must be justified continuously. Restart breaks continuity.
+    planning_reversal: dict = field(default_factory=dict)
     zone_on: dict[str, bool] = field(default_factory=dict)
     zone_since: dict[str, float] = field(default_factory=dict)  # last on/off transition
     zone_last_cmd: dict[str, float] = field(default_factory=dict)
     zone_last_setpoint: dict[str, float] = field(default_factory=dict)
+    # Recent start / direction-change timestamps (plant start budget).
     zone_mode_changes: dict[str, list[float]] = field(default_factory=dict)
     zone_fan: dict[str, bool] = field(default_factory=dict)  # fan-assist active
+    # Fan-assist session: (start ts, opposite deviation K at start) to check
+    # the predicted effect appears; cancelled fans back off from this ts.
+    zone_fan_ref: dict[str, tuple[float, float]] = field(default_factory=dict)
+    zone_fan_backoff: dict[str, float] = field(default_factory=dict)
+    zone_last_heat: dict[str, float] = field(default_factory=dict)  # warm-coil / residual clock
     zone_last_cool: dict[str, float] = field(default_factory=dict)  # coil-wet lockout
     window_suggest_since: dict[str, float] = field(default_factory=dict)
     # Last time the zone left the window-suggest pool; grace clock is kept
@@ -327,6 +495,7 @@ class ControllerState:
     )  # park_samples at probe entry
     regime: str = "cycling"  # 'ventilate' | 'continuous' | 'cycling'
     regime_since: float = 0.0
+    regime_mode: str | None = None  # direction the regime dwell belongs to
     zone_park_margin: dict[str, float] = field(
         default_factory=dict
     )  # adaptive margin above internal (K)
@@ -371,11 +540,61 @@ class ControllerState:
     # recover inside the unwidened far-edge buffer.
     tevap_blocked: bool = False
     tevap_active: set[str] = field(default_factory=set)
+    # Transient (never persisted): last commanded mode per zone, so direction
+    # and hub-Off reconciliation re-assert on intent change, not on a stale
+    # pre-restart assumption about what the heads are doing.
+    zone_last_cmd_mode: dict[str, str] = field(default_factory=dict)
+
+    # Timestamp fields guarded against clock discontinuities (see clamp_future).
+    _TS_MAPS = (
+        "zone_since",
+        "zone_last_cmd",
+        "zone_parked_since",
+        "zone_last_park_probe",
+        "zone_last_park_abort",
+        "zone_last_cool",
+        "zone_last_heat",
+        "zone_fan_backoff",
+        "window_suggest_since",
+        "window_suggest_out_since",
+        "shed",
+    )
+    _TS_SCALARS = (
+        "mode_since",
+        "override_since",
+        "regime_since",
+        "anchor_since",
+        "plant_compress_since",
+        "plant_below_since",
+        "last_shed_action",
+    )
+
+    def clamp_future(self, now: float) -> None:
+        """Re-anchor timestamps from the future (backward clock jump) at ``now``.
+
+        Guards then wait at most one guard length from detection instead of
+        the size of the jump. Forward jumps need nothing: elapsed time only
+        satisfies guards sooner.
+        """
+        for name in self._TS_MAPS:
+            stamps = getattr(self, name)
+            for key, ts in stamps.items():
+                if ts > now:
+                    stamps[key] = now
+        for name in self._TS_SCALARS:
+            if getattr(self, name) > now:
+                setattr(self, name, now)
+        for key, starts in self.zone_mode_changes.items():
+            self.zone_mode_changes[key] = [min(t, now) for t in starts]
+        for key, (since, dev) in self.zone_fan_ref.items():
+            if since > now:
+                self.zone_fan_ref[key] = (now, dev)
 
     def to_dict(self) -> dict:
         return {
             "mode": self.mode,
             "mode_since": self.mode_since,
+            "mode_source": self.mode_source,
             "zone_on": dict(self.zone_on),
             "zone_since": dict(self.zone_since),
             "zone_track_delta": dict(self.zone_track_delta),
@@ -389,12 +608,16 @@ class ControllerState:
             "zone_head_depth_k": dict(self.zone_head_depth_k),
             "zone_force_chase_until": dict(self.zone_force_chase_until),
             "zone_fan": dict(self.zone_fan),
+            "zone_fan_ref": {k: list(v) for k, v in self.zone_fan_ref.items()},
+            "zone_fan_backoff": dict(self.zone_fan_backoff),
             "zone_last_cool": dict(self.zone_last_cool),
+            "zone_last_heat": dict(self.zone_last_heat),
             "zone_mode_changes": {k: list(v) for k, v in self.zone_mode_changes.items()},
             "window_suggest_since": dict(self.window_suggest_since),
             "window_suggest_out_since": dict(self.window_suggest_out_since),
             "regime": self.regime,
             "regime_since": self.regime_since,
+            "regime_mode": self.regime_mode,
             "anchor_zone": self.anchor_zone,
             "anchor_since": self.anchor_since,
             "plant_compress_since": self.plant_compress_since,
@@ -406,6 +629,7 @@ class ControllerState:
             "tevap_active": sorted(self.tevap_active),
             "override_mode": self.override_mode,
             "override_since": self.override_since,
+            "override_zone": self.override_zone,
             "sibling_sustain": {
                 rider: {sib: [ratio, samples] for sib, (ratio, samples) in subs.items()}
                 for rider, subs in self.sibling_sustain.items()
@@ -417,6 +641,7 @@ class ControllerState:
         st = cls()
         st.mode = data.get("mode", MODE_OFF)
         st.mode_since = data.get("mode_since", 0.0)
+        st.mode_source = str(data.get("mode_source", "model"))
         st.zone_on = dict(data.get("zone_on", {}))
         st.zone_since = dict(data.get("zone_since", {}))
         st.zone_track_delta = {
@@ -448,7 +673,14 @@ class ControllerState:
             str(k): float(v) for k, v in data.get("zone_force_chase_until", {}).items()
         }
         st.zone_fan = {str(k): bool(v) for k, v in data.get("zone_fan", {}).items()}
+        st.zone_fan_ref = {
+            str(k): (float(v[0]), float(v[1])) for k, v in data.get("zone_fan_ref", {}).items()
+        }
+        st.zone_fan_backoff = {
+            str(k): float(v) for k, v in data.get("zone_fan_backoff", {}).items()
+        }
         st.zone_last_cool = {str(k): float(v) for k, v in data.get("zone_last_cool", {}).items()}
+        st.zone_last_heat = {str(k): float(v) for k, v in data.get("zone_last_heat", {}).items()}
         st.zone_mode_changes = {
             str(k): [float(t) for t in v] for k, v in data.get("zone_mode_changes", {}).items()
         }
@@ -460,6 +692,8 @@ class ControllerState:
         }
         st.regime = str(data.get("regime", "cycling"))
         st.regime_since = float(data.get("regime_since", 0.0))
+        rmode = data.get("regime_mode")
+        st.regime_mode = str(rmode) if rmode in (MODE_HEAT, MODE_COOL) else None
         st.anchor_zone = data.get("anchor_zone")
         st.anchor_since = float(data.get("anchor_since", 0.0))
         st.plant_compress_since = float(data.get("plant_compress_since", 0.0))
@@ -473,14 +707,17 @@ class ControllerState:
             st.cop_widen_mode = None
         st.tevap_blocked = bool(data.get("tevap_blocked", False))
         st.tevap_active = {str(z) for z in data.get("tevap_active", [])}
+        # An override timer is only meaningful with its zone: older saves
+        # without one restart arbitration instead of transferring elapsed time.
+        ozone = data.get("override_zone")
         omode = data.get("override_mode")
-        st.override_mode = str(omode) if omode in (MODE_HEAT, MODE_COOL) else None
-        try:
-            st.override_since = float(data.get("override_since", 0.0))
-        except (TypeError, ValueError):
-            st.override_since = 0.0
-        if st.override_mode is None:
-            st.override_since = 0.0
+        if ozone is not None:
+            st.override_zone = str(ozone)
+            st.override_mode = str(omode) if omode in (MODE_HEAT, MODE_COOL) else None
+            try:
+                st.override_since = float(data.get("override_since", 0.0))
+            except (TypeError, ValueError):
+                st.override_zone, st.override_mode = None, None
         for rider, subs in data.get("sibling_sustain", {}).items():
             entry: dict[str, tuple[float, int]] = {}
             for sib, value in subs.items():
@@ -490,7 +727,35 @@ class ControllerState:
                     continue
             if entry:
                 st.sibling_sustain[str(rider)] = entry
+        # Local import: head_depth depends on this module.
+        from .head_depth import canonicalize_depths
+
+        canonicalize_depths(st)
         return st
+
+
+@dataclass(frozen=True)
+class DirectionStatus:
+    """Requested, elected and observed direction, reported separately (A2, §7)."""
+
+    requested: str  # hub HVAC mode
+    elected: str  # direction the controller acts in this sample
+    source: str  # forced | model | fallback | override | dwell | manual
+    observed_action: str | None  # every head's action; None = unknown/contradictory
+    conflicts: tuple[str, ...] = ()  # zones with a head selected against ``elected``
+    phase: Handoff | str = "clear"  # binding start interlock this sample
+    blockers: tuple[str, ...] = ()  # heads holding a start back
+    release_ts: float | None = None  # earliest release of the binding wait
+
+
+class PlanReview(Protocol):
+    """The planner's record of one decision (``planning.PlanReview``).
+
+    Records stay independent of the planner: consumers that need the plan
+    itself (advice) import ``planning``; everything else sees diagnostics.
+    """
+
+    def diagnostics(self) -> dict: ...
 
 
 @dataclass
@@ -502,3 +767,7 @@ class Decision:
     diag: dict
     # Zones where opening a window would beat mechanical cooling right now.
     window_suggestions: list[str] = field(default_factory=list)
+    direction: DirectionStatus | None = None
+    # Zone → binding guard of a wanted transition that is being held.
+    blocked: dict[str, GuardResult] = field(default_factory=dict)
+    planning_review: PlanReview | None = None

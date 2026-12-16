@@ -19,10 +19,15 @@ Two axes — do not conflate them:
    parked *extraction* (W of heat removed from the room model). This is
    not electrical fan watts. `idle` means almost no heat moved (<= IDLE_MAX_W);
    a quiet indoor fan still draws ~60-75 W on the meter.
-2. **Electrical compression** (fan floor / duty) — house `p_ac` below
-   `fan_floor_w(N)` means no compressor load (fan + electronics only:
-   fan-type park). That gates observations and duty bins; it is what
-   decides residual vs fan-type for control, not IDLE_MAX_W.
+2. **Electrical compression** (fan floor / duty) — the shared, debounced
+   ``power.ElectricalEvidence`` (qualified ``p_ac`` against
+   ``fan_floor_w(N)``) says whether the compressor runs. A solo park owns
+   that evidence; it gates observations and duty bins and decides residual
+   vs fan-type for control, not IDLE_MAX_W.
+
+Heat and cool hysteresis differ, so evidence is kept per compressor
+direction (``ModeParks``); pre-split estimators mixed seasons and are kept
+read-only for audit.
 
 Rather than assuming either device behavior, we park heads deliberately
 (bounded probes at first, exploitation once learned) and measure what
@@ -50,6 +55,10 @@ next park converges on what this head needs.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+from dataclasses import dataclass
+
+from .delivery import along
 from .types import MODE_COOL, MODE_HEAT
 
 # Thermal extraction thresholds for ParkEstimator.classification (W of heat
@@ -68,11 +77,6 @@ CLASSIFY_MIN_SAMPLES = 6
 # Floor = base + per_head * open_heads (per_head is HA-tunable).
 FAN_FLOOR_BASE_W = 20.0
 FAN_FLOOR_PER_HEAD_W = 55.0
-# Park duty samples on the 60 s control tick (not the 5 min thermal fit, and
-# not sub-minute meter edges). Power must sit on one side of the (per-zone)
-# fan floor for this long before a sample counts - brief modulation dips do
-# not flip duty.
-PARK_DUTY_DEBOUNCE_S = 60.0
 MARGIN_BIN_K = 0.5
 # Default / bounds re-exported as controller.PARK_MARGIN_* from MARGIN_*.
 DEFAULT_MARGIN_K = 1.0
@@ -179,58 +183,39 @@ def pick_depth_k(
     return covering, "depth_residual"
 
 
-def gate_observation(
-    p_ac_w: float | None,
-    solo: bool,
-    extraction_w: float,
-    n_heads: int = 1,
-    per_head_w: float | None = None,
-    base_w: float | None = None,
-) -> tuple[float, bool]:
-    """Power-gate a parked observation.
+def extraction_w(sensible_w: float, mode: str) -> float:
+    """Heat a park moves in its own direction (W, >= 0): cool removes, heat adds."""
+    return max(0.0, along(mode, sensible_w))
 
-    solo (no sibling conditioning): the house AC draw belongs to this park
-    alone, so below fan_floor_w(...) the session is fan-type (no compression)
-    - the thermal model's extraction estimate is phantom and is forced to
-    zero (that zero then feeds the idle side of thermal classification).
-    extraction_w is sensed-room / per-head frame (same as ParkEstimator).
-    Non-solo: electrical attribution is ambiguous; fall back to judging
-    activity from the extraction magnitude itself (IDLE_MAX_W).
+
+@dataclass(frozen=True)
+class ParkObservation:
+    """What one parked tick may teach. ``extraction_w`` None = duty-only sample."""
+
+    extraction_w: float | None
+    compressing: bool
+
+
+def park_observation(
+    *, solo: bool, settled_compressing: bool | None, extraction_w: float | None
+) -> ParkObservation | None:
+    """Gate one parked tick (None = nothing to learn).
+
+    Solo: the house electrical evidence belongs to this park alone. Below the
+    floor it is fan-type and any thermal extraction is phantom (forced to 0);
+    compressing with no fresh room-rate is a duty-only sample, never a fake
+    0 W active one. With a sibling running, electrical attribution is
+    ambiguous: judge activity from a fresh extraction magnitude only.
     """
-    if solo and p_ac_w is not None:
-        if p_ac_w < fan_floor_w(n_heads, per_head_w=per_head_w, base_w=base_w):
-            return 0.0, False
-        return max(0.0, extraction_w), True
-    return max(0.0, extraction_w), extraction_w > IDLE_MAX_W
-
-
-class PowerDebounce:
-    """Settles AC draw above/below a fan floor before duty samples count.
-
-    Returns None while the side is unknown or still inside the debounce
-    window after a crossing; True/False once power has been stable long enough.
-    """
-
-    def __init__(self) -> None:
-        self.above: bool | None = None
-        self.since: float | None = None
-
-    def reset(self) -> None:
-        self.above = None
-        self.since = None
-
-    def settle(self, now: float, p_ac_w: float | None, floor_w: float | None = None) -> bool | None:
-        if p_ac_w is None:
+    if solo:
+        if settled_compressing is None:
             return None
-        floor = fan_floor_w(1) if floor_w is None else floor_w
-        above = p_ac_w >= floor
-        if self.above is None or self.above != above:
-            self.above = above
-            self.since = now
-            return None
-        if self.since is None or now - self.since < PARK_DUTY_DEBOUNCE_S:
-            return None
-        return above
+        if not settled_compressing:
+            return ParkObservation(0.0, False)
+        return ParkObservation(extraction_w, True)
+    if extraction_w is None:
+        return None
+    return ParkObservation(extraction_w, extraction_w > IDLE_MAX_W)
 
 
 def usable_residual_bin(ext: float, duty: float, n: float) -> bool:
@@ -297,17 +282,12 @@ class ParkEstimator:
         duty += self.alpha * ((1.0 if action_active else 0.0) - duty)
         self.margin_bins[b] = [ext, duty, n]
 
-    def raise_preferred(self, margin_k: float) -> None:
-        """High-water mark: session needed at least this depth to hold."""
-        m = min(max(margin_k, MARGIN_MIN_K), MARGIN_MAX_K)
-        if m > self.preferred_margin_k:
-            self.preferred_margin_k = m
-
-    def settle_preferred(self, margin_k: float) -> None:
-        """Blend preferred toward a margin that held without overcorrection."""
-        m = min(max(margin_k, MARGIN_MIN_K), MARGIN_MAX_K)
-        self.preferred_margin_k += MARGIN_SETTLE_ALPHA * (m - self.preferred_margin_k)
-        self.preferred_margin_k = min(max(self.preferred_margin_k, MARGIN_MIN_K), MARGIN_MAX_K)
+    def observe(self, observation: ParkObservation, margin_k: float | None) -> None:
+        """Feed one gated observation (thermal + duty, or duty only)."""
+        if observation.extraction_w is None:
+            self.update_duty(observation.compressing, margin_k=margin_k)
+        else:
+            self.update(observation.extraction_w, observation.compressing, margin_k=margin_k)
 
     @property
     def classification(self) -> str:
@@ -434,3 +414,58 @@ class ParkEstimator:
         if est.residual_max_margin_k() is None and est.margin_bins:
             est.preferred_margin_k = min(est.preferred_margin_k, DEFAULT_MARGIN_K)
         return est
+
+
+PARK_SCHEMA = 2
+
+
+class ModeParks:
+    """Park evidence per compressor direction; heat and cool hysteresis differ.
+
+    ``active`` follows the house direction so readers (snapshot, sensors,
+    diagnostics) see the estimator for the mode being controlled; learners
+    write to the estimator of the observation's own direction.
+    """
+
+    def __init__(self) -> None:
+        self.by_mode: dict[str, ParkEstimator] = {
+            MODE_COOL: ParkEstimator(),
+            MODE_HEAT: ParkEstimator(),
+        }
+        self.active_mode = MODE_COOL
+        self.legacy: dict | None = None  # pre-split mixed-season estimator, audit only
+
+    @property
+    def active(self) -> ParkEstimator:
+        return self.by_mode[self.active_mode]
+
+    def select(self, mode: str) -> bool:
+        """Follow a heat/cool house direction; True when the active mode changed."""
+        if mode not in self.by_mode or mode == self.active_mode:
+            return False
+        self.active_mode = mode
+        return True
+
+    def to_dict(self) -> dict:
+        return {
+            "schema": PARK_SCHEMA,
+            "active_mode": self.active_mode,
+            "modes": {mode: est.to_dict() for mode, est in self.by_mode.items()},
+            "legacy": self.legacy,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping) -> ModeParks:
+        parks = cls()
+        if data.get("schema") != PARK_SCHEMA:
+            parks.legacy = dict(data)
+            return parks
+        modes = data.get("modes")
+        for mode in parks.by_mode:
+            raw = modes.get(mode) if isinstance(modes, Mapping) else None
+            if isinstance(raw, Mapping):
+                parks.by_mode[mode] = ParkEstimator.from_dict(raw)
+        parks.select(str(data.get("active_mode")))
+        legacy = data.get("legacy")
+        parks.legacy = dict(legacy) if isinstance(legacy, Mapping) else None
+        return parks

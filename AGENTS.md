@@ -5,8 +5,9 @@ Guide for AI agents (and humans in a hurry) contributing to this codebase.
 ## What this is
 
 A Home Assistant custom integration (`custom_components/adaptive_comfort/`) that acts as a
-self-learning whole-home thermostat for multi-split AC systems. It learns each room's thermal
-dynamics (1R1C model with outdoor + house-mixing coupling), disaggregates AC power from a
+self-learning whole-home thermostat for multi-split AC systems. It learns each room's passive
+thermal rates (1R1C fits with outdoor + house-mixing coupling), runs them inside one coupled RC
+house model that forecasts, scores its own forecasts, disaggregates AC power from a
 whole-house meter, and coordinates AC heads for comfort and efficiency.
 
 ## Architecture — the one invariant that matters
@@ -15,11 +16,15 @@ whole-house meter, and coordinates AC heads for comfort and efficiency.
 
 - `core/` imports nothing from Home Assistant and must stay that way. All physics, estimation,
   and decision logic lives here so it can be unit-tested without an HA harness.
-- `coordinator.py` (the runtime) is the only substantial HA-side module: it polls sensors,
-  builds a `HouseSnapshot` every 60 s, calls `controller.tick(snapshot, state)`, and executes
-  the returned `Command`s against real `climate` entities.
-- Entity platforms (`sensor.py`, `switch.py`, `number.py`, `climate.py`, `binary_sensor.py`)
-  are thin views over the runtime's state; they contain no logic.
+- `tests/test_architecture.py` enforces core layers (Map headings) over the **transitive**
+  import graph: model never reaches planner or assessment; assessment never reaches planner or
+  actuator, nor names `Command`/`tick`/…. A new core module must be added to `LAYERS`.
+- `coordinator.py` (the runtime) samples, learns, persists and owns the one control entry,
+  delegating inference/scoring to `prediction.py`, advisories to `advisory.py` and head I/O to
+  `actuation.py`. Every 60 s it builds a `HouseSnapshot`, calls `controller.tick`, and
+  delivers the returned `Command`s.
+- Entity platforms (`sensor.py`, `binary_sensor.py`, `switch.py`, `number.py`, `select.py`,
+  `climate.py`) are thin views over the runtime's state; they contain no logic.
 
 If you find yourself importing `homeassistant.*` inside `core/`, you are in the wrong layer.
 
@@ -27,20 +32,65 @@ If you find yourself importing `homeassistant.*` inside `core/`, you are in the 
 
 | Path | What lives there |
 |---|---|
-| `core/controller.py` | Pure decision engine: one tick from `HouseSnapshot` → `Decision` (mode arbitration, demand/helper selection, min-on/off guards, tracking-delta adaptation, shedding, fan assist, window suggestions). Orchestrates extracted helpers below. |
+| **core: model layer** | |
+| `core/model.py` | The single forward model: air + storage nodes, room links, aux boundaries, delivery paths, moisture, state filter. `observe` (only learner) / `forecast` (pure) / `passive_drift` (diagnostic) share one step. Passive rates come from `ThermalModel` (`PassiveRates.from_thermal`), never re-fit here. |
+| `core/rc_network.py` | Exact propagator for a symmetric thermal RC network. |
+| `core/linalg.py` | Small dense kernels (eigh, phi-functions, Cholesky, bounded LM MAP). |
+| `core/stats.py` | Bounded, exponentially forgotten sufficient statistics. |
+| `core/thermal.py` | Per-zone `ThermalModel`: a `PassiveFit` per door regime, `free_float_rate`, `sensible_power_w`, `q_transient`, solar/rain `q_eff`, `outdoor_airflow_m3h`, prior `c_eff_wh_per_k`, delivery evidence, zone COP. Learns only via `observe`. |
+| `core/passive_fit.py` | Passive 1R1C parameters: regularized fit, held-out promotion, validation, quarantine; `confidence()` / `stage` = fit maturity. |
+| `core/thermal_intervals.py` | `ZoneIntervalBuilder`: ~5 min intervals classified `PASSIVE` / `DELIVERY` / `TAIL` / discarded. |
+| `core/delivery.py` | Sign-checked AC response per interval, mode-split episode ledgers, prior-scaled `CopEstimate`. |
+| `core/response.py` | Delivery path (delay, ramp, coil store, duty), timing posteriors, episodes; owns `Direction` / `ZoneMode`. |
+| `core/moisture.py` | Zone moisture balance; indoor generation learned on qualified passive intervals (outdoor ACH only). |
+| `core/predictor.py` | `PredictorScorer`, the one forecast-skill pipeline: factual scores per (zone, `Phase`, direction, horizon) vs persistence; `late` / `missing` / `interrupted` / `counterfactual` / … counted, never scored. |
+| `core/cop.py` | House COP windows (`CopAccumulator`), mode-split `CopLedgers` / `CopHints`; legacy tables audit-only. |
+| `core/power.py` | `signed_load_w`, compression evidence (`ElectricalTracker`), `StartCounter`, `EnergyMerge`, `BaselineModel`, `DrawEstimator`, allocation, shedding math, `outdoor_band()`. |
+| `core/ambient.py` | Ambient vs equipment-biased outdoor (Kalman over the outdoor-unit probe's bias and weather), forecast prior, unconditioned-room boundaries. |
+| `core/source.py` | Source validity (`Observation` + `Quality`) and age / cadence (`SourceTracker`). |
+| `core/park.py` | Learned positive-depth ("parked") behavior per direction (`ModeParks`). Two axes: thermal class from extraction (`idle` ≤25 W, `residual` ≥60 W, else `unknown`; not fan watts) and electrical (below `fan_floor_w(N)` = fan-type, no compression). |
+| `core/drift.py` | Per-head internal-sensor offset by state and phase; room-reading fusion; *fallback* translation. |
+| `core/rls.py`, `core/series.py`, `core/psychro.py` | RLS + box-ridge solver; time-series ring buffer; psychrometrics. |
+| `core/persisted.py` | Section-wise decode helpers for learner state. |
+| **core: planner layer** | |
+| `core/controller.py` | `tick(snapshot, state, planner=None) → Decision`, orchestrating phases: `_settle_context` (bands, election) → `_select_zones` → `_consult_planner` → Manual / Off exits → regime, windows, fan assist, shedding → `_reconcile_direction` → `_emit_zone`. |
+| `core/planning.py` | Receding-horizon planner over `model.forecast` (`PlanReview`); gates `skill_gate` / `passive_gate` / `zone_gates` / `enabled_stages`; never mutates state. |
+| `core/comfort.py` | Bands, presets, envelope, demand setpoints, `effective_zone_occupied`, `forecast_trusted`, mode arbitration (`dominant_mode`). |
 | `core/cop_timing.py` | COP-timed efficiency-band widen (center fixed): band COP vs forecast, hysteretic `cop_widen_k`, Boost stretches only the conditioning edge. |
 | `core/regime.py` | Operating regime: `ventilate` / `continuous` / `cycling`, 15 min dwell, night-ventilate gating. |
-| `core/plant.py` | Compressor run clock (`plant_compress_since`), plant min_on, per-zone chatter / mode-change guards. |
-| `core/thermal.py` | Per-zone 1R1C `ThermalModel`: RLS fits of k_out / k_mix per door regime, effective capacitance, diurnal disturbance, `q_transient` overlay (off-period innovation; not written into RLS), forecast-conditioned solar/rain on `q_eff`, sensible power, COP estimation. Power is fit-consistent (`UA = c_eff·k`, `Q_ac = c_eff·(dT/dt − free_float_rate)`); outdoor *volume* flow for moisture stays `k_out·V`. |
-| `core/power.py` | Load composition (grid + battery − known loads), time-of-day `BaselineModel`, step-delta AC estimation, per-zone power allocation, shedding math, `outdoor_band()` for COP bookkeeping. |
-| `core/head_depth.py` | `HeadDepth`: current signed depth plus distinct chase floor, hold_since, hold_ref, probe clocks. `zone_park_margin` is the redundant d>0 mirror. |
-| `core/park.py` | Learned above-setpoint ("parked") head behavior. Two axes: (1) thermal class from extraction EWMA — `idle` ≤25 W heat removed, `residual` ≥60 W residual cooling, else `unknown` (not fan electrical watts); (2) electrical fan floor / duty — `p_ac` below `fan_floor_w(N)` is fan-type park (no compression). Fed by the runtime from the thermal model's sensible power while parked. |
-| `core/drift.py` | Per-head, per-operating-state internal-sensor offset learning (internal vs external reference). Used to correct readings and as *fallback* setpoint translation. |
-| `core/comfort.py` | Comfort band, presets (`effective_preset`), demand setpoints (center vs Away/vacant band-hold), `effective_zone_occupied` for zone presence gating, and model mode arbitration (`demand_integrals` over an 8 h free-float horizon with asymmetric exit). |
-| `core/types.py` | All dataclasses: `Settings`, `ZoneSnapshot`, `HouseSnapshot`, `Command` (signed `head_depth_k` only — HA/COP still use the token `"park"` for d>0), `ControllerState` (+ its persistence round-trip). |
-| `core/rls.py`, `core/series.py`, `core/psychro.py`, `core/simulator.py` | Recursive least squares, time-series ring buffer, psychrometrics, and a small sim house used by tests. |
-| `coordinator.py` | Runtime: sensor ingestion, estimator updates (`_update_estimators`, `_update_zone_estimators`), COP tables, persistence (`_persist`/restore), command execution (incl. tracking translation), diagnostics dump. Power-react is a lean path (heads+power+demand; full `controller.tick` only on shed engage/release). |
-| `tests/` | Pytest suite. `conftest.py` loads `pytest-homeassistant-custom-component` for the whole suite (needed by config-flow / any HA tests); most `core/` tests do not exercise HA APIs. |
+| `core/advice.py` | Diagnostic min-time advice: re-plans with one user timer relaxed; cannot command. |
+| **core: actuator, assessment, kernel** | |
+| `core/plant.py` | The one owner of timing guards: plant run clock / `plant_min_on`, per-zone start / stop legality. |
+| `core/heads.py` | `house_action`, the `Delivery` state machine (waiting → pending → confirmed / mismatch / timed_out / rejected), `direction_interlock`. |
+| `core/direction.py` | Shared-compressor direction reconciliation (switch / stop / hold) and `hub_off`. |
+| `core/head_depth.py` | `HeadDepth`: signed depth plus distinct chase floor, hold_since, hold_ref, probe clocks. `zone_park_margin` is the redundant d>0 mirror. |
+| `core/assessment.py` | `PassiveAssessment`: read-only equipment assessment → findings. |
+| `core/assessment_segment.py` | Episode segmentation from shared electrical evidence. |
+| `core/assessment_match.py` | Covariate matching vs reference episodes, day-block bootstrap. |
+| `core/assessment_integrity.py` | Meter counter / telemetry cross-checks. |
+| `core/assessment_types.py`, `core/assessment_codec.py` | Assessment records and their validating JSON codec. |
+| `core/types.py` | Shared dataclasses: `Settings`, `ZoneSnapshot`, `ModeInputs`, `HouseSnapshot`, `Command` (signed `head_depth_k` only — HA/COP still use the token `"park"` for d>0), `ControllerState` (+ persistence), `HeadObservation`, `Decision`. |
+| `core/numeric.py` | Finite-number guards; the one owner for every layer. |
+| `core/simulator.py` | Test-only `SimHouse` (1R1C truth) and `OracleHouse` (closed-loop oracle). |
+| **adapter** | |
+| `coordinator.py` | Runtime: sampling, `_update_estimators`, persistence (`_persist`/`_restore`), the one control entry `_async_control_locked`, bounded executor jobs, diagnostics. |
+| `prediction.py` | HA sample → model inputs; `infer` (observe + all-off forecast), scorer `score` / `register`, `passive_trusted`. |
+| `advisory.py` | Runs assessment and timer advice on the 60 s sample; no path to actuator or controller state. |
+| `actuation.py` | `Actuator`: per-head links (observation, `Delivery`, frozen hold reference), `Authority` (`adaptive` / `stop_only` under hub Off / `none` under Manual), stop-before-start ordering, interlocked direction starts, causal confirmation from head reports, persisted frozen refs. Never retries on its own clock. |
+| `head_frame.py` | The **only** room→head setpoint translator: `translate(command, observation, frozen, limits, fallback)` → `HeadTarget` per head; `annotate` fills achieved depth / saturation / `reanchor_due`. `DeviceLimits` quantizes and clamps. |
+| `intent.py` | `UserIntent` (mode + target + preset + settings edit as one revision) and `IntentQueue` (monotonic revisions; ordinary edits coalesce; hub Off is a barrier). |
+| `readings.py` | The one HA state → qualified `Observation` reader. |
+| `checkpoint.py` | Settings save / validated restore, section isolation, config fingerprints. |
+| `storage.py` | Atomic store with a `previous` rollback checkpoint. |
+| `telemetry.py` | Optional coil / compressor sensors (corroboration only). |
+| `operations.py` | In-memory timings and decision trace. |
+| `presence.py`, `fans.py` | Presence resolution; ventilation-fan state. |
+| `diagnostics.py` | Anonymized diagnostics export. |
+| `config_flow.py` | Hub entry plus zone / unconditioned-room subentries. |
+| `select.py` | `predictive_control` approval ceiling: `shadow` (default) or a stage. |
+| `climate.py`, `sensor.py`, `binary_sensor.py`, `switch.py`, `number.py`, `entity.py` | Hub climate, sensors, switches, tunables; entity bases. |
+| `__init__.py`, `const.py` | Entry setup / unload; constants. |
+| `tests/` | Pytest suite. `conftest.py` loads `pytest-homeassistant-custom-component` for the whole suite; most `core/` tests do not exercise HA APIs. |
 
 ## Key semantics and unit conventions (violating these breaks physics silently)
 
@@ -48,46 +98,74 @@ If you find yourself importing `homeassistant.*` inside `core/`, you are in the 
 - **Two coordinate frames for setpoints.** The controller thinks in *room frame* (external
   sensor). Heads regulate on their *internal* sensor, which reads ~3 K low while cooling
   (supply-air contamination). Translation between frames happens **only** in
-  `coordinator.py` command execution — either dynamically (signed head depth:
-  cool `internal + depth`, heat `internal − depth`; negative = chase track,
-  positive = hysteresis hold). **Positive depth is a frozen device SP**: do
-  not re-anchor `SP = internal + depth` against a falling supply-air reading
-  (West 22.9 → 21.0). While depth is unchanged the emitted device SP stays at
-  the last commanded value. When depth steps (`force`), SP moves by Δdepth from
-  that last commanded SP (cool: `last_sp + Δd`; a step-down can move toward
-  internal). Negative depth re-anchors every
-  `COMMAND_SPACING_S` or sooner when `|device_SP − ideal| ≥ HEAD_REANCHOR_EPS_K`
-  after `HEAD_REANCHOR_MIN_S`. Static `DriftEstimator.offset(state)` is the
-  fallback. Never translate anywhere else.
+  `head_frame.translate`, once per physical head — either dynamically (signed
+  head depth: cool `internal + depth`, heat `internal − depth`; negative = chase
+  track, positive = hysteresis hold). **Positive depth is a frozen device SP,
+  per head**: do not re-anchor `SP = internal + depth` against a falling
+  supply-air reading (West 22.9 → 21.0). While depth is unchanged each head's
+  emitted SP stays at *its own* last commanded value. When depth steps, each
+  head moves by Δdepth from its own reference (mirrors at 20 / 24 °C + 1 K cool
+  → 21 / 25 °C, never a shared zone SP). A reference is kept per head and mode
+  only after a hold send or a no-write hold confirmation; any non-hold target
+  (chase, off, other mode), a rejected send, or Manual drops it (the next hold
+  re-anchors on internal). Negative depth
+  re-anchors every `COMMAND_SPACING_S`, or after `HEAD_REANCHOR_MIN_S` when a
+  head reports `reanchor_due` (`|device_SP − ideal| ≥ REANCHOR_EPS_K`).
+  `saturated` flags a target the device range clipped; a mirror's +2 and −2
+  errors are reported per head and never averaged. Static
+  `DriftEstimator.offset(state)` is the fallback. Never translate anywhere else.
+- **One forward model.** `core/model.py` is the only forecaster; planner, mode integrals,
+  scorer and assessment all consume it. `ZoneSnapshot.free_float` / `pred_60m` are its hourly
+  all-off forecast (`prediction.infer`). Never add a second integrator.
 - **`sensible_power_w` is signed**: negative while cooling. It is
-  `c_eff · (dT/dt − free_float_rate)` — same rates `predict_free` integrates —
-  so standing load / COP / park extraction agree with the temperature model.
-  Transient COP samples are valid because the storage term is inside that excess.
+  `c_eff · (dT/dt − free_float_rate)` with the passive rates the model forecasts with, so
+  standing load / COP / park extraction agree with it. `C_eff` is a volume prior, never
+  learned: derived watts are prior-scaled. Only `PASSIVE` intervals (every head off, plant
+  quiet ≥ `PASSIVE_SETTLE_S`; idle beside a running sibling is *not* passive) train the fit;
+  `DELIVERY`/`TAIL` become sign-checked `delivery` evidence. `q_transient` is never fit.
+- **Two kinds of trust — never conflate them.** Fit maturity (`ThermalModel.confidence`) is
+  a diagnostic sensor only; no control path reads it. Forecast reliability is factual skill in
+  `PredictorScorer` (forecasts resolve *before* estimators learn the sample), judged by
+  `planning.skill_gate`. `ZoneSnapshot.free_float_trusted` = `planning.passive_gate`, read
+  only via `comfort.forecast_trusted`: untrusted zones get the conservative observed-demand
+  policy (no speculative starts, helpers, opposite-mode changes or fan assist).
+- **Predictive stages act only when approved AND evidence-gated.** `predictive_control`
+  (default `shadow`) approves `stop_hold → start_timing → coordination → efficiency_timing`
+  cumulatively; `planning.enabled_stages` keeps those whose `zone_gates` and prerequisites
+  pass; `_planning_faults` withhold all. The planner runs only on a fresh 60 s sample under
+  `Authority.ADAPTIVE`, on a deep-copied `ControllerState` with a 2.5 s bound (else the
+  baseline tick). A first action differing from the baseline needs its `required_stage`.
+  **Shadow = commands identical to the conservative path**; the plan is still recorded.
+  Guards, interlock, shedding, Manual and hub Off apply downstream of any plan.
 - **Multi-split constraint**: all heads share one compressor mode. Opposite-demand zones can
   only get `fan_only` (fan assist), and only after `COIL_DRY_S` — running a fan over a wet
   coil re-evaporates condensate and undoes latent work already paid for.
-- **Door regimes**: `ThermalModel.fits[door_open]` holds separate RLS fits. A regime with no
+- **Door regimes**: `ThermalModel.fits[door_open]` holds separate `PassiveFit`s. A regime with no
   samples *reports the other regime's fit* (`_fit` fallback); `fit_is_fallback()` tells you
   whether you're looking at learned or borrowed numbers. Diagnostics expose this flag —
   keep it honest. **No door sensor → assume open** (inter-room mixing by default); on
   restore, closed-fit history migrates into open when open is still empty.
-- **COP tables**: all ledgers are **mode-split** (`cool|…` / `heat|…`) so
-  seasons never mix. `cop_table` keys `"{mode}|{heads}"`; `cop_table_banded`
-  `"{mode}|{heads}|{band}"` with bands from `power.outdoor_band()` (mild/warm/hot);
-  `cop_table_state` `"{mode}|{conditioning|park|mixed}"` from signed depth
-  (`depth_k ≤ 0` → conditioning, `> 0` → park); `cop_table_depth`
-  `"{mode}|{±0.5}"` learns chase / zero-hold / hysteresis COP on the continuum
-  grid. Snapshot hints (`cop_by_head_count`, `cop_by_band`) filter to the
-  active controller mode. Samples file under that same mode only when an active
-  head also reports the matching `hvac_action` (`cop_sample_mode`) — mode-change
+- **COP is aligned ratio-of-sums windows** (`core/cop.py`): delivered thermal Wh /
+  qualified electrical Wh over 10–30 min where every zone's delivery intervals and the
+  electrical evidence align; otherwise discarded with a `Rejection` (idle, conflict, lag,
+  wrong direction, latent unknown, `LOW_POWER` < `MIN_MEAN_POWER_W`, …), never published.
+  Values are C_eff-prior-scaled estimates, not measured COP. Qualified `CopLedgers`
+  (persisted as `qualified_cop`, schema 5) are **mode-split** (`cool|…` / `heat|…`) so
+  seasons never mix: `heads` `"{mode}|{n}"`; `banded` `"{mode}|{n}|{band}"` with bands from
+  `power.outdoor_band()` (mild/warm/hot, trusted ambient only); `state`
+  `"{mode}|{conditioning|park|mixed}"` from signed depth (`depth_k ≤ 0` → conditioning,
+  `> 0` → park); `depth` `"{mode}|{±0.5}"` learns chase / zero-hold / hysteresis COP on
+  the continuum grid. Pre-qualification `cop_table*` (`cop_schema` ≤ 4; schema 2 bare keys
+  → `cool|…`) restore **audit-only** and never decide. Hints (`CopLedgers.hints`, ≥
+  `HINT_MIN_WINDOWS`) reach the controller per direction as `ModeInputs`
+  (`snap.inputs_for(mode)`); a direction without a record has no evidence. Windows file
+  only when an active head reports the matching `hvac_action` (`cop_sample_mode`) — mode-change
   lag skips the row rather than contaminating the other season. Head count and
   weather stay confounded inside a mode (3 heads ↔ hot afternoons) — never draw
   head-count conclusions from the unbanded table alone. Helper drop uses
   `cop_by_head_count_banded` (live outdoor band, demand vs demand+helpers).
   Missing either N key → spread (evaporator-first prior). Unbanded keys never
-  decide. Schema 2 bare keys
-  migrate into `cool|…` on restore; schema 4 adds the depth ledger.
-  Cold-start / thin tables: pack extra in-band coils (occupancy-blind, including
+  decide. Cold-start / thin tables: pack extra in-band coils (occupancy-blind, including
   past center toward the far edge) so a burst is not a solo cold coil. Learned
   banded `cop(N_demand) > cop(N_spread) × COP_TABLE_ADVANTAGE` consolidates.
   **Tevap-loading helpers** recruit off, in-band coils (including at-floor and
@@ -106,10 +184,18 @@ If you find yourself importing `homeassistant.*` inside `core/`, you are in the 
   Warning-band shed stays over `SHED_SUSTAINED_S` (30 s); critical/urgent is
   immediate.
 - **Persistence**: everything that must survive a restart goes through `coordinator._persist()`
-  / restore and the `to_dict`/`from_dict` pairs. If you add controller state or a setting,
-  wire all four places: dataclass, `to_dict`, `from_dict`, and the `_persist` settings dict
-  (+ restore key list) — and the switch/number entity if user-facing. Baseline slots carry
-  `schema` (2 = signed `compose_load`); older dumps wipe rather than subtract charge from a
+  / `_restore` and the `to_dict`/`from_dict` pairs; restore is per section
+  (`checkpoint.section`, `persisted.decode`), so one corrupt section resets alone. New
+  controller state: dataclass + `to_dict` + `from_dict`. New setting: the `Settings` field
+  persists automatically (`checkpoint.settings_dict`), but `checkpoint.restore_settings` only
+  restores bools, `_RANGES` numbers and named cases — add a validator or it silently resets —
+  plus the switch/number/select entity if user-facing. A changed config fingerprint
+  (`checkpoint.fingerprints`: zone, ambient, meter) drops only the evidence tied to it, plus
+  model, scorer, assessment, advice and `qualified_cop`. Before changing a stored format, add
+  the outgoing release's `tests/fixtures/store_<rev>.json` with a migration + downgrade test
+  (`tests/test_store_migrations.py`); `storage.py` keeps a `previous` checkpoint for
+  downgrade, and `docs/VALIDATION.md` holds the release matrix and rollback. Baseline slots carry
+  `schema` (2 = signed `signed_load_w`); older dumps wipe rather than subtract charge from a
   charge-inflated night median.
 
 - **Head depth is a signed 0.5 K continuum.** Cool device setpoint is
@@ -117,9 +203,9 @@ If you find yourself importing `homeassistant.*` inside `core/`, you are in the 
   residual hold; `0` = SP at live internal; negative = chase
   (`track_delta = −depth`). Under-conditioning steps `+2 → … → 0 → −chase`,
   floored at the **live tracking chase on the 0.5 grid** (not unbounded to
-  `−TRACK_DELTA_MAX`). Over-conditioning raises only up to the deepest
+  `−TRACK_DELTA_MAX_K`). Over-conditioning raises only up to the deepest
   **still COP/residual-useful** depth (`park_residual_max_margin_k` / edge;
-  `DEPTH_MAX` while unmapped). If extraction is ~none at the current depth,
+  `DEPTH_MAX_K` while unmapped). If extraction is ~none at the current depth,
   step down only when a shallower depth can restore useful in-band work;
   otherwise off (future overcooling). Coil-wet fan-type and weak residual
   cover step depth down rather than hard soft-release. `pick_depth_k` still
@@ -141,15 +227,18 @@ If you find yourself importing `homeassistant.*` inside `core/`, you are in the 
   learning and park sessions are suspended. Hub HVAC **Off** still force-stops children
   even under Manual (the one exception). Clearing Manual restores the prior preset.
   Shedding while Manual is intentionally off: the user owns the plant.
+  Enforcement is the actuator's `Authority`, not scattered checks: Manual refuses
+  every command and drops in-flight deliveries and frozen refs; hub Off admits
+  only stops (Manual or not). Takeover authority applies on receipt of the
+  intent, before the lock, so a decision already in flight cannot actuate after.
   **Do not re-arbitrate `state.mode` while Manual** (`mode_source = "manual"`): a
   pulldown below the band would otherwise elect heat and latch `MODE_DWELL_S`.
-  Predictor scoring records only while heads are off (`all_off_since`); MAE
-  sensors stay on the last scored sample until a full off horizon elapses.
+  The planner never runs under Manual or hub Off (`Authority` is not `adaptive`).
 - **Power is the only honest activity signal.** These heads report `hvac_action: cooling`
   through entire parks while the electrical record is bimodal (fan-only <60 W vs real
   compression >300 W) — the device cycles via an internal hysteresis around its own sensor.
   House `p_ac` is the electrical residual (`p_load − baseline`), never forced to 0 because
-  `hvac_action` reports idle. **Charging is the battery branch of `compose_load`**, not a
+  `hvac_action` reports idle. **Charging is the battery branch of `signed_load_w`** (`battery_discharge_w`), not a
   known-load entity (listing it there double-subtracts). Discharge is added so AC-on-battery
   stays in `p_load`; charge is subtracted. Shed demand is
   `max(p_grid, 120s peak, max(0, known + residual_p_ac − discharge))` — not
@@ -158,12 +247,16 @@ If you find yourself importing `homeassistant.*` inside `core/`, you are in the 
   Optional consumption entities are a **Wh ledger** (`EnergyMerge`, max vs sum); 0.25 kWh
   steps are not 60 s watts and never replace `p_ac` / park gating / `StartCounter`.
   Baseline *learning* stays gated on device quiet
-  (`_all_off_since`, including fan-only as busy). Park gating / StartCounter prefer a
-  *learned* baseline slot (`fallback=False`) so cross-slot medians do not invent phantom AC.
-  Parked observations are power-gated (`park.gate_observation`); extraction uses
-  `sensible_w` only when freshly fitted after park entry (`sensible_ts`). Never infer
-  compression from `hvac_action`. Duty samples run on the 60 s control tick (not the 5 min
-  thermal fit), with `PowerDebounce` / `PARK_DUTY_DEBOUNCE_S`. The per-margin `margin_bins`
+  (`_all_off_since`, including fan-only as busy). Compression has one definition
+  (`power.above_compression_floor`) and one debounce (`ElectricalTracker`, settle
+  `COMPRESSION_SETTLE_S`, stop `START_DEBOUNCE_S`); plant, `StartCounter`, park duty, COP and
+  the assessment all read its `ElectricalEvidence`, which uses only a *learned* baseline slot
+  (`fallback=False`) so cross-slot medians do not invent phantom AC. Shedding keeps its own
+  best-effort inputs and never waits on qualification. Parked observations are gated by
+  `park.park_observation` (solo: settled electrical side; shared: fresh extraction only);
+  extraction uses `sensible_w` only when freshly fitted after park entry (`sensible_ts`).
+  Never infer compression from `hvac_action`. Duty samples run on the 60 s control tick (not
+  the ~5 min thermal interval). The per-margin `margin_bins`
   map charts hysteresis: `fan_type_min_margin_k()` (shallowest fan-type shelf),
   `residual_max_margin_k()` (deepest still-compressing), `residual_edge_k()` (entry
   target between them), `current_is_fan_type(margin)` (live session class);
@@ -173,11 +266,22 @@ If you find yourself importing `homeassistant.*` inside `core/`, you are in the 
   scan + `_sample_power` + demand finalize + `notify`. Full `controller.tick` runs on that
   path **only when shed engage/release flips** (tracking-delta and park-margin adapt per
   tick and are not `COMMAND_SPACING_S`-gated). The 60 s tick owns `t_rm`, diurnal, baseline
-  EWMA, drift, thermal fits, moisture, park learners, and the optional energy Wh ledger
-  (`_sample_energy` — never on power-react, never as `p_ac`).
+  EWMA, drift, thermal fits, moisture, park learners, the optional energy Wh ledger
+  (`_sample_energy` — never on power-react, never as `p_ac`), forecast scoring/inference,
+  the planner, and the read-only advisories (a failure is logged, never interrupts).
+  **Three event paths, one control entry.** Ticks (`sample_id += 1`), user
+  intents (`async_apply_intent`) and meter reactions all decide through
+  `_async_control_locked` under `_control_lock`; intents and meter reactions
+  re-evaluate the same sample (learning keys on `sample_id`, never on the intent
+  revision). Meter and head-report bursts go through HA `Debouncer`s (first now,
+  trailing once). A meter reaction re-checks its shed condition after taking
+  the lock. Head reports only advance deliveries and release held sends — no
+  decision. Never await an HA state event while holding the lock. Unload marks
+  the runtime closed, shuts the debouncers, and saves under the lock.
 - **Regime policy owns the macro decision.** `_select_regime` picks per tick (15 min dwell):
-  `ventilate` when outdoor beats the coolest target by `REGIME_VENT_MARGIN_K` (forces the
-  grace-gated window flow — never hard-strands a hot room), `continuous` when aggregate
+  `ventilate` when outdoor beats the coolest target by `REGIME_VENT_MARGIN_K` (advice only:
+  widens window suggestions to every warm zone; only the `window_suggest` option delays a
+  start, for `WINDOW_GRACE_S`), `continuous` when aggregate
   `standing_load_w` can feed `REGIME_CONT_LOAD_FRACTION` of `REGIME_FLOOR_PER_HEAD_THERMAL_W
   × total heads` (~160 W/head — West 2-head night loads sit on this edge), else `cycling`.
   `auto_regime` off restores pre-regime semantics exactly. Heat shares the `continuous` path
@@ -207,15 +311,17 @@ If you find yourself importing `homeassistant.*` inside `core/`, you are in the 
   so advance horizons cannot keep digging past the floor — that overshoot was
   what made a later heat flip look like the bug. Cool priors fill gaps; heat
   requires learned `cop_by_band`. Diag: `cop_band_widen_k`, `cop_timing`. Park
-  overcool uses the efficiency band. Present-OOB demand uses an inaction-vs-`min_on`
-  comfort-cost comparison; in-band still uses `_prediction_justifies_run` so COP
-  advance survives. Pack extras residual-hold together so N and Tevap stay high;
+  overcool uses the efficiency band. A present breach creates reactive demand in
+  the elected direction. In-band demand uses `_prediction_justifies_run`. The
+  planner can change the run or stop decision within approved, validated stages.
+  Pack extras residual-hold together so N and Tevap stay high;
   None-preset starts at the breach and modulates (reactive-edge hold, shallow
   chase) — Eco/Away keep `energy_wait`. Quiet night vs pack: quiet wins on the
   sleeper; Eco/Away skip quiet. Coil temps never enter `tick`; ledgers adjudicate.
-- **Zone COP counts latent.** `update_cop` heat flow is sensible + latent; sensible-only
-  samples in humid rooms undercount delivered cooling by 30–50% and can fall below
-  `COP_MIN`, producing absurd or silently-rejected readings.
+- **Cooling COP counts latent.** Delivery intervals carry `latent_w` from the moisture
+  balance, and heat moved is sensible + latent; a cooling window whose latent is undefended
+  is rejected (`LATENT_UNKNOWN`), never filed sensible-only — that undercounts humid-room
+  cooling by 30–50% and falls below `delivery.COP_MIN`.
 - **Control history is want vs action.** Zone `want` is controller desire
   (`off`/`demand`/`helper`/`anchor`/`free_ride`); `control_state` is action (`off`/`demand`/`helper`/`park`/
   `runout`/`manual`/…). Action attributes carry `last_reason`, park margins/classification,
@@ -223,15 +329,16 @@ If you find yourself importing `homeassistant.*` inside `core/`, you are in the 
   plus `head_internal_temp`, `head_depth_k`, `track_delta`, `park_margin`,
   `park_extraction`, `park_classification`, `parked_zones`, `operating_regime`,
   `compressor_starts_per_hour`.
-- **Mode integrals include on zones.** `demand_integrals` uses no-AC free-float (including
-  while conditioning — `predict_free` is the counterfactual) over `MODE_HORIZON_H` (~8 h),
-  with temp persistence when confidence is low (for mixed houses). Manufactured-side skip
-  is **per-zone and nick-only** (`_skip_manufactured`: recent `zone_last_cool` / parked
-  hold + 1 h clock) — not a house-wide `state.mode` blank. A cooling head does
+- **Mode integrals include on zones.** `demand_integrals` uses the model's all-off forecast
+  (including while conditioning — `free_float` is the counterfactual) over `MODE_HORIZON_H`
+  (8 h), with flat temperature persistence for untrusted zones (for mixed houses).
+  Manufactured-side skip is **per-zone and symmetric** (`excursion_manufactured`: head in
+  that direction, positive hold, or `zone_last_cool`/`zone_last_heat` within
+  `MANUFACTURED_SKIP_S`) — not a house-wide `state.mode` blank. A cooling head does
   not add cold (overshoot ≠ heat demand); a heating head does not add warm. Seasonal
   present-excess and emergency override skip the same manufactured side. Enter cool/heat
   above `MODE_DEADBAND_KH`; hold until below `MODE_EXIT_KH` — but seasonal demotion is not
-  re-promoted by the exit hold. With **no** confident free-float yet, arbitration uses
+  re-promoted by the exit hold. With **no** trusted free-float yet, arbitration uses
   `fallback_mode` (outdoor season + indoor deviation), not flat persistence alone — so a
   winter sunlit room cannot command house cooling. Boost beats presence-Away and skips
   vacant band widen; Away/vacant demand setpoints hold near the band edge (not center).
@@ -264,41 +371,47 @@ If you find yourself importing `homeassistant.*` inside `core/`, you are in the 
 
 ## Control-loop cheatsheet (what happens each 60 s tick)
 
-1. Runtime ingests sensors → corrected zone temps (drift-aware), power composition, AC
-   estimate (baseline + step deltas), zone estimator updates (free-float fits when off;
-   COP/c_eff when conditioning).
-2. `controller.tick`: pick dominant mode (model-driven free-float prediction), select demand
-   + helper zones, apply min-on/min-off and mode-change rate guards, adapt per-zone tracking
-   delta, apply shedding/window/fan-assist policy, emit `Command`s.
-3. Runtime executes: translates each command to per-head device setpoints (tracking or drift
-   frame), fans out to mirrored heads, records transitions.
+Under `_control_lock`:
+
+1. Sample heads, power, ambient, zones; `prediction.score` resolves due forecasts **before**
+   `_update_estimators` learns (intervals, park, COP window); `advisory.observe`.
+2. `_async_infer` (bounded executor job): `model.observe` + all-off forecast → `free_float`.
+3. `_async_control_locked`: intents → authorize → snapshot → `controller.tick` (+ planner
+   when eligible) → `_async_execute` (`head_frame.translate` per head, `Actuator` delivers).
+4. `prediction.register` new forecasts; `advisory.review(decision)`.
 
 ## Testing & tooling
 
 ```bash
-pip install pytest ruff
-pytest tests -q                          # core logic; config-flow tests need the HA harness
-pip install -r requirements_test.txt     # adds pytest-homeassistant-custom-component
+pip install -r requirements_test.txt ruff   # conftest needs pytest-homeassistant-custom-component
 pytest tests -q
 ruff check . && ruff format .
 ```
 
 - Core tests build zones with the `make_zone`/`make_snapshot`/`warmed_state` helpers
   (see `tests/test_controller.py`); reuse them rather than hand-rolling snapshots.
+  `make_zone` defaults to `free_float_trusted=True`; pass `False` to test the conservative path.
 - `warmed_state` matters: fresh `ControllerState` timers block transitions via min-off guards
   and produce confusing "nothing happened" tests.
-- Physics tests use `core/simulator.py` (`SimHouse`/`SimRoom`) to generate consistent
-  trajectories; prefer it over synthetic constants when testing estimators.
-- CI: ruff, hassfest, HACS validation, pytest on Python 3.13.
+- Physics tests use `core/simulator.py` (`SimHouse`/`SimRoom`, `OracleHouse`) and
+  `tests/thermal_fixtures.py`; planning tests `tests/planning_oracle.py` /
+  `planning_support.py`; model tests `model_support.py`. Prefer them over synthetic constants.
+- `tests/test_architecture.py` (layers) and `tests/test_store_migrations.py` (fixtures) gate
+  structural and storage changes.
+- CI: ruff, hassfest, HACS validation, pytest on Python 3.13 (matrix in `docs/VALIDATION.md`).
 
 ## Gotchas learned the hard way
 
-- Commands are fire-and-forget (`blocking=False`); heads may unilaterally stop conditioning
+- Commands are fire-and-forget (`blocking=False`), so **dispatch is never success**: a
+  delivery confirms only on a head report with `observed_ts ≥ issued_ts` that meets the
+  target (selected mode, SP within half a device step), else it times out after
+  `ACK_TIMEOUT_S` or turns `mismatch`. Re-sends happen only when the controller
+  re-requests after timeout / reject / mismatch. Heads may unilaterally stop conditioning
   when their internal sensor crosses the device setpoint. Tracking control exists precisely
   because a static drift translation over-demands at run start and under-demands at run end
   (visible as sub-`min_on` hvac_action bursts in field data).
-- `p_ac` near cycle edges divides small numbers: gate COP publication on
-  `HOUSE_COP_MIN_POWER_W` and smooth with `HOUSE_COP_EMA_ALPHA`.
+- `p_ac` near cycle edges divides small numbers: COP is a ratio of window sums, never of
+  instantaneous snapshots, and windows below `cop.MIN_MEAN_POWER_W` are rejected.
 - The house may have zones with multiple mirrored heads and a single sensor
   (`n_rooms > 1`): per-head power is `allocated_w / n_rooms`, and thermal totals multiply
   back by `n_rooms`. Keep the two consistent. Park learning stays in the per-head

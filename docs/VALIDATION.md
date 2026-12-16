@@ -62,4 +62,77 @@ Use this after installing via HACS or manual copy on your Home Assistant instanc
 logger: custom_components.adaptive_comfort
 ```
 
+## Release matrix
+
+Every pull request and push to `main` runs `.github/workflows/ci.yml`; a release needs all four green:
+
+| Job | Command |
+|---|---|
+| lint | `ruff check .` and `ruff format --check .` |
+| tests | Python 3.13, `pip install -r requirements_test.txt`, `pytest tests -q` |
+| hassfest | `home-assistant/actions/hassfest` |
+| HACS | `hacs/action`, category `integration` |
+
+Minimums: Python 3.13 (`pyproject.toml`), Home Assistant 2025.4.0 (`hacs.json`).
+`tests/test_architecture.py` enforces the import layers in CI: no Home Assistant import under `core/`, no model module reaching the planner, and no assessment module reaching a command path. Any new core module has to be assigned a layer.
+
+## Reference fixtures
+
+- `tests/fixtures/store_<rev>.json` is the store written by each released revision whose layout changed. Each one was produced by running that revision's `_persist()` on a synthetic one-head zone, so none of them contains field data. `tests/test_store_migrations.py` restores every fixture and checks the documented migrations, including:
+  - legacy COP kept for audit only, with bare keys migrated to `cool|…`;
+  - the signed baseline wipe;
+  - legacy fits used only as prior centres, moved to the open regime when the zone has no door sensor;
+  - weak legacy drift;
+  - settings and guard clocks preserved.
+
+  The same file also tests downgrade from a future checkpoint or section schema.
+- Before a change to any persisted format ships, add the outgoing release's fixture plus a migration and downgrade test. Never build fixtures from field exports.
+- Physics and planning tests use synthetic trajectories (`core/simulator.py`, `tests/thermal_fixtures.py`, `tests/planning_oracle.py`).
+
+## Rollback
+
+Roll back immediately on any of these:
+
+- a missed explicit Off;
+- an action taken under Manual;
+- conflicting head commands;
+- a corrupt fit reaching control;
+- a large unexpected temperature excursion;
+- an overdue urgent action;
+- repeated delivery timeouts.
+
+1. **Disable the affected predictive capability.** Set the **Predictive control** select back to `shadow`, or to the last stage that was good (`stop_hold` → `start_timing` → `coordination` → `efficiency_timing`; each option also approves every option before it). `shadow` approves no stage, so the planner only scores: every first action is the conservative baseline's. Interlocks are separate from the stage setting: the actuator authority (Manual / Off), direction handoff, plant guards and shedding stay in force. The level is saved with the other user settings, and restore validates it.
+2. **Preserve the trace before you restart.** Download the diagnostics. `runtime.operations.trace` holds the last 64 decisions (revision, mode, want, commanded action, pending reason, rollback reason, shed) along with p95/p99 timings. It is kept in memory only.
+3. **Leave the rest alone.** Settings, guard clocks and frozen hold references survive restarts. The store keeps a `previous` checkpoint, and a build that finds a newer checkpoint schema falls back to it while keeping the latest user settings (including Off and Manual). Do not roll back to a release with a known broken dispatch path.
+
+Without any user action, predictive stages also withdraw for a tick when any of these holds:
+
+- outdoor or room evidence is untrusted;
+- electrical evidence is unqualified;
+- the model reports reasons;
+- a command is still awaiting acknowledgement.
+
+Manual and Off skip the planner completely. While shedding (or with any other sample fault, such as an unqualified meter or untrusted ambient) the plan is still made and recorded, but every stage is withheld, so commands come from the conservative path. A planning job that runs longer than 2.5 s or fails is discarded and that tick uses the baseline decision. Inference jobs are bounded the same way, and either kind of failure is recorded in `predictive.rollback_reason`.
+
+## Supported diagnostics
+
+The supported export is **Download diagnostics** on the integration entry. It contains:
+
+- `entry_data` and `subentries`, limited to an allow-list of configuration keys;
+- `runtime`: settings, power and electrical evidence, COP ledgers (legacy tables labelled audit-only), per-zone model, drift, park and predictor state, actuation status, the assessment and timer advice, and the operations trace.
+
+Before export, `diagnostics.py`:
+
+- drops coordinates, time zone, names and titles, device, unique, area and installation ids, serial numbers, presence configuration, and occupancy or presence history;
+- replaces the entry id with `hub`, subentry ids and titles with `room_N`, and every entity id with `entity_N`. The aliases are consistent within one dump, so joins between sections still work, but they do not carry over between dumps.
+
+## Support limits
+
+- With **multi-split** on (the default), all heads in an entry share one compressor direction. A zone that needs the opposite direction gets fan-only at most.
+- A grid power sensor is required. Compression is inferred from power, never from `hvac_action`.
+- Predictive stages stay in `shadow` until the owner approves them, and each one needs per-zone evidence: at least 12 independent events over 4 distinct days, plus bias, skill and calibration gates. A season without that evidence keeps conservative control.
+- Hardware assessment and timer advice are read-only: they never send a command, edit a timer or change a decision.
+- COP estimates depend on the heat capacity assumed from room volume.
+- **Equipment alert** mirrors current assessment findings. Stale or insufficient evidence produces `unknown`. Only a fresh assessment with no detected change produces `off`.
+
 Report issues at https://github.com/ricardojorgerm/ha-adaptive-comfort/issues with diagnostics attached.

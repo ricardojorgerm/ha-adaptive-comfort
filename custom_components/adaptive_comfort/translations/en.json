@@ -175,6 +175,18 @@
     }
   },
   "entity": {
+    "select": {
+      "predictive_control": {
+        "name": "Predictive control limit",
+        "state": {
+          "shadow": "Shadow only",
+          "stop_hold": "Stop and hold",
+          "start_timing": "Start timing",
+          "coordination": "Room coordination",
+          "efficiency_timing": "Efficiency timing"
+        }
+      }
+    },
     "climate": {
       "house_climate": {
         "state_attributes": {
@@ -228,6 +240,26 @@
         }
       },
       "compressor_starts_per_hour": { "name": "Compressor starts per hour" },
+      "equipment_assessment": {
+        "name": "Equipment assessment",
+        "state": {
+          "insufficient_evidence": "Insufficient evidence",
+          "no_detected_change": "No detected change",
+          "measurement_suspect": "Measurement suspect",
+          "room_response_change": "Room response change",
+          "system_review": "System review"
+        }
+      },
+      "timer_advice": {
+        "name": "Timer advice",
+        "state": {
+          "none": "None",
+          "min_on_costly": "Minimum on time costly",
+          "min_off_costly": "Minimum off time costly",
+          "low_output_sufficient": "Low output sufficient",
+          "uncertain": "Uncertain"
+        }
+      },
       "zone_temperature": { "name": "Temperature (corrected)" },
       "predicted_60m": { "name": "Predicted temperature +60 min" },
       "predictor_error": { "name": "Predictor error (MAE, 30 min)" },
@@ -279,6 +311,7 @@
       "park_extraction": { "name": "Park extraction" }
     },
     "binary_sensor": {
+      "equipment_alert": { "name": "Equipment alert" },
       "shedding_active": { "name": "Shedding active" },
       "house_occupied": { "name": "House occupied" },
       "conditioning_active": { "name": "Conditioning" },

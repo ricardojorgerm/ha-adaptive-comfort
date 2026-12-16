@@ -59,10 +59,18 @@ def _select_regime(snap: HouseSnapshot, mode: str, centers: dict[str, float]) ->
     return "cycling"
 
 
-def _apply_regime_dwell(state: ControllerState, proposed: str, now: float) -> str:
-    if state.regime_since == 0.0 or (
-        proposed != state.regime and now - state.regime_since >= REGIME_DWELL_S
+def _apply_regime_dwell(state: ControllerState, proposed: str, now: float, mode: str) -> str:
+    """Hysteresis within one conditioning direction.
+
+    The dwell belongs to the direction that selected the regime: a cool
+    ``ventilate`` label never survives a switch to heat (or off).
+    """
+    if (
+        state.regime_since == 0.0
+        or state.regime_mode != mode
+        or (proposed != state.regime and now - state.regime_since >= REGIME_DWELL_S)
     ):
         state.regime = proposed
         state.regime_since = now
+        state.regime_mode = mode
     return state.regime

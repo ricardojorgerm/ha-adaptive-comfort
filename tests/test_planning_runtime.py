@@ -1,0 +1,143 @@
+"""Forecast trust and planner authority through the real 60 s sample.
+
+Each test runs ``_async_tick``: HA sample → coupled model → snapshot →
+``controller.tick`` (planner inside) → actuator service calls.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+
+import pytest
+
+from custom_components.adaptive_comfort import coordinator
+from custom_components.adaptive_comfort.core import controller, planning
+from custom_components.adaptive_comfort.core.predictor import Phase
+from tests.test_actuation import Devices
+from tests.test_checkpoint import runtime
+from tests.test_planning_seam import Relaxing, skill
+
+
+def heat_runtime(hass, temp: float, level: str = "shadow"):
+    devices = Devices(hass, {"climate.head": ("off", 22.5, 22.5)})
+    rt = runtime(hass)
+    rt.settings.hvac_mode = "heat"
+    rt.settings.adaptive_blend = 0
+    rt.settings.predictive_control = level
+    hass.states.async_set("sensor.indoor", str(temp), {"unit_of_measurement": "°C"})
+    return rt, devices
+
+
+def capture_ticks(monkeypatch) -> list:
+    """Record every (snapshot, decision) the runtime decides with."""
+    seen = []
+    real = controller.tick
+
+    def tick(snap, state, planner=None):
+        decision = real(snap, state, planner)
+        seen.append((snap, decision))
+        return decision
+
+    monkeypatch.setattr(controller, "tick", tick)
+    return seen
+
+
+async def sample(hass, rt):
+    await rt._async_tick()
+    await hass.async_block_till_done()
+
+
+async def test_snapshot_carries_forecast_and_trust_follows_quiet_skill(hass, monkeypatch):
+    rt, _devices = heat_runtime(hass, 22.5)
+    seen = capture_ticks(monkeypatch)
+    await sample(hass, rt)
+    zone, snap = rt.zones["room"], seen[-1][0].zones[0]
+    assert len(snap.free_float) == 9
+    assert snap.free_float == zone.free_float and snap.pred_60m == zone.free_float[1]
+    assert not snap.free_float_trusted  # no scored evidence yet
+
+    scorer = rt.prediction.scorer
+    # Skill on active phases says nothing about the passive forecast.
+    monkeypatch.setattr(
+        scorer, "evidence", lambda key, now: None if key.phase is Phase.QUIET else skill()
+    )
+    await sample(hass, rt)
+    assert not seen[-1][0].zones[0].free_float_trusted
+
+    monkeypatch.setattr(scorer, "evidence", lambda key, now: skill(bias_k=0.5))
+    await sample(hass, rt)
+    assert not seen[-1][0].zones[0].free_float_trusted
+
+    monkeypatch.setattr(scorer, "evidence", lambda key, now: skill())
+    await sample(hass, rt)
+    assert seen[-1][0].zones[0].free_float_trusted
+    await rt.async_unload()
+
+
+def decided(seen):
+    _snap, decision = seen[-1]
+    return decision.commands, decision.diag["want"], decision.diag["demand"]
+
+
+async def test_shadow_planning_is_identical_to_the_non_predictive_path(hass, monkeypatch):
+    seen = capture_ticks(monkeypatch)
+    rt, devices = heat_runtime(hass, 20.0)
+    await sample(hass, rt)
+    assert rt.last_diag["planning"]["approved"] == []
+    assert seen[-1][1].planning_review is not None
+    shadow = (devices.calls, decided(seen))
+    await rt.async_unload()
+
+    rt, devices = heat_runtime(hass, 20.0)
+    monkeypatch.setattr(rt, "_planning_inputs", lambda snapshot: None)
+    await sample(hass, rt)
+    assert "planning" not in rt.last_diag
+    assert (devices.calls, decided(seen)) == shadow
+    assert devices.calls  # real demand was served
+    await rt.async_unload()
+
+
+def relaxing_model(monkeypatch, start_c: float) -> None:
+    """Plan with a known forecaster; authority, evidence and faults stay the runtime's."""
+    real = planning.PlanningInputs.from_model
+
+    def from_model(*args, **kw):
+        inputs = real(*args, **kw)
+        return dataclasses.replace(inputs, forecaster=Relaxing({"room": start_c}, push_k_h=6.0))
+
+    monkeypatch.setattr(coordinator.planning.PlanningInputs, "from_model", from_model)
+
+
+@pytest.mark.parametrize(("level", "starts"), [("shadow", True), ("start_timing", False)])
+async def test_approved_skilful_stage_commits_the_planners_choice(hass, monkeypatch, level, starts):
+    # 0.1 K below the band and recovering; a minimum heat run would overshoot.
+    rt, devices = heat_runtime(hass, 21.7, level)
+    relaxing_model(monkeypatch, 21.7)
+    monkeypatch.setattr(rt, "_planning_faults", lambda snapshot: ())
+    monkeypatch.setattr(rt.prediction.scorer, "evidence", lambda key, now: skill())
+    await sample(hass, rt)
+    assert bool(devices.calls) is starts
+    assert rt.last_diag["planning"]["committed"] == ({} if starts else {"room": False})
+    await rt.async_unload()
+
+
+async def test_approved_stage_without_evidence_withdraws_with_a_reason(hass, monkeypatch):
+    rt, devices = heat_runtime(hass, 21.7, "start_timing")
+    relaxing_model(monkeypatch, 21.7)
+    monkeypatch.setattr(rt, "_planning_faults", lambda snapshot: ())
+    await sample(hass, rt)
+    assert ("set_hvac_mode", "climate.head", "heat") in devices.calls
+    withdrawn = rt.last_diag["planning"]["withdrawn"]["room"]
+    assert withdrawn == {"start_timing": ["missing"], "stop_hold": ["missing"]}
+    await rt.async_unload()
+
+
+async def test_unsafe_sample_evidence_withholds_every_stage(hass, monkeypatch):
+    rt, devices = heat_runtime(hass, 21.7, "start_timing")
+    relaxing_model(monkeypatch, 21.7)
+    monkeypatch.setattr(rt.prediction.scorer, "evidence", lambda key, now: skill())
+    await sample(hass, rt)
+    assert ("set_hvac_mode", "climate.head", "heat") in devices.calls
+    reasons = rt.last_diag["planning"]["withdrawn"]["room"]["start_timing"]
+    assert "electrical_unqualified" in reasons
+    await rt.async_unload()

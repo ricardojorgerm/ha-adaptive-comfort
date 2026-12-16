@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any, ClassVar
 
 from homeassistant.components.climate import (
+    ATTR_HVAC_MODE,
     ClimateEntity,
     ClimateEntityFeature,
     HVACAction,
@@ -17,6 +18,7 @@ from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
 from .const import DOMAIN
 from .coordinator import AdaptiveComfortRuntime
+from .core.heads import HeadObservation, house_action, selection_conflict
 from .core.types import (
     MODE_AUTO,
     MODE_COOL,
@@ -29,6 +31,7 @@ from .core.types import (
     PRESET_NONE,
 )
 from .entity import AdaptiveComfortEntity
+from .intent import UserIntent
 
 HVAC_TO_CORE = {
     HVACMode.OFF: MODE_OFF,
@@ -37,6 +40,13 @@ HVAC_TO_CORE = {
     HVACMode.AUTO: MODE_AUTO,
 }
 CORE_TO_HVAC = {v: k for k, v in HVAC_TO_CORE.items()}
+OBSERVED_TO_ACTION = {
+    "heating": HVACAction.HEATING,
+    "cooling": HVACAction.COOLING,
+    "fan": HVACAction.FAN,
+    "idle": HVACAction.IDLE,
+    "off": HVACAction.OFF,
+}
 
 
 async def async_setup_entry(
@@ -83,20 +93,13 @@ class AdaptiveComfortClimate(AdaptiveComfortEntity, ClimateEntity):
         return CORE_TO_HVAC.get(self.runtime.settings.hvac_mode, HVACMode.AUTO)
 
     @property
-    def hvac_action(self) -> HVACAction:
-        if self.runtime.settings.hvac_mode == MODE_OFF:
-            return HVACAction.OFF
-        if self.runtime.manual_control:
-            return HVACAction.IDLE
-        active = self.runtime.controller_state.mode
-        any_on = any(z.is_on for z in self.runtime.zones.values())
-        if not any_on:
-            return HVACAction.IDLE
-        if active == MODE_HEAT:
-            return HVACAction.HEATING
-        if active == MODE_COOL:
-            return HVACAction.COOLING
-        return HVACAction.IDLE
+    def _heads(self) -> list[HeadObservation]:
+        return [obs for zone in self.runtime.zones.values() for obs in zone.heads]
+
+    @property
+    def hvac_action(self) -> HVACAction | None:
+        """What the heads report, not what was requested; None if contradictory."""
+        return OBSERVED_TO_ACTION.get(house_action(self._heads))
 
     @property
     def target_temperature(self) -> float:
@@ -115,31 +118,43 @@ class AdaptiveComfortClimate(AdaptiveComfortEntity, ClimateEntity):
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
+        runtime = self.runtime
+        direction = runtime.direction
         return {
-            "dominant_mode": self.runtime.controller_state.mode,
-            "mode_source": self.runtime.mode_source,
-            "shedding_active": self.runtime.shedding_active,
-            "effective_preset": self.runtime.effective_preset,
-            "manual_control": self.runtime.manual_control,
-            "house_occupied": self.runtime.house_occupied,
+            "dominant_mode": runtime.controller_state.mode,
+            "mode_source": runtime.mode_source,
+            "shedding_active": runtime.shedding_active,
+            "effective_preset": runtime.effective_preset,
+            "manual_control": runtime.manual_control,
+            "house_occupied": runtime.house_occupied,
+            "observed_action": house_action(self._heads),
+            "selection_conflict": selection_conflict(self._heads),
+            "direction_phase": None if direction is None else str(direction.phase),
+            "direction_blockers": [] if direction is None else list(direction.blockers),
+            "direction_release_ts": None if direction is None else direction.release_ts,
+            "intent_revision": runtime.intents.received,
+            "applied_revision": runtime.intents.applied,
+            "pending_heads": runtime.actuator.pending(),
         }
 
     async def async_set_temperature(self, **kwargs: Any) -> None:
-        if (temp := kwargs.get(ATTR_TEMPERATURE)) is not None:
-            self.runtime.settings.target = float(temp)
-            self.runtime.request_save()
-            self.runtime.notify()
+        """Target and, when given, HVAC mode in one revision (A1)."""
+        mode = kwargs.get(ATTR_HVAC_MODE)
+        if mode is not None:
+            self._valid_mode_or_raise("hvac", mode, self.hvac_modes)
+        temp = kwargs.get(ATTR_TEMPERATURE)
+        await self.runtime.async_apply_intent(
+            UserIntent(
+                hvac_mode=None if mode is None else HVAC_TO_CORE[HVACMode(mode)],
+                target=None if temp is None else float(temp),
+            )
+        )
 
     async def async_set_hvac_mode(self, hvac_mode: HVACMode) -> None:
-        self.runtime.settings.hvac_mode = HVAC_TO_CORE.get(hvac_mode, MODE_AUTO)
-        self.runtime.request_save()
-        self.runtime.notify()
+        await self.runtime.async_apply_intent(UserIntent(hvac_mode=HVAC_TO_CORE[hvac_mode]))
 
     async def async_set_preset_mode(self, preset_mode: str) -> None:
-        if preset_mode in self._attr_preset_modes:
-            self.runtime.set_preset(preset_mode)
-            self.runtime.request_save()
-            self.runtime.notify()
+        await self.runtime.async_apply_intent(UserIntent(preset=preset_mode))
 
     async def async_turn_off(self) -> None:
         await self.async_set_hvac_mode(HVACMode.OFF)

@@ -24,8 +24,10 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
+from .advisory import ADVICE_STATES
 from .const import DOMAIN
 from .coordinator import AdaptiveComfortRuntime, ZoneRuntime
+from .core.assessment_types import AssessmentState
 from .entity import AdaptiveComfortEntity, AdaptiveComfortZoneEntity
 
 
@@ -166,11 +168,7 @@ HOUSE_SENSORS: tuple[HouseSensorDescription, ...] = (
         state_class=SensorStateClass.MEASUREMENT,
         entity_category=EntityCategory.DIAGNOSTIC,
         value_fn=lambda r: _round(r.house_cop, 2),
-        attr_fn=lambda r: {
-            "by_mode_heads": {k: round(v[0], 2) for k, v in r.cop_table.items()},
-            "by_mode_band": {k: round(v[0], 2) for k, v in r.cop_table_banded.items()},
-            "by_mode_state": {k: round(v[0], 2) for k, v in r.cop_table_state.items()},
-        },
+        attr_fn=lambda r: r.house_cop_attributes(),
     ),
     HouseSensorDescription(
         key="model_confidence",
@@ -222,6 +220,24 @@ HOUSE_SENSORS: tuple[HouseSensorDescription, ...] = (
             "events_24h": sum(r.starts.by_state(time.time()).values()),
         },
     ),
+    HouseSensorDescription(
+        key="equipment_assessment",
+        translation_key="equipment_assessment",
+        device_class=SensorDeviceClass.ENUM,
+        options=list(AssessmentState),
+        entity_category=EntityCategory.DIAGNOSTIC,
+        value_fn=lambda r: r.advisory.assessment.status(time.time()).state.value,
+        attr_fn=lambda r: r.advisory.assessment_attributes(r, time.time()),
+    ),
+    HouseSensorDescription(
+        key="timer_advice",
+        translation_key="timer_advice",
+        device_class=SensorDeviceClass.ENUM,
+        options=list(ADVICE_STATES),
+        entity_category=EntityCategory.DIAGNOSTIC,
+        value_fn=lambda r: r.advisory.advice_state(time.time()),
+        attr_fn=lambda r: r.advisory.advice_attributes(r, time.time()),
+    ),
 )
 
 
@@ -250,9 +266,9 @@ def _drift_attrs(zone: ZoneRuntime, _r: AdaptiveComfortRuntime) -> dict:
 def _predictor_attrs(zone: ZoneRuntime, r: AdaptiveComfortRuntime) -> dict:
     stats = r.predictor_stats(zone.config.zone_id)
     attrs: dict[str, Any] = {f"{horizon}m": values for horizon, values in stats.items()}
-    attrs["pending"] = r.predictor_scorer.pending_count(zone.config.zone_id)
-    attrs["blocked"] = zone.all_off_since is None
-    last_ts = r.predictor_scorer.last_scored_ts(zone.config.zone_id, 30)
+    attrs["pending"] = r.predictor_scorer.open_count(zone.config.zone_id)
+    attrs["blocked"] = not zone.temp_trusted
+    last_ts = stats.get(30, {}).get("last_ts")
     if last_ts is not None:
         attrs["last_scored"] = last_ts
     return attrs
@@ -452,7 +468,7 @@ ZONE_SENSORS: tuple[ZoneSensorDescription, ...] = (
         entity_category=EntityCategory.DIAGNOSTIC,
         value_fn=lambda z, r: _round(z.head_internal_temp, 2),
         attr_fn=lambda z, r: {
-            "device_setpoint": None if z.device_setpoint is None else round(z.device_setpoint, 2),
+            "device_setpoints": {h.entity_id: h.device_sp_c for h in z.heads},
             "room_temp": None if z.temp is None else round(z.temp, 2),
             "track_delta_k": r.controller_state.zone_track_delta.get(z.config.zone_id),
         },

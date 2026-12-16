@@ -1,0 +1,148 @@
+"""Room-frame commands to head device setpoints, and back: the one translation.
+
+Heads regulate on their internal sensor; the controller speaks signed depth.
+Cool device setpoint = ``internal + depth``, heat = ``internal - depth``.
+Negative depth chases and re-anchors on the live internal reading. Positive
+depth is a frozen hold **per physical head** (plan A9): each head keeps its
+own last commanded setpoint and a depth step moves that setpoint by Δdepth,
+so a falling supply-air reading never walks the hold down and mirrors at
+different internals keep their own references (20/24 °C at +1 K cool enter
+at 21/25 °C). The same functions translate dispatch and annotate observed
+mismatch, so frame arithmetic exists nowhere else.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, replace
+
+from .core.controller import quantize_setpoint
+from .core.heads import HeadObservation, HeadTarget
+from .core.response import ZoneLimits
+from .core.types import MODE_COOL, MODE_FAN, MODE_HEAT, MODE_OFF, Command
+
+# Chase / zero-hold device setpoint error that makes a re-send worthwhile.
+REANCHOR_EPS_K = 0.5
+
+
+@dataclass(frozen=True, slots=True)
+class DeviceLimits:
+    """What one head accepts, from its own HA attributes."""
+
+    min_c: float = 16.0
+    max_c: float = 30.0
+    step_c: float = 0.5
+    modes: frozenset[str] = frozenset()
+
+    @property
+    def tolerance_k(self) -> float:
+        return self.step_c / 2.0
+
+    def quantize(self, value: float) -> float:
+        return quantize_setpoint(value, self.min_c, self.max_c, self.step_c)
+
+    def saturates(self, value: float) -> bool:
+        stepped = round(value / self.step_c) * self.step_c
+        return not self.min_c - 1e-9 <= stepped <= self.max_c + 1e-9
+
+
+def command_depth(command: Command) -> float | None:
+    """Signed depth of a command (tracking-only commands chase at -delta)."""
+    if command.head_depth_k is not None:
+        return float(command.head_depth_k)
+    if command.track_delta is not None:
+        return -float(command.track_delta)
+    return None
+
+
+def _realize(mode: str, internal_c: float, depth_k: float) -> float:
+    return internal_c + depth_k if mode == MODE_COOL else internal_c - depth_k
+
+
+def translate(
+    command: Command,
+    obs: HeadObservation,
+    frozen: HeadTarget | None,
+    limits: DeviceLimits,
+    fallback_sp_c: float,
+) -> HeadTarget | None:
+    """Device target for one head, or None when this head cannot express it.
+
+    ``frozen`` is this head's last positive-depth target. ``fallback_sp_c``
+    is the drift-translated room setpoint, used only without depth or
+    without an internal reading for a chase; a hold never falls back.
+    """
+    mode = command.hvac_mode
+    if mode == MODE_OFF:
+        return HeadTarget(MODE_OFF)
+    if mode == MODE_FAN:
+        return HeadTarget(MODE_FAN) if MODE_FAN in limits.modes else None
+    if mode not in (MODE_HEAT, MODE_COOL):
+        return None
+    depth = command_depth(command)
+    internal = obs.internal_c
+    if depth is not None and depth > 0.0:
+        if frozen is not None and frozen.frozen and frozen.mode == mode:
+            step = depth - float(frozen.depth_k)
+            raw = float(frozen.device_sp_c) + (step if mode == MODE_COOL else -step)
+        elif internal is not None:
+            raw = _realize(mode, internal, depth)
+        else:
+            return None
+    elif depth is not None and internal is not None:
+        raw = _realize(mode, internal, depth)
+    else:
+        depth, raw = None, fallback_sp_c
+    return HeadTarget(mode, limits.quantize(raw), depth, limits.saturates(raw))
+
+
+def annotate(
+    obs: HeadObservation, target: HeadTarget | None, limits: DeviceLimits
+) -> HeadObservation:
+    """Per-head frame error against the head's current target."""
+    achieved = None
+    if (
+        obs.available
+        and obs.selected_mode in (MODE_HEAT, MODE_COOL)
+        and obs.internal_c is not None
+        and obs.device_sp_c is not None
+    ):
+        achieved = round(
+            obs.device_sp_c - obs.internal_c
+            if obs.selected_mode == MODE_COOL
+            else obs.internal_c - obs.device_sp_c,
+            3,
+        )
+    directed = target is not None and target.direction is not None
+    reanchor = (
+        directed
+        and not target.frozen
+        and target.depth_k is not None
+        and obs.internal_c is not None
+        and obs.device_sp_c is not None
+        and abs(
+            obs.device_sp_c - limits.quantize(_realize(target.mode, obs.internal_c, target.depth_k))
+        )
+        >= REANCHOR_EPS_K
+    )
+    return replace(
+        obs,
+        achieved_depth_k=achieved,
+        saturated=directed and target.saturated,
+        reanchor_due=reanchor,
+    )
+
+
+def attainable_depth(
+    obs: HeadObservation, limits: DeviceLimits, direction: str | None
+) -> ZoneLimits:
+    """Feasible depth relative to the live head, conservative across undecided modes."""
+    internal = obs.internal_c
+    if internal is None:
+        return ZoneLimits(0.0, 0.0)
+    up = max(0.0, limits.max_c - internal)
+    down = max(0.0, internal - limits.min_c)
+    if direction == MODE_HEAT:
+        return ZoneLimits(up, down)
+    if direction == MODE_COOL:
+        return ZoneLimits(down, up)
+    return ZoneLimits(min(up, down), min(up, down))

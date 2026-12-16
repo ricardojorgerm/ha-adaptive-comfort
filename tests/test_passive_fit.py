@@ -1,0 +1,298 @@
+"""PassiveFit: qualified passive learning, held-out gates, validation and restore (plan S7)."""
+
+import copy
+import math
+from dataclasses import replace
+from functools import cache
+
+import pytest
+
+from custom_components.adaptive_comfort.core.passive_fit import (
+    DEFAULT_PRIOR,
+    PRIOR_LEGACY,
+    Envelope,
+    PassiveFit,
+    Withheld,
+    passive_sample,
+    validate_theta,
+)
+from custom_components.adaptive_comfort.core.rls import NormalEquations
+from tests.thermal_fixtures import Truth, passive_intervals
+
+TRUTH = Truth()
+FAST = Truth(k_out=1.0, k_mix=0.0, a0=0.0)  # ~1 h outdoor time constant: implausible
+SOLAR = Truth(harmonics=(-0.4, 0.6, 0.2, -0.1))
+
+
+@cache
+def _quiet(truth: Truth, hours: float, **kw) -> tuple:
+    return tuple(passive_intervals(truth, hours=hours, **kw))
+
+
+def _after(previous, truth: Truth, hours: float) -> list:
+    """Intervals of ``truth`` continuing physically from the last interval."""
+    last = previous[-1]
+    return passive_intervals(truth, hours=hours, start_ts=last.end_ts, t0=last.t_end)
+
+
+def _fit(intervals, fit: PassiveFit | None = None) -> PassiveFit:
+    fit = fit or PassiveFit()
+    for interval in intervals:
+        fit.observe(interval)
+    return fit
+
+
+def _block(truth: Truth, previous=None, n: int = 12) -> list:
+    """Exactly one checkpoint block of consecutive intervals."""
+    if previous is None:
+        return passive_intervals(truth, hours=n / 12 + 0.25)[:n]
+    return _after(previous, truth, n / 12 + 0.25)[:n]
+
+
+# -- learning ---------------------------------------------------------------------------
+
+
+def test_prior_only_fit_has_no_authority():
+    fit = PassiveFit()
+    assert fit.theta == pytest.approx(DEFAULT_PRIOR)
+    assert fit.samples == 0 and fit.stage == "prior"
+    assert fit.confidence() == 0.0
+    assert fit.delivery_basis_problem() == "passive_unlearned"
+
+
+def test_recovers_passive_truth_and_earns_confidence():
+    fit = _fit(_quiet(TRUTH, 24 * 6))
+    k_out, k_mix, a0 = fit.theta[:3]
+    assert k_out == pytest.approx(0.12, abs=0.005)
+    assert k_mix == pytest.approx(0.25, abs=0.005)
+    assert a0 == pytest.approx(0.7, abs=0.03)
+    assert fit.stage == "fitted"
+    assert fit.identification() > 0.95
+    assert fit.confidence() > 0.9
+    assert fit.delivery_basis_problem() is None
+    assert fit.rejections == {}
+    assert fit.diagnostics()["reliability"]["withheld"] is None
+
+
+def test_recovers_solar_harmonics_under_varying_clearness():
+    cloudy = _quiet(SOLAR, 24 * 8, solar=lambda h: 0.5 + 0.5 * math.sin(2 * math.pi * h / 67))
+    fit = _fit(cloudy)
+    assert list(fit.theta[3:]) == pytest.approx(SOLAR.harmonics, abs=0.02)
+    assert fit.theta[2] == pytest.approx(SOLAR.a0, abs=0.03)
+
+
+def test_confidence_waits_for_held_out_blocks():
+    fit = _fit(_quiet(TRUTH, 3.0))  # two checkpoint blocks: one scored against a learned fit
+    assert fit.samples > 0
+    assert fit.reliability.assess() == (0.0, Withheld.UNVALIDATED)
+    assert fit.confidence() == 0.0
+
+
+def test_holdout_refuses_a_candidate_that_predicts_worse():
+    bad = _block(Truth(k_out=0.3, k_mix=0.0, a0=-1.0))
+    fit = _fit(bad)
+    assert fit.samples == 0 and fit.candidate is not None  # staged, not committed
+    good = _block(TRUTH, bad)
+    _fit(good, fit)
+    assert fit.rejections == {"holdout_worse": 1}
+    assert fit.samples == 0 and fit.theta == pytest.approx(DEFAULT_PRIOR)
+    _fit(_block(TRUTH, good), fit)  # the clean challenger is promoted on the next block
+    assert fit.samples == 12
+
+
+def test_committed_fit_is_always_physically_valid():
+    fit = PassiveFit()
+    for interval in _quiet(FAST, 48.0, t0=13.0):
+        fit.observe(interval)
+        assert validate_theta(fit.theta, fit.committed.envelope) is None
+    assert fit.rejections.get("rate_implausible", 0) > 0
+    # 8 K/h at a 10 K outdoor difference bounds any committed k_out.
+    assert fit.theta[0] < 0.8
+
+
+def test_weak_excitation_is_not_identified():
+    flat = _fit(_quiet(TRUTH, 24 * 6, outdoor=lambda h: 12.0, house=lambda h: 22.0))
+    excited = _fit(_quiet(TRUTH, 24 * 6))
+    assert flat.identification() < 0.7 < excited.identification()
+    assert flat.reliability.assess() == (0.0, Withheld.NO_SKILL)  # nothing to predict
+    assert flat.confidence() == 0.0
+
+
+@pytest.mark.parametrize(
+    ("corrupt", "reason"),
+    [
+        (lambda i: replace(i, t_out_mean=math.nan), "nonfinite"),
+        (lambda i: replace(i, local_hour_mid=math.inf), "nonfinite"),
+        (lambda i: replace(i, end_ts=i.start_ts + 200.0), "duration"),
+        (lambda i: replace(i, end_ts=i.start_ts), "duration"),
+        (lambda i: replace(i, t_end=i.t_start + 1.0), "rate_limit"),  # 12 K/h
+        (lambda i: replace(i, t_out_mean=i.t_in_mean - 50.0), "regressor_range"),
+    ],
+)
+def test_inadmissible_interval_is_refused_without_side_effects(corrupt, reason):
+    intervals = _quiet(TRUTH, 30.0)
+    fit = _fit(intervals[:-1])
+    before = copy.deepcopy(fit.to_dict())
+    update = fit.observe(corrupt(intervals[-1]))
+    assert not update.accepted and update.reason == reason
+    after = fit.to_dict()
+    assert after.pop("rejections") == {reason: 1}
+    before.pop("rejections")
+    assert after == before
+
+
+# -- non-stationary gains -------------------------------------------------------------------
+
+
+def test_gain_step_is_detected_then_lands_on_a0():
+    base = _quiet(TRUTH, 24 * 6)
+    fit = _fit(base)
+    first = _after(base, Truth(a0=2.2), 3.0)
+    _fit(first, fit)
+    assert fit.confidence() == 0.0
+    assert fit.delivery_basis_problem() == "passive_calibration"
+    _fit(_after(first, Truth(a0=2.2), 12.0), fit)
+    k_out, k_mix, a0 = fit.theta[:3]
+    assert a0 == pytest.approx(2.2, abs=0.1)
+    assert k_out == pytest.approx(0.12, abs=0.01)  # not bent to explain the step
+    assert k_mix == pytest.approx(0.25, abs=0.01)
+    assert fit.confidence() > 0.9
+    assert fit.delivery_basis_problem() is None
+
+
+def test_slow_gain_drift_is_tracked():
+    previous = list(_quiet(TRUTH, 24 * 6))
+    fit = _fit(previous)
+    for day in range(1, 7):
+        previous = _after(previous, Truth(a0=0.7 + 0.1 * day), 24.0)
+        _fit(previous, fit)
+    assert fit.theta[2] == pytest.approx(1.3, abs=0.1)
+    assert fit.theta[0] == pytest.approx(0.12, abs=0.01)
+    assert fit.confidence() > 0.9
+
+
+def test_short_burst_is_down_weighted_and_forgotten():
+    base = _quiet(TRUTH, 24 * 6)
+    fit = _fit(base)
+    before = fit.theta
+    burst = _after(base, Truth(a0=3.0), 1.0)
+    assert fit.observe(burst[0]).weight < 0.5  # Huber: an outlier, not a refusal
+    _fit(burst[1:], fit)
+    _fit(_after(burst, TRUTH, 20.0), fit)
+    assert list(fit.theta[:3]) == pytest.approx(before[:3], abs=0.02)
+
+
+# -- persistence --------------------------------------------------------------------------
+
+
+def test_roundtrip_resumes_identically():
+    intervals = _quiet(TRUTH, 30.0)
+    fit = _fit(intervals[:-17])  # mid-block: pending statistics and holdout in flight
+    restored = PassiveFit.from_dict(copy.deepcopy(fit.to_dict()))
+    assert restored.theta == fit.theta
+    assert restored.confidence() == fit.confidence()
+    for interval in intervals[-17:]:
+        assert restored.observe(interval) == fit.observe(interval)
+    assert restored.to_dict() == fit.to_dict()
+
+
+def test_roundtrip_preserves_the_solve_through_a_changing_noise_estimate():
+    fit = _fit(_quiet(TRUTH, 3.75, noise_k=0.045))
+    assert fit.samples > 0
+    assert fit.solve_noise_var != fit.noise_var
+    restored = PassiveFit.from_dict(fit.to_dict())
+    assert restored.solution == fit.solution
+    assert restored.candidate.solution == fit.candidate.solution
+    assert restored.confidence() == fit.confidence()
+
+
+def test_restore_quarantines_corrupt_statistics():
+    data = _fit(_quiet(TRUTH, 30.0)).to_dict()
+    data["committed"]["stats"]["info"][0][0] = math.nan
+    fit = PassiveFit.from_dict(data)
+    assert fit.stage == "quarantined"
+    assert fit.quarantine.reason == "corrupt_statistics"
+    assert fit.samples == 0 and fit.theta == pytest.approx(DEFAULT_PRIOR)
+
+
+def test_restore_resolves_and_quarantines_implausible_statistics():
+    """Stored parameters are never trusted: statistics are re-solved and re-validated."""
+    stats = NormalEquations.zeros(7)
+    envelope = Envelope()
+    for interval in _quiet(FAST, 24.0, t0=13.0):
+        phi, y = passive_sample(interval)
+        stats.add(phi, y)
+        envelope = envelope.including(phi)
+    data = _fit(_quiet(TRUTH, 30.0)).to_dict()
+    data["committed"]["stats"] = stats.to_dict()
+    data["committed"]["envelope"] = [envelope.out_k, envelope.house_k]
+    fit = PassiveFit.from_dict(data)
+    assert fit.stage == "quarantined"
+    assert fit.quarantine.reason == "rate_implausible"
+    assert fit.quarantine.theta[0] > 0.8  # kept for audit
+    assert fit.samples == 0 and fit.confidence() == 0.0
+
+
+def test_restore_drops_an_invalid_candidate_but_keeps_the_fit():
+    trained = _fit(_quiet(TRUTH, 30.0))
+    data = trained.to_dict()
+    assert data["candidate"] is not None
+    data["candidate"]["noise_var"] = 1e9
+    fit = PassiveFit.from_dict(data)
+    assert fit.candidate is None
+    assert fit.rejections == {"restore_candidate": 1}
+    assert fit.theta == trained.theta
+
+
+def test_restore_with_invalid_prior_is_quarantined():
+    data = PassiveFit().to_dict()
+    data["prior"] = [math.nan] * 7
+    fit = PassiveFit.from_dict(data)
+    assert fit.quarantine.reason == "prior_invalid"
+    assert fit.theta == pytest.approx(DEFAULT_PRIOR)
+
+
+# -- schema-1 migration ---------------------------------------------------------------------
+
+
+def _legacy(theta, samples=300):
+    return {"theta": theta, "p": [], "samples": samples, "lam": 0.998}
+
+
+def test_legacy_west_fit_is_quarantined():
+    """Field West: k_out 2.1975 predicts > 20 K/h at a 10 K outdoor difference."""
+    fit = PassiveFit.from_legacy(_legacy([2.1975, 0.0, 0.3, 0.0, 0.0, 0.0, 0.0]))
+    assert fit.stage == "quarantined"
+    assert fit.quarantine.reason == "rate_implausible"
+    assert fit.quarantine.source == "legacy"
+    assert fit.theta == pytest.approx(DEFAULT_PRIOR)
+
+
+def test_legacy_east_fit_centres_the_prior_without_confidence():
+    theta = [0.0207, 0.5145, 0.1, 0.0, 0.0, 0.0, 0.0]
+    fit = PassiveFit.from_legacy(_legacy(theta))
+    assert fit.prior_source == PRIOR_LEGACY
+    assert fit.prior_mean == pytest.approx(theta)
+    assert fit.samples == 0 and fit.confidence() == 0.0
+    assert fit.quarantine is None
+
+
+def test_legacy_six_parameter_fit_expands_without_k_mix():
+    fit = PassiveFit.from_legacy(_legacy([0.4, 0.1, 0.0, 0.0, 0.0, 0.0]))
+    assert fit.prior_mean == pytest.approx((0.4, 0.0, 0.1, 0.0, 0.0, 0.0, 0.0))
+
+
+@pytest.mark.parametrize(
+    ("raw", "quarantine"),
+    [
+        ({"theta": ["x"], "samples": 3}, "legacy_malformed"),
+        ({"theta": [0.3] * 7, "samples": "many"}, "legacy_malformed"),
+        ([1, 2, 3], None),
+        (_legacy([0.3, 0.1, 0.0, 0.0, 0.0, 0.0, 0.0], samples=0), None),  # never learned
+        (_legacy([0.3, 0.1]), None),  # wrong dimension
+    ],
+)
+def test_unusable_legacy_input_starts_from_the_default_prior(raw, quarantine):
+    fit = PassiveFit.from_legacy(raw)
+    assert fit.prior_mean == pytest.approx(DEFAULT_PRIOR)
+    assert (fit.quarantine and fit.quarantine.reason) == quarantine

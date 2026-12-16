@@ -13,7 +13,7 @@ from custom_components.adaptive_comfort.core.types import (
 NOW = 1_000_000.0
 
 
-def make_zone(zone_id, temp, occupied=None, free_float=None, confidence=0.9, **kw):
+def make_zone(zone_id, temp, occupied=None, free_float=None, free_float_trusted=True, **kw):
     if free_float is None:
         free_float = [temp] * 24
     return ZoneSnapshot(
@@ -23,7 +23,7 @@ def make_zone(zone_id, temp, occupied=None, free_float=None, confidence=0.9, **k
         temp=temp,
         occupied=occupied,
         free_float=tuple(free_float),
-        confidence=confidence,
+        free_float_trusted=free_float_trusted,
         **kw,
     )
 
@@ -114,6 +114,17 @@ def test_manual_does_not_shed():
     decision = controller.tick(snap, state)
     assert decision.commands == []
     assert state.shed == {}
+
+
+def test_disabling_shedding_reports_inactive_on_the_same_tick():
+    settings = Settings(hvac_mode=MODE_AUTO, shedding_enabled=False)
+    zone = make_zone("bed", 26.0, is_on=True, draw_w=1200.0)
+    state = warmed_state([zone])
+    state.zone_on["bed"] = True
+    state.shed["bed"] = NOW - 10.0
+    decision = controller.tick(make_snapshot([zone], settings, p_demand=2000.0), state)
+    assert state.shed == {}
+    assert decision.diag["shedding_active"] is False
 
 
 def test_manual_clears_latched_shed_and_fan_keeps_coil_clock():
@@ -1056,55 +1067,23 @@ def test_idle_mapped_ceiling_is_park_margin_not_depth_max():
     assert controller._hysteresis_ceiling_k(zone) == controller.PARK_MARGIN_K
 
 
-def test_demand_cost_skips_dying_nick_when_action_overshoots():
-    """0.28 K over hi that free-float returns, while min_on would cross lo."""
+def test_present_breach_is_demand_whatever_the_forecast():
+    """A run's worth is the planner's call; the conservative policy starts."""
     lo, hi = 23.01, 24.21
-    zone = make_zone(
-        "east",
-        24.49,
-        free_float=[24.49, 24.10, 23.90] + [23.80] * 21,
-        q_hvac_k_per_h=-4.0,
-    )
-    assert not controller._wants_conditioning(zone, lo, hi, MODE_COOL, 30.0)
+    recovering = make_zone("east", 24.49, free_float=[24.49, 24.10, 23.90] + [23.80] * 21)
+    assert controller._wants_conditioning(recovering, lo, hi, MODE_COOL, 30.0)
+    assert controller._wants_conditioning(make_zone("bed", 25.0), 21.8, 23.2, MODE_COOL, 20.0)
 
 
-def test_demand_cost_starts_when_inaction_stays_hot():
-    lo, hi = 23.01, 24.21
-    zone = make_zone(
-        "east",
-        24.49,
-        free_float=[24.49, 24.70, 25.00] + [25.20] * 21,
-        q_hvac_k_per_h=-1.0,
-    )
-    assert controller._wants_conditioning(zone, lo, hi, MODE_COOL, 30.0)
-
-
-def test_demand_present_oob_without_q_hvac_still_starts():
-    zone = make_zone("bed", 25.0)
-    assert controller._wants_conditioning(zone, 21.8, 23.2, MODE_COOL, 20.0)
-
-
-def test_in_band_advance_still_fires_when_q_hvac_is_set():
-    """Cost-compare used to run in-band and killed COP advance."""
-    zone_in = make_zone(
-        "z1",
-        23.2,
-        free_float=(23.2, 23.5, 24.5, 25.0) + (25.0,) * 20,
-        q_hvac_k_per_h=-4.0,
-    )
+def test_in_band_advance_fires_on_a_trusted_forecast():
+    zone_in = make_zone("z1", 23.2, free_float=(23.2, 23.5, 24.5, 25.0) + (25.0,) * 20)
     assert controller._wants_conditioning(
         zone_in, 22.5, 23.9, MODE_COOL, 20.0, cop_timing="advance"
     )
-
-
-def test_present_oob_wrong_sign_q_hvac_still_starts():
-    zone = make_zone(
-        "east",
-        25.0,
-        free_float=[25.0] * 24,
-        q_hvac_k_per_h=2.0,
+    untrusted = make_zone("z1", 23.2, free_float=zone_in.free_float, free_float_trusted=False)
+    assert not controller._wants_conditioning(
+        untrusted, 22.5, 23.9, MODE_COOL, 20.0, cop_timing="advance"
     )
-    assert controller._wants_conditioning(zone, 21.8, 23.2, MODE_COOL, 20.0)
 
 
 def test_eco_quiet_night_does_not_condition_hold():

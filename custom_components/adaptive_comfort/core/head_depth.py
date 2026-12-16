@@ -1,7 +1,10 @@
 """Signed head depth plus distinct chase-floor and hold-session clocks.
 
-``zone_park_margin`` is the only redundant mirror (d > 0). Chase floor
-(``zone_track_delta``), hold_since, hold_ref, and probe clocks stay separate.
+``zone_park_margin`` is the only redundant mirror: it exists exactly while
+depth is positive and equals it. Chase floor (``zone_track_delta``),
+hold_since, hold_ref, and probe / abort clocks stay separate. Every write
+goes through :meth:`HeadDepth.sync`, :func:`release_hold` or (on restore)
+:func:`canonicalize_depths`, so the mirror cannot drift from depth.
 """
 
 from __future__ import annotations
@@ -67,8 +70,11 @@ class HeadDepth:
         depth = clamp_depth(depth_k, lo, hi)
         zid = self.zid
         state = self.state
-        if depth <= 0.0 and zid in state.zone_parked_since:
-            self.clear_hold(zone, now)
+        if depth <= 0.0:
+            if zid in state.zone_parked_since:
+                self.clear_hold(zone, now)
+            # No session but a leftover mirror (older saves): drop it too.
+            state.zone_park_margin.pop(zid, None)
         state.zone_head_depth_k[zid] = depth
         if depth > 0.0:
             state.zone_park_margin[zid] = depth
@@ -112,32 +118,39 @@ def clamp_depth(depth_k: float, lo: float | None = None, hi: float | None = None
     return min(max(stepped, lo_b), hi_b)
 
 
-def _quantize_depth(depth_k: float) -> float:
-    return quantize_depth(depth_k)
-
-
-def _clamp_depth(depth_k: float, lo: float | None = None, hi: float | None = None) -> float:
-    return clamp_depth(depth_k, lo, hi)
-
-
-def _chase_floor_k(state: ControllerState, zid: str) -> float:
-    return HeadDepth(state, zid).chase_floor
-
-
-def _sync_depth_views(
-    state: ControllerState,
-    zid: str,
-    depth_k: float,
-    now: float,
-    *,
-    lo: float | None = None,
-    hi: float | None = None,
-    zone: ZoneSnapshot | None = None,
-) -> float:
-    return HeadDepth(state, zid).sync(depth_k, now, lo=lo, hi=hi, zone=zone)
-
-
-def _clear_park_session(
-    state: ControllerState, zid: str, zone: ZoneSnapshot | None = None, now: float = 0.0
+def release_hold(
+    state: ControllerState, zid: str, now: float, zone: ZoneSnapshot | None = None
 ) -> None:
+    """End one zone's hold session (charging probe / abort clocks) and drop depth.
+
+    The public cleanup for adapter lifecycle edges (Manual, zone disable,
+    a hold the device cannot express).
+    """
     HeadDepth(state, zid).clear_hold(zone, now)
+
+
+def canonicalize_depths(state: ControllerState) -> None:
+    """Restore invariant: margin exists exactly for positive depth.
+
+    Older saves carried a margin without depth (pre signed depth), a margin
+    beside a negative depth (session timestamp lost), or off-grid depths.
+    Depth wins when present; a lone margin becomes the depth only inside a
+    live hold session (otherwise it is an orphan and is dropped). Chase
+    floor, probe and abort clocks are left alone except that a negative
+    depth is its own chase floor.
+    """
+    for zid in set(state.zone_park_margin) | set(state.zone_head_depth_k):
+        raw = state.zone_head_depth_k.get(zid)
+        if raw is None and zid in state.zone_parked_since:
+            raw = state.zone_park_margin[zid]
+        if raw is None:
+            state.zone_park_margin.pop(zid, None)
+            continue
+        depth = clamp_depth(raw)
+        state.zone_head_depth_k[zid] = depth
+        if depth > 0.0:
+            state.zone_park_margin[zid] = depth
+            continue
+        state.zone_park_margin.pop(zid, None)
+        if depth < 0.0:
+            state.zone_track_delta[zid] = abs(depth)

@@ -13,9 +13,10 @@ from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
 from .const import DOMAIN
-from .coordinator import AdaptiveComfortRuntime
+from .coordinator import AdaptiveComfortRuntime, ZoneRuntime
 from .core.types import PRESET_MANUAL, Settings
 from .entity import AdaptiveComfortEntity, AdaptiveComfortZoneEntity
+from .intent import UserIntent
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -127,6 +128,26 @@ async def async_setup_entry(
         )
 
 
+def _zone_edit(
+    mapping: Callable[[Settings], dict[str, bool]], zone: ZoneRuntime, value: bool
+) -> UserIntent:
+    """Intent setting one zone's entry in a per-zone ``Settings`` mapping."""
+    zid = zone.config.zone_id
+
+    def edit(settings: Settings) -> None:
+        mapping(settings)[zid] = value
+
+    return UserIntent(edit=edit)
+
+
+def _enabled(settings: Settings) -> dict[str, bool]:
+    return settings.zone_enabled
+
+
+def _quiet_night(settings: Settings) -> dict[str, bool]:
+    return settings.zone_quiet_night
+
+
 class HouseSwitch(AdaptiveComfortEntity, SwitchEntity):
     entity_description: SettingSwitchDescription
 
@@ -141,14 +162,14 @@ class HouseSwitch(AdaptiveComfortEntity, SwitchEntity):
         return self.entity_description.get_fn(self.runtime.settings)
 
     async def async_turn_on(self, **kwargs: Any) -> None:
-        self.entity_description.set_fn(self.runtime.settings, True)
-        self.runtime.request_save()
-        self.runtime.notify()
+        await self._async_set(True)
 
     async def async_turn_off(self, **kwargs: Any) -> None:
-        self.entity_description.set_fn(self.runtime.settings, False)
-        self.runtime.request_save()
-        self.runtime.notify()
+        await self._async_set(False)
+
+    async def _async_set(self, value: bool) -> None:
+        set_fn = self.entity_description.set_fn
+        await self.runtime.async_apply_intent(UserIntent(edit=lambda s: set_fn(s, value)))
 
 
 class ManualControlSwitch(AdaptiveComfortEntity, SwitchEntity):
@@ -165,14 +186,10 @@ class ManualControlSwitch(AdaptiveComfortEntity, SwitchEntity):
         return self.runtime.manual_control
 
     async def async_turn_on(self, **kwargs: Any) -> None:
-        self.runtime.set_preset(PRESET_MANUAL)
-        self.runtime.request_save()
-        self.runtime.notify()
+        await self.runtime.async_apply_intent(UserIntent(preset=PRESET_MANUAL))
 
     async def async_turn_off(self, **kwargs: Any) -> None:
-        self.runtime.clear_manual()
-        self.runtime.request_save()
-        self.runtime.notify()
+        await self.runtime.async_apply_intent(UserIntent(leave_manual=True))
 
 
 class ZoneEnabledSwitch(AdaptiveComfortZoneEntity, SwitchEntity):
@@ -187,14 +204,10 @@ class ZoneEnabledSwitch(AdaptiveComfortZoneEntity, SwitchEntity):
         return self.runtime.settings.zone_enabled.get(self.zone.config.zone_id, True)
 
     async def async_turn_on(self, **kwargs: Any) -> None:
-        self.runtime.settings.zone_enabled[self.zone.config.zone_id] = True
-        self.runtime.request_save()
-        self.runtime.notify()
+        await self.runtime.async_apply_intent(_zone_edit(_enabled, self.zone, True))
 
     async def async_turn_off(self, **kwargs: Any) -> None:
-        self.runtime.settings.zone_enabled[self.zone.config.zone_id] = False
-        self.runtime.request_save()
-        self.runtime.notify()
+        await self.runtime.async_apply_intent(_zone_edit(_enabled, self.zone, False))
 
 
 class ZoneQuietNightSwitch(AdaptiveComfortZoneEntity, SwitchEntity):
@@ -215,11 +228,7 @@ class ZoneQuietNightSwitch(AdaptiveComfortZoneEntity, SwitchEntity):
         return bool(self.runtime.settings.zone_quiet_night.get(self.zone.config.zone_id, False))
 
     async def async_turn_on(self, **kwargs: Any) -> None:
-        self.runtime.settings.zone_quiet_night[self.zone.config.zone_id] = True
-        self.runtime.request_save()
-        self.runtime.notify()
+        await self.runtime.async_apply_intent(_zone_edit(_quiet_night, self.zone, True))
 
     async def async_turn_off(self, **kwargs: Any) -> None:
-        self.runtime.settings.zone_quiet_night[self.zone.config.zone_id] = False
-        self.runtime.request_save()
-        self.runtime.notify()
+        await self.runtime.async_apply_intent(_zone_edit(_quiet_night, self.zone, False))

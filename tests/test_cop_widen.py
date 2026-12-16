@@ -15,7 +15,7 @@ NOW = 1_000_000.0
 
 def make_zone(zone_id, temp, **kw):
     kw.setdefault("free_float", tuple([temp] * 24))
-    kw.setdefault("confidence", 0.9)
+    kw.setdefault("free_float_trusted", True)
     return ZoneSnapshot(
         zone_id=zone_id,
         name=zone_id,

@@ -1,26 +1,32 @@
 from custom_components.adaptive_comfort.core import power
+from custom_components.adaptive_comfort.core.types import Settings
 
 
-def test_compose_load_with_battery_discharge():
+def _load(p_grid, p_battery, positive_discharging, known=()):
+    discharge = power.battery_discharge_w(p_battery, positive_discharging)
+    return power.signed_load_w(p_grid, discharge, known)
+
+
+def test_signed_load_with_battery_discharge():
     # Grid shows 200 W but battery supplies 800 W: real load is 1000 W.
-    assert power.compose_load(200.0, 800.0, True) == 1000.0
+    assert _load(200.0, 800.0, True) == 1000.0
     # Charging subtracts — it is not AC.
-    assert power.compose_load(1200.0, -500.0, True) == 700.0
+    assert _load(1200.0, -500.0, True) == 700.0
     # Inverted sign convention (positive = charging): discharge is -p_battery.
-    assert power.compose_load(200.0, -800.0, False) == 1000.0
-    assert power.compose_load(1050.0, 800.0, False) == 250.0
+    assert _load(200.0, -800.0, False) == 1000.0
+    assert _load(1050.0, 800.0, False) == 250.0
 
 
-def test_compose_load_battery_also_in_known_loads_double_subtracts():
+def test_battery_also_in_known_loads_double_subtracts():
     """Footgun: the battery entity must not also be a known-load entity."""
-    once = power.compose_load(1050.0, 800.0, False)
-    twice = power.compose_load(1050.0, 800.0, False, [800.0])
+    once = _load(1050.0, 800.0, False)
+    twice = _load(1050.0, 800.0, False, [800.0])
     assert once == 250.0
-    assert twice == 0.0
+    assert twice == -550.0  # negative: an accounting error, never clamped into AC
 
 
-def test_compose_load_subtracts_known_loads():
-    assert power.compose_load(1500.0, None, True, [300.0, 200.0]) == 1000.0
+def test_signed_load_subtracts_known_loads():
+    assert _load(1500.0, None, True, [300.0, 200.0]) == 1000.0
 
 
 def test_baseline_slots_and_fallback():
@@ -58,7 +64,7 @@ def test_estimate_and_allocate():
 
 def test_shed_thresholds_for_345_kva():
     limit = 3.45 * 1000.0  # the contracted 3.45 kVA -> 3450 W
-    start = power.SHED_DEFAULT_START_PCT
+    start = Settings().shed_start_pct
     assert not power.shed_needed(3000.0, limit, start, None)
     assert not power.shed_needed(3300.0, limit, start, 3.0)  # not sustained
     assert not power.shed_needed(3300.0, limit, start, 6.0)  # warning band needs 30 s
@@ -128,11 +134,63 @@ def test_energy_merge_sum_partitioned():
     assert merge.update({"a": 100.0, "b": 150.0}) == 250.0
 
 
-def test_energy_merge_ignores_negative_and_reset():
+def test_energy_merge_ignores_negative_and_confirms_reset_from_the_low_value():
     merge = power.EnergyMerge()
     merge.update({"a": 500.0})
     assert merge.update({"a": -1.0}) == 0.0
     assert merge.last_wh["a"] == 500.0
+    # A drop is held as an unresolved reset, not adopted as the new origin.
     assert merge.update({"a": 0.0}) == 0.0
-    assert merge.last_wh["a"] == 0.0
+    assert merge.unresolved_reset
+    # Continuing from the low value confirms the new origin.
     assert merge.update({"a": 250.0}) == 250.0
+    assert not merge.unresolved_reset
+    assert merge.house_wh == 250.0
+
+
+def test_energy_merge_glitch_back_to_old_total_counts_from_old_total():
+    merge = power.EnergyMerge()
+    merge.update({"a": 500.0})
+    assert merge.update({"a": 3.0}) == 0.0  # a one-sample glitch
+    assert merge.update({"a": 520.0}) == 20.0  # not 517 from the glitch value
+    assert not merge.unresolved_reset
+
+
+def test_energy_merge_persists_pending_reset_and_rejects_non_finite():
+    merge = power.EnergyMerge(power.ENERGY_MERGE_SUM)
+    merge.update({"a": 500.0, "b": 100.0})
+    merge.update({"a": 2.0, "b": float("nan")})
+    restored = power.EnergyMerge.from_dict(merge.to_dict(), mode=power.ENERGY_MERGE_SUM)
+    assert restored.unresolved_reset
+    assert restored.update({"a": 10.0, "b": 150.0}) == 8.0 + 50.0
+    junk = power.EnergyMerge.from_dict({"last_wh": {"a": "x", "b": float("inf")}, "house_wh": None})
+    assert junk.last_wh == {}
+    assert junk.house_wh == 0.0
+
+
+def test_interval_energy_holds_each_sample_over_the_preceding_span():
+    acc = power.IntervalEnergy()
+    acc.restart(0.0)
+    acc.add(60.0, 600.0)
+    acc.add(180.0, 1200.0)
+    assert acc.mean_w() == (600.0 * 60 + 1200.0 * 120) / 180
+    acc.add(120.0, 5000.0)  # replayed / out of order: ignored
+    assert acc.mean_w() == (600.0 * 60 + 1200.0 * 120) / 180
+
+
+def test_interval_energy_is_void_after_an_unknown_sample_or_gap():
+    unknown = power.IntervalEnergy()
+    unknown.restart(0.0)
+    unknown.add(60.0, None)
+    unknown.add(120.0, 800.0)
+    assert unknown.mean_w() is None
+    gapped = power.IntervalEnergy()
+    gapped.restart(0.0)
+    gapped.add(power.MAX_SAMPLE_GAP_S + 1.0, 800.0)
+    assert gapped.mean_w() is None
+    fresh = power.IntervalEnergy()
+    fresh.add(10.0, 800.0)  # first sample only anchors the interval
+    assert fresh.mean_w() is None
+    gapped.restart(500.0)
+    gapped.add(560.0, 800.0)
+    assert gapped.mean_w() == 800.0

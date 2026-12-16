@@ -18,7 +18,7 @@ NOW = 1_000_000.0
 
 def make_zone(zone_id, temp, occupied=None, **kw):
     kw.setdefault("free_float", tuple([temp] * 24))
-    kw.setdefault("confidence", 0.9)
+    kw.setdefault("free_float_trusted", True)
     return ZoneSnapshot(
         zone_id=zone_id, name=zone_id, n_rooms=1, temp=temp, occupied=occupied, **kw
     )
@@ -34,6 +34,14 @@ def make_snapshot(zones, settings=None, **kw):
     )
 
 
+def warm_house_mixing(temp, house_c=25.5, coupling_w_per_k=40.0):
+    """A room coupled to warmer house air: fan-only mixing has a useful source."""
+    return {
+        "mixing_coupling_w_per_k": coupling_w_per_k,
+        "mixing_gain_w": coupling_w_per_k * (house_c - temp),
+    }
+
+
 def warmed_state(zones):
     state = ControllerState()
     for zone in zones:
@@ -45,9 +53,9 @@ def warmed_state(zones):
 
 def test_fan_assist_for_opposite_demand_zone():
     # Dominant cooling; one occupied room is too cold. On a multi-split it
-    # cannot heat, but a dry coil allows fan-only mixing.
+    # cannot heat, but a dry coil and warmer house air allow fan-only mixing.
     hot = make_zone("hot", 25.5)
-    cold = make_zone("cold", 21.0, occupied=True)
+    cold = make_zone("cold", 21.0, occupied=True, **warm_house_mixing(21.0))
     snap = make_snapshot([hot, cold])
     state = warmed_state([hot, cold])
     decision = controller.tick(snap, state)
@@ -59,7 +67,7 @@ def test_fan_assist_for_opposite_demand_zone():
 
 def test_fan_assist_blocked_by_wet_coil():
     hot = make_zone("hot", 25.5)
-    cold = make_zone("cold", 21.0, occupied=True)
+    cold = make_zone("cold", 21.0, occupied=True, **warm_house_mixing(21.0))
     snap = make_snapshot([hot, cold])
     state = warmed_state([hot, cold])
     state.zone_last_cool["cold"] = NOW - 300.0  # cooled 5 min ago: coil wet
@@ -70,7 +78,7 @@ def test_fan_assist_blocked_by_wet_coil():
 
 def test_fan_assist_respects_option_and_topology():
     hot = make_zone("hot", 25.5)
-    cold = make_zone("cold", 21.0, occupied=True)
+    cold = make_zone("cold", 21.0, occupied=True, **warm_house_mixing(21.0))
     for kwargs in ({"fan_assist": False}, {"multisplit": False}):
         settings = Settings(hvac_mode=MODE_AUTO, **kwargs)
         snap = make_snapshot([hot, cold], settings)
@@ -107,17 +115,6 @@ def test_window_suggested_and_cooling_delayed_when_option_on():
     snap = make_snapshot([zone], settings, t_out=18.0)
     state = warmed_state([zone])
     decision = controller.tick(snap, state)
-    assert decision.window_suggestions == ["bed"]
-    assert not any(c.hvac_mode == MODE_COOL for c in decision.commands)
-
-
-def test_window_suggested_ventilate_regime_forces_grace():
-    # Cold outdoors selects the 'ventilate' regime, which forces the
-    # grace-gated flow even with the window_suggest option off: open within
-    # the grace period, or the compressor proceeds anyway.
-    zone = make_zone("bed", 25.5, occupied=True)
-    snap = make_snapshot([zone], Settings(hvac_mode=MODE_AUTO), t_out=18.0)
-    decision = controller.tick(snap, warmed_state([zone]))
     assert decision.window_suggestions == ["bed"]
     assert not any(c.hvac_mode == MODE_COOL for c in decision.commands)
 
