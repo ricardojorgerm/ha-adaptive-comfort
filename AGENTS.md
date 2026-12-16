@@ -48,6 +48,7 @@ If you find yourself importing `homeassistant.*` inside `core/`, you are in the 
 | `core/power.py` | `signed_load_w`, compression evidence (`ElectricalTracker`), `StartCounter`, `EnergyMerge`, `BaselineModel`, `DrawEstimator`, allocation, shedding math, `outdoor_band()`. |
 | `core/ambient.py` | Ambient vs equipment-biased outdoor (Kalman over the outdoor-unit probe's bias and weather), forecast prior, unconditioned-room boundaries. |
 | `core/source.py` | Source validity (`Observation` + `Quality`) and age / cadence (`SourceTracker`). |
+| `core/presence.py` | Room debounce and house presence. Two consecutive occupied samples in one room can override tracker Away until vacancy. |
 | `core/park.py` | Learned positive-depth ("parked") behavior per direction (`ModeParks`). Two axes: thermal class from extraction (`idle` ≤25 W, `residual` ≥60 W, else `unknown`; not fan watts) and electrical (below `fan_floor_w(N)` = fan-type, no compression). |
 | `core/drift.py` | Per-head internal-sensor offset by state and phase; room-reading fusion; *fallback* translation. |
 | `core/rls.py`, `core/series.py`, `core/psychro.py` | RLS + box-ridge solver; time-series ring buffer; psychrometrics. |
@@ -59,6 +60,7 @@ If you find yourself importing `homeassistant.*` inside `core/`, you are in the 
 | `core/cop_timing.py` | COP-timed efficiency-band widen (center fixed): band COP vs forecast, hysteretic `cop_widen_k`, Boost stretches only the conditioning edge. |
 | `core/regime.py` | Operating regime: `ventilate` / `continuous` / `cycling`, 15 min dwell, night-ventilate gating. |
 | `core/advice.py` | Diagnostic min-time advice: re-plans with one user timer relaxed; cannot command. |
+| `core/daily.py` | Read-only daily zone-minutes and AC energy. Uses the controller's base bands and `comfort.path_excursion`. |
 | **core: actuator, assessment, kernel** | |
 | `core/plant.py` | The one owner of timing guards: plant run clock / `plant_min_on`, per-zone start / stop legality. |
 | `core/heads.py` | `house_action`, the `Delivery` state machine (waiting → pending → confirmed / mismatch / timed_out / rejected), `direction_interlock`. |
@@ -84,7 +86,7 @@ If you find yourself importing `homeassistant.*` inside `core/`, you are in the 
 | `storage.py` | Atomic store with a `previous` rollback checkpoint. |
 | `telemetry.py` | Optional coil / compressor sensors (corroboration only). |
 | `operations.py` | In-memory timings and decision trace. |
-| `presence.py`, `fans.py` | Presence resolution; ventilation-fan state. |
+| `presence.py`, `fans.py` | HA state readers for presence and ventilation fans. |
 | `diagnostics.py` | Anonymized diagnostics export. |
 | `config_flow.py` | Hub entry plus zone / unconditioned-room subentries. |
 | `select.py` | `predictive_control` approval ceiling: `shadow` (default) or a stage. |

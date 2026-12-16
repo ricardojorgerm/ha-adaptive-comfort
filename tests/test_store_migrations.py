@@ -10,6 +10,7 @@ last one writing that store layout:
 * ``76487df`` ``cop_schema`` 2 (bare keys), ``moisture_schema`` 2.
 * ``cc6d53c`` ``cop_schema`` 3 (mode-prefixed keys), occupancy, scorer.
 * ``29dfd84`` ``cop_schema`` 4 (depth ledger).
+* ``34c2b0e`` predictive controller before daily totals and confirmed room presence.
 * ``f28ebb8`` baseline ``schema`` 2 (signed ``compose_load``), energy ledger.
 """
 
@@ -88,7 +89,7 @@ def assert_user_state(rt) -> None:
 
 def test_every_released_generation_has_a_fixture():
     assert sorted(p.stem.removeprefix("store_") for p in FIXTURES.glob("store_*.json")) == sorted(
-        GENERATIONS
+        [*GENERATIONS, "34c2b0e"]
     )
 
 
@@ -199,3 +200,18 @@ async def test_future_section_schema_starts_fresh_without_touching_settings(hass
     rt = restored(hass, state)
     assert_user_state(rt)
     assert section(rt._persist()) == section(fresh)
+
+
+async def test_pre_daily_checkpoint_and_downgrade(hass):
+    original = released("34c2b0e")
+    rt = restored(hass, original)
+    assert_user_state(rt)
+    assert rt.daily.total.score is None
+    assert not rt.zones["room"].occupancy.confirmed
+    saved = rt._persist()
+    # The outgoing reader ignores the optional new keys. Simulate its next save.
+    saved.pop("daily")
+    saved["zones"]["room"]["occupancy"].pop("confirmed")
+    again = restored(hass, saved)
+    assert_user_state(again)
+    assert again._persist() == rt._persist()

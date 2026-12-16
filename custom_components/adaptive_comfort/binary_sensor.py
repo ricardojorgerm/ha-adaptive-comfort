@@ -90,6 +90,10 @@ class HouseOccupiedSensor(AdaptiveComfortEntity, BinarySensorEntity):
     def is_on(self) -> bool | None:
         return self.runtime.house_occupied
 
+    @property
+    def extra_state_attributes(self) -> dict:
+        return {"source": self.runtime.presence_source}
+
 
 class ZoneOccupiedSensor(AdaptiveComfortZoneEntity, BinarySensorEntity):
     _attr_translation_key = "zone_occupied"

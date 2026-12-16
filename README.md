@@ -82,6 +82,8 @@ Add bathrooms and hallways as unconditioned rooms. Optional temperature sensors 
 | `binary_sensor.*_shedding_active` | Load shedding in progress |
 | Equipment assessment | Current assessment, affected rooms and supporting evidence |
 | Equipment alert | Binary problem sensor for notification automations |
+| Predictive readiness | Forecast evidence, enabled capabilities and blockers by zone |
+| Daily comfort score | Percentage of observed zone-minutes inside the comfort band today |
 | Timer advice | Findings about minimum run and restart times |
 | Predictive control limit | Highest level of predictive control you approve |
 | Switches | Coordination, presence adaptation, shedding, tracking, park learning, auto regime, night ventilate, fan assist, window suggest, manual control |
@@ -101,6 +103,12 @@ With **auto regime** on, the controller picks `ventilate` / `continuous` / `cycl
 
 ## Optional features
 
+### House presence
+
+Keep your existing house tracker and room sensors. A Home report takes effect on the next sample. When the tracker says Away, the same room must report occupied on two consecutive one-minute samples to bring the house back to Home. A single detection still counts immediately for that room. The override expires five minutes after the last occupied sample.
+
+If the tracker is unavailable or unconfigured, the integration uses the debounced room states. One occupied room means Home. Away requires every configured room sensor to report vacant. The **House occupied** sensor's `source` attribute shows which input decided. Switching off **House presence adaptation** disables automatic Away while keeping the sensor available. An explicitly selected Away preset remains in effect.
+
 ### Equipment alerts
 
 Use the house **Equipment alert** binary sensor as an automation trigger when its state changes to `on`. Check **Equipment assessment** for the reason. A suspect measurement, a change in one room's response or a system review can trigger the alert. None establishes a specific hardware fault.
@@ -110,6 +118,14 @@ The sensor is `off` when recent evidence shows no change and `unknown` when evid
 ### Predictive control
 
 **Predictive control limit** defaults to **Shadow only**. Heat, Cool and Auto keep operating while the planner compares alternatives. Raising the limit allows the planner to change which rooms run or stop only when the relevant forecasts have demonstrated sufficient accuracy. The controller still sets each head's tracking or hold depth. You can return to **Shadow only** at any time. See [validation and rollback](docs/VALIDATION.md#rollback).
+
+**Predictive readiness** reflects the current heating or cooling direction. Learning means no capability has enough evidence yet. Partially ready means some have qualified. Ready means every evaluated zone qualifies for all four stages. Evaluation paused means there is no current plan to review. Check each zone's `ready`, `missing` and `enabled` attributes along with the house `approval_limit` and `withheld` reasons. Shadow can show Ready with no enabled stages.
+
+### Daily comfort score
+
+Each minute of trusted temperature data in an enabled zone counts once. Two zones observed for an hour contribute 120 zone-minutes. If one spends 30 minutes outside its band, the score is 75%. The band includes preset and presence adjustments and excludes temporary efficiency and quiet-night widening. The score starts at local midnight and remains unknown until there is a usable interval. It skips missing readings, restarts and gaps longer than three minutes.
+
+The attributes show observed minutes, minutes outside the band and peak deviations above and below it in K, both overall and per zone. House AC energy in kWh is reported separately with its own coverage. It comes from your configured AC counters or, when none are configured, the qualified AC power estimate. Missing energy data leaves the comfort percentage unchanged.
 
 ### Suggest opening windows
 

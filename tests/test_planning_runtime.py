@@ -13,6 +13,8 @@ import pytest
 from custom_components.adaptive_comfort import coordinator
 from custom_components.adaptive_comfort.core import controller, planning
 from custom_components.adaptive_comfort.core.predictor import Phase
+from custom_components.adaptive_comfort.intent import UserIntent
+from custom_components.adaptive_comfort.sensor import HOUSE_SENSORS
 from tests.test_actuation import Devices
 from tests.test_checkpoint import runtime
 from tests.test_planning_seam import Relaxing, skill
@@ -140,4 +142,43 @@ async def test_unsafe_sample_evidence_withholds_every_stage(hass, monkeypatch):
     assert ("set_hvac_mode", "climate.head", "heat") in devices.calls
     reasons = rt.last_diag["planning"]["withdrawn"]["room"]["start_timing"]
     assert "electrical_unqualified" in reasons
+    await rt.async_unload()
+
+
+async def test_readiness_distinguishes_earned_enabled_and_paused(hass, monkeypatch):
+    rt, _devices = heat_runtime(hass, 22.5)
+    relaxing_model(monkeypatch, 22.5)
+    desc = next(d for d in HOUSE_SENSORS if d.key == "predictive_readiness")
+    assert desc.value_fn(rt) is None
+    await sample(hass, rt)
+    assert desc.value_fn(rt) == "learning"
+    assert desc.attr_fn(rt)["zones"]["room"]["missing"]["stop_hold"] == ["missing"]
+
+    monkeypatch.setattr(rt.prediction.scorer, "evidence", lambda key, now: skill())
+    await sample(hass, rt)
+    attrs = desc.attr_fn(rt)
+    assert desc.value_fn(rt) == "ready"
+    assert attrs["direction"] == "heat" and attrs["approval_limit"] == "shadow"
+    assert "electrical_unqualified" in attrs["withheld"]
+    assert attrs["zones"]["room"]["ready"] == [s.value for s in planning.Stage]
+    assert attrs["zones"]["room"]["enabled"] == []
+    assert rt.last_diag["planning"]["committed"] == {}
+
+    monkeypatch.setattr(rt, "_planning_faults", lambda snapshot: ())
+    monkeypatch.setattr(
+        rt.prediction.scorer,
+        "evidence",
+        lambda key, now: None if key.phase is Phase.QUIET else skill(),
+    )
+    await rt.async_set_predictive_control("coordination")
+    await sample(hass, rt)
+    assert desc.value_fn(rt) == "partial"
+    zone = desc.attr_fn(rt)["zones"]["room"]
+    assert zone["ready"] == zone["enabled"] == ["stop_hold", "coordination"]
+    assert zone["missing"]["start_timing"] == ["missing"]
+    assert zone["missing"]["efficiency_timing"] == ["prerequisite"]
+    await rt.async_apply_intent(UserIntent(preset="manual"))
+    assert desc.value_fn(rt) == "paused"
+    assert desc.attr_fn(rt)["reason"] == "manual"
+    assert not desc.attr_fn(rt)["zones"]
     await rt.async_unload()

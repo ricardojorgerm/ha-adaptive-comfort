@@ -2174,6 +2174,7 @@ def _settle_context(snap: HouseSnapshot, state: ControllerState, diag: dict) -> 
         },
     )
     diag["bands"] = dict(bands.active)
+    diag["base_bands"] = dict(bands.base)
     diag["effective_preset"] = preset
     diag["cop_band_widen_k"] = bands.widen_k
     diag["cop_timing"] = bands.timing

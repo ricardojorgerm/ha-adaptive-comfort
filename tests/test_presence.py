@@ -1,64 +1,96 @@
-"""Tests for house/zone presence resolution."""
+"""One room sample feeds both zone comfort and house Away arbitration."""
 
-from __future__ import annotations
+from dataclasses import replace
 
-from custom_components.adaptive_comfort.presence import house_presence, presence_state
+import pytest
 
-
-class _State:
-    def __init__(self, state: str) -> None:
-        self.state = state
-
-
-class _Hass:
-    def __init__(self, states: dict[str, _State | None]) -> None:
-        self._states = states
-
-    class states:
-        _map: dict[str, _State | None]
-
-        @classmethod
-        def get(cls, entity_id: str) -> _State | None:
-            return cls._map.get(entity_id)
+from custom_components.adaptive_comfort.binary_sensor import HouseOccupiedSensor
+from custom_components.adaptive_comfort.core.presence import OccupancyDebounce, house_presence
+from custom_components.adaptive_comfort.presence import presence_state
+from tests.test_checkpoint import runtime
 
 
-def _hass(states: dict[str, str | None]) -> _Hass:
-    mapped = {k: _State(v) if v is not None else None for k, v in states.items()}
-    _Hass.states._map = mapped  # type: ignore[attr-defined]
-    return _Hass(mapped)
+@pytest.mark.parametrize(
+    ("entity", "value", "expected"),
+    [
+        ("person.resident", "home", True),
+        ("person.resident", "not_home", False),
+        ("binary_sensor.room", "on", True),
+        ("binary_sensor.room", "off", False),
+        ("zone.home", "2", True),
+        ("zone.home", "0", False),
+        ("zone.home", "unknown", None),
+    ],
+)
+async def test_read_presence(hass, entity, value, expected):
+    hass.states.async_set(entity, value)
+    assert presence_state(hass, entity) is expected
 
 
-def test_person_home_and_not_home():
-    hass = _hass({"person.ricardo": "home"})
-    assert presence_state(hass, "person.ricardo") is True
-    hass = _hass({"person.ricardo": "not_home"})
-    assert presence_state(hass, "person.ricardo") is False
+def test_primary_home_and_unavailable_fallback():
+    a, b = OccupancyDebounce(), OccupancyDebounce()
+    assert house_presence(None, []).occupied is None
+    a.update(False, 0)
+    b.update(False, 0)
+    assert house_presence(None, [a, b]).occupied is None
+    a.update(False, 180)
+    b.update(False, 180)
+    assert house_presence(True, [a, b]).occupied is True
+    assert house_presence(None, [a, b]).occupied is False
+    b.update(None, 240)
+    assert house_presence(None, [a, b]).occupied is None
+    a.update(True, 240)
+    assert house_presence(None, [a, b]).occupied is True
 
 
-def test_house_presence_uses_person_when_available():
-    hass = _hass({"person.ricardo": "home", "binary_sensor.bed": "off"})
-    assert house_presence(hass, "person.ricardo", ["binary_sensor.bed"]) is True
+def test_away_needs_consecutive_hits_in_the_same_room():
+    a, b = OccupancyDebounce(), OccupancyDebounce()
+    for ts, first, second in [
+        (0, True, False),
+        (60, False, True),
+        (120, True, None),
+        (180, None, True),
+        (360, False, True),
+    ]:
+        a.update(first, ts)
+        b.update(second, ts)
+        assert house_presence(False, [a, b]).occupied is False
+    b.update(True, 420)
+    assert house_presence(False, [a, b]).occupied is True
+    b = OccupancyDebounce.from_dict(b.to_dict())
+    b.update(None, 480)
+    assert house_presence(False, [a, b]).occupied is True
+    b.update(None, 720)
+    assert house_presence(False, [a, b]).occupied is False
 
 
-def test_house_presence_falls_back_to_zones_when_person_unavailable():
-    hass = _hass({"person.ricardo": None, "binary_sensor.bed": "on"})
-    assert house_presence(hass, "person.ricardo", ["binary_sensor.bed"]) is True
-
-
-def test_house_presence_fallback_all_zones_off():
-    hass = _hass(
-        {
-            "person.ricardo": "unavailable",
-            "binary_sensor.bed": "off",
-            "binary_sensor.living": "off",
-        }
-    )
-    assert (
-        house_presence(hass, "person.ricardo", ["binary_sensor.bed", "binary_sensor.living"])
-        is False
-    )
-
-
-def test_house_presence_no_sensors():
-    hass = _hass({})
-    assert house_presence(hass, None, []) is None
+async def test_room_confirmation_changes_auto_away_once_without_changing_user_preset(hass):
+    rt = runtime(hass)
+    rt.entry.data["presence_entity"] = "person.resident"
+    zone = rt.zones["room"]
+    zone.config = replace(zone.config, presence_sensor="binary_sensor.room")
+    hass.states.async_set("person.resident", "not_home")
+    hass.states.async_set("binary_sensor.room", "on")
+    rt.settings.preset = "eco"
+    rt.controller_state.zone_track_delta["room"] = 1.0
+    rt._sample_house(1000, 12)
+    assert zone.occupied and rt.effective_preset == "away"
+    assert rt.controller_state.zone_track_delta
+    rt._sample_house(1060, 12)
+    assert rt.effective_preset == "eco"
+    assert not rt.controller_state.zone_track_delta
+    occupied = HouseOccupiedSensor(rt)
+    assert occupied.is_on
+    assert occupied.extra_state_attributes["source"] == "confirmed_room"
+    rt.controller_state.zone_track_delta["room"] = 1.0
+    hass.states.async_set("binary_sensor.room", "off")
+    rt._sample_house(1300, 12)
+    assert rt.controller_state.zone_track_delta and rt.house_occupied
+    rt._sample_house(1360, 12)
+    assert not rt.house_occupied and rt.effective_preset == "away"
+    hass.states.async_set("person.resident", "home")
+    rt._sample_house(1420, 12)
+    assert rt.house_occupied and rt.effective_preset == "eco"
+    assert occupied.extra_state_attributes["source"] == "house"
+    rt.settings.preset = "manual"
+    assert rt.effective_preset == "manual"

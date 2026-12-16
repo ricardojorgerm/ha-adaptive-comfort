@@ -61,7 +61,7 @@ from .const import (
     SUBENTRY_ROOM,
     SUBENTRY_ZONE,
 )
-from .core import comfort, controller, cop, park, planning, power, psychro, source
+from .core import comfort, controller, cop, daily, park, planning, power, psychro, source
 from .core.ambient import (
     AmbientEstimate,
     AmbientEstimator,
@@ -88,6 +88,7 @@ from .core.head_depth import release_hold
 from .core.planning import Stage
 from .core.power import BaselineModel, DrawEstimator, EnergyMerge
 from .core.predictor import PredictorScorer
+from .core.presence import OccupancyDebounce, house_presence
 from .core.series import TimeSeries
 from .core.thermal import (
     DiurnalModel,
@@ -135,7 +136,7 @@ from .fans import fan_entities_on
 from .intent import IntentQueue, Received, UserIntent
 from .operations import Operations
 from .prediction import PredictionRuntime, infer, local_day
-from .presence import OccupancyDebounce, house_presence, presence_state
+from .presence import presence_state
 from .readings import attribute_source_id, read_attribute, read_state
 from .storage import AdaptiveComfortStore
 
@@ -305,6 +306,7 @@ class AdaptiveComfortRuntime:
         self.t_rm: float | None = None
         self.t_out: float | None = None
         self.house_occupied: bool | None = None
+        self.presence_source = "unknown"
         self._prev_house_occupied: bool | None = None
         self._preset_before_manual: str = PRESET_NONE
         self.p_grid: float | None = None
@@ -354,6 +356,8 @@ class AdaptiveComfortRuntime:
         # predicted-vs-actual error lives in `predictor_scorer` below.
         self.free_float_deviation: float | None = None
         self.prediction = PredictionRuntime(self)
+        self.readiness: dict = {}
+        self.daily = daily.DailyComfort()
         self.advisory = AdvisoryRuntime(self)
         self._interrupt = asyncio.Event()
         self._last_sample_ts = None
@@ -648,6 +652,12 @@ class AdaptiveComfortRuntime:
             ),
             self.energy,
         )
+        self.daily = checkpoint.section(
+            data,
+            "daily",
+            lambda raw: daily.DailyComfort.restore(raw, dt_util.now().date()),
+            self.daily,
+        )
         self.draws = checkpoint.section(data, "draws", DrawEstimator.from_dict, self.draws)
         self.outdoor_diurnal = checkpoint.section(
             data, "outdoor_diurnal", DiurnalModel.from_dict, self.outdoor_diurnal
@@ -694,6 +704,7 @@ class AdaptiveComfortRuntime:
             "t_rm": self.t_rm,
             "baseline": self.baseline.to_dict(),
             "energy": self.energy.to_dict(),
+            "daily": self.daily.to_dict(),
             "draws": self.draws.to_dict(),
             "outdoor_diurnal": self.outdoor_diurnal.to_dict(),
             "ambient": {
@@ -1013,7 +1024,7 @@ class AdaptiveComfortRuntime:
             with self.operations.measure("sampling"):
                 self._sample_head_states(now_ts)
                 self._sample_power(now_ts, local_hour)
-                self._sample_energy()
+                counter_wh = self._sample_energy()
                 self._sample_house(now_ts, local_hour)
                 self._sample_zone_environment(now_ts, local_hour)
                 self._process_power_events(now_ts)
@@ -1027,6 +1038,7 @@ class AdaptiveComfortRuntime:
             decision = await self._async_control_locked(now_ts, local_hour, sample=True)
             self.prediction.register(self, now_ts)
             if decision is not None:
+                self._record_comfort(decision, now_ts, counter_wh)
                 await self.advisory.review(self, decision, now_ts)
         self.notify()
 
@@ -1120,13 +1132,38 @@ class AdaptiveComfortRuntime:
         """A consumption counter in Wh (unit-normalized). Never a 60 s wattage."""
         return read_state(self.hass, entity_id, source.Quantity.ENERGY, time.time()).value
 
-    def _sample_energy(self) -> None:
-        """Tick-only Wh ledger. Does not replace residual p_ac."""
+    def _sample_energy(self) -> float | None:
+        """Return the merged counter only for complete, settled readings."""
         raw = self.entry.data.get(CONF_CONSUMPTION) or []
         entities = [raw] if isinstance(raw, str) else list(raw)
         if not entities:
-            return
-        self.energy.update({eid: self._energy_reading_wh(eid) for eid in entities})
+            return None
+        readings = {eid: self._energy_reading_wh(eid) for eid in entities}
+        self.energy.update(readings)
+        if self.energy.unresolved_reset or any(v is None or v < 0 for v in readings.values()):
+            return None
+        return self.energy.house_wh
+
+    def _record_comfort(self, decision: Decision, now: float, counter_wh: float | None) -> None:
+        local = dt_util.as_local(dt_util.utc_from_timestamp(now))
+        rooms = {
+            zid: (zone.temp, band)
+            for zid, band in decision.diag.get("base_bands", {}).items()
+            if (zone := self.zones[zid]).temp_trusted and zone.temp is not None
+        }
+        watts = None if self.entry.data.get(CONF_CONSUMPTION) else self.electrical.latest.p_ac_w
+        self.daily.observe(
+            daily.Sample(now, rooms, counter_wh),
+            dt_util.start_of_local_day(local).timestamp(),
+            local.date(),
+            estimated_w=watts,
+        )
+
+    def daily_attributes(self) -> dict:
+        return {
+            **self.daily.attributes(),
+            "energy_source": "counter" if self.entry.data.get(CONF_CONSUMPTION) else "estimate",
+        }
 
     def _head_activities(self, now_ts: float) -> list[power.HeadActivity]:
         """This sample's head activity per zone, shared by evidence, starts and COP."""
@@ -1147,11 +1184,18 @@ class AdaptiveComfortRuntime:
         """Tick-only, after power sampling: outdoor ambient, t_rm, diurnal, presence."""
         data = self.entry.data
         self._sample_ambient(now_ts, local_hour)
-        occupied = house_presence(
-            self.hass,
-            data.get(CONF_PRESENCE),
-            [zone.config.presence_sensor for zone in self.zones.values()],
-        )
+        rooms = []
+        for zone in self.zones.values():
+            sensor = zone.config.presence_sensor
+            if not sensor:
+                zone.occupied = None
+                continue
+            raw = presence_state(self.hass, sensor)
+            zone.occupied = zone.occupancy.update(raw, now_ts)
+            rooms.append(zone.occupancy)
+        result = house_presence(presence_state(self.hass, data.get(CONF_PRESENCE)), rooms)
+        self.presence_source = result.source
+        occupied = result.occupied
         if (
             self.settings.presence_adaptation
             and self._prev_house_occupied is False
@@ -1240,7 +1284,7 @@ class AdaptiveComfortRuntime:
             self._all_off_since = now_ts
 
     def _sample_zone_environment(self, now_ts: float, local_hour: float) -> None:
-        """Tick-only: temps, series, doors/fans/presence, drift, aux, baseline learn."""
+        """Tick-only: temps, series, doors/fans, drift, aux, baseline learn."""
         for zone in self.zones.values():
             cfg = zone.config
             for head in zone.heads:
@@ -1255,8 +1299,6 @@ class AdaptiveComfortRuntime:
             zone.door_open = door is None or door.state != STATE_OFF
             zone.indoor_fans_on = fan_entities_on(self.hass, cfg.indoor_fan_entities)
             zone.outdoor_exhaust_on = fan_entities_on(self.hass, cfg.outdoor_exhaust_fan_entities)
-            raw_occ = presence_state(self.hass, cfg.presence_sensor)
-            zone.occupied = zone.occupancy.update(raw_occ, now_ts)
 
             internals = [
                 h.internal_c for h in zone.heads if h.available and h.internal_c is not None
@@ -1931,6 +1973,7 @@ class AdaptiveComfortRuntime:
         self._update_free_float_deviation(snapshot)
         dispatch_ts = time.time()
         sent = await self._async_execute([*stops, *decision.commands], revision, now_ts)
+        self.readiness = self._readiness(decision)
         for item in applied:
             self.operations.duration("intent_to_decision", dispatch_ts - item.received_ts)
             if sent:
@@ -1955,6 +1998,23 @@ class AdaptiveComfortRuntime:
             },
         )
         return decision
+
+    def _readiness(self, decision: Decision) -> dict:
+        if decision.planning_review is not None:
+            return decision.planning_review.readiness()
+        if self.settings.hvac_mode == MODE_OFF:
+            reason = "off"
+        elif self.manual_control:
+            reason = "manual"
+        else:
+            status = self.prediction.status
+            reason = (
+                decision.diag.get("planning", {}).get("skipped")
+                or status.get("rollback_reason")
+                or status.get("reason")
+                or "awaiting_review"
+            )
+        return {"state": "paused", "reason": reason}
 
     def zone_control_state(self, zone: ZoneRuntime) -> str:
         """Coarse per-zone action for history charts (what we commanded/held)."""
@@ -2142,6 +2202,8 @@ class AdaptiveComfortRuntime:
             "compressor_starts_by_state_24h": self.starts.by_state(time.time()),
             "controller_diag": self.last_diag,
             "predictive": self.prediction.status,
+            "predictive_readiness": self.readiness,
+            "daily_comfort": self.daily_attributes(),
             "room_status": self.advisory.room_status,
             "timer_advice": [asdict(f) for f in self.advisory.advisor.findings(time.time())],
             "assessment": self.advisory.assessment.diagnostics(time.time(), anonymize=False),

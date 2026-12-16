@@ -27,6 +27,7 @@ LAYERS = {
         "passive_fit",
         "persisted",
         "power",
+        "presence",
         "predictor",
         "psychro",
         "rc_network",
@@ -39,7 +40,7 @@ LAYERS = {
         "thermal_intervals",
     },
     # Decisions and advice built on the model.
-    "planner": {"advice", "comfort", "controller", "cop_timing", "planning", "regime"},
+    "planner": {"advice", "comfort", "controller", "cop_timing", "daily", "planning", "regime"},
     # Head command paths, signed depth and equipment guards.
     "actuator": {"direction", "head_depth", "heads", "plant"},
     # Read-only hardware assessment.

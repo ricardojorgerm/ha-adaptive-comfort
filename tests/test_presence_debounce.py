@@ -1,6 +1,6 @@
 """Occupancy debounce: mmWave flicker must not buy a helper run."""
 
-from custom_components.adaptive_comfort.presence import (
+from custom_components.adaptive_comfort.core.presence import (
     OCCUPIED_STICKY_S,
     VACANCY_DWELL_S,
     OccupancyDebounce,

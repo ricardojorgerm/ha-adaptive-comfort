@@ -2523,13 +2523,41 @@ class PlanReview:
             if action.running != base[zid].running
         }
 
+    def _missing(self, zid: str, stage: Stage) -> list[str]:
+        return [r.value for r in self.gates[zid][stage].reasons] or ["prerequisite"]
+
+    def readiness(self) -> dict:
+        """Report earned capabilities independently of approval and transient faults."""
+        zones = {}
+        earned = 0
+        for z in self.context.zones:
+            zid = z.zone_id
+            ready = enabled_stages(Stage, self.gates[zid])
+            earned += len(ready)
+            zones[zid] = {
+                "ready": [s.value for s in Stage if s in ready],
+                "enabled": [s.value for s in Stage if s in z.stages],
+                "missing": {s.value: self._missing(zid, s) for s in Stage if s not in ready},
+            }
+        state = "learning"
+        if not zones:
+            state = "paused"
+        elif earned == len(zones) * len(Stage):
+            state = "ready"
+        elif earned:
+            state = "partial"
+        return {
+            "state": state,
+            "direction": self.context.direction,
+            "withheld": list(self.withheld),
+            "zones": zones,
+        }
+
     def withdrawn(self) -> dict[str, dict[str, list[str]]]:
         """Approved stages each zone lost this sample, with the reasons."""
         return {
             z.zone_id: {
-                stage.value: list(self.withheld)
-                or [r.value for r in self.gates[z.zone_id][stage].reasons]
-                or ["prerequisite"]
+                stage.value: list(self.withheld) or self._missing(z.zone_id, stage)
                 for stage in sorted(self.approved - z.stages)
             }
             for z in self.context.zones

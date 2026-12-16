@@ -47,6 +47,23 @@ def _round(value: float | None, digits: int = 2) -> float | None:
     return None if value is None else round(value, digits)
 
 
+def _zone_details(runtime: AdaptiveComfortRuntime, report: dict) -> dict:
+    """Label zones for HA without putting display names into core reports."""
+    zones = {
+        zid: {"name": runtime.zones[zid].config.name, **details}
+        for zid, details in report.get("zones", {}).items()
+        if zid in runtime.zones
+    }
+    return {**report, "zones": zones}
+
+
+def _readiness_attrs(runtime: AdaptiveComfortRuntime) -> dict:
+    attrs = _zone_details(runtime, runtime.readiness)
+    attrs.pop("state", None)
+    attrs["approval_limit"] = runtime.settings.predictive_control
+    return attrs
+
+
 HOUSE_SENSORS: tuple[HouseSensorDescription, ...] = (
     HouseSensorDescription(
         key="house_load",
@@ -219,6 +236,24 @@ HOUSE_SENSORS: tuple[HouseSensorDescription, ...] = (
             "by_state_24h": r.starts.by_state(time.time()),
             "events_24h": sum(r.starts.by_state(time.time()).values()),
         },
+    ),
+    HouseSensorDescription(
+        key="predictive_readiness",
+        translation_key="predictive_readiness",
+        device_class=SensorDeviceClass.ENUM,
+        options=["paused", "learning", "partial", "ready"],
+        entity_category=EntityCategory.DIAGNOSTIC,
+        value_fn=lambda r: r.readiness.get("state"),
+        attr_fn=_readiness_attrs,
+    ),
+    HouseSensorDescription(
+        key="daily_comfort_score",
+        translation_key="daily_comfort_score",
+        native_unit_of_measurement=PERCENTAGE,
+        state_class=SensorStateClass.MEASUREMENT,
+        entity_category=EntityCategory.DIAGNOSTIC,
+        value_fn=lambda r: r.daily.total.score,
+        attr_fn=lambda r: _zone_details(r, r.daily_attributes()),
     ),
     HouseSensorDescription(
         key="equipment_assessment",

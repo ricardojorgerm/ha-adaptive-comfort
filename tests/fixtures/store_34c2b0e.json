@@ -1,0 +1,1005 @@
+{
+  "actuation": {
+    "frozen": {
+      "climate.head": [
+        "cool",
+        1.0,
+        24.0
+      ]
+    },
+    "schema": 1
+  },
+  "advice": {
+    "episodes": {},
+    "last_ts": {},
+    "published": {},
+    "schema": 1,
+    "suppressed_ts": {}
+  },
+  "ambient": {
+    "aux": {},
+    "diurnal_coverage": {
+      "seen": [
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    "estimator": {
+      "alias_pairs": 0,
+      "co_moves": [],
+      "evidence_ts": null,
+      "independent_pairs": 0,
+      "last_direction": null,
+      "models": {
+        "cool": {
+          "beta_k": 0.0,
+          "disp_var": 1.0,
+          "drive_ref_w": null,
+          "episodes": 0,
+          "last_rmse_k": null,
+          "tau_off_s": 600.0,
+          "tau_on_s": 299.99999999999994
+        },
+        "heat": {
+          "beta_k": 0.0,
+          "disp_var": 1.0,
+          "drive_ref_w": null,
+          "episodes": 0,
+          "last_rmse_k": null,
+          "tau_off_s": 600.0,
+          "tau_on_s": 299.99999999999994
+        }
+      },
+      "p": [
+        [
+          0.0,
+          0.0,
+          0.0
+        ],
+        [
+          0.0,
+          0.0,
+          0.0
+        ],
+        [
+          0.0,
+          0.0,
+          0.0
+        ]
+      ],
+      "phase": "quiet",
+      "quiet_since": null,
+      "schema": 1,
+      "target_direction": null,
+      "ts": null,
+      "weather_offset_k": 0.0,
+      "weather_pairs": 0,
+      "weather_var": 1.0,
+      "x": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    }
+  },
+  "assessment": {
+    "cop_historical": {},
+    "cop_measured_historical": {},
+    "counter": {
+      "results": []
+    },
+    "fingerprint": null,
+    "history": [],
+    "last_fresh_ts": null,
+    "last_ts": null,
+    "latest_day": null,
+    "ledger": {
+      "eligible": 0,
+      "end_reasons": {},
+      "excluded": {},
+      "total": 0,
+      "whole": [
+        0,
+        0.0,
+        0.0
+      ]
+    },
+    "next_episode_id": 1,
+    "reference_version": 0,
+    "schema": 1,
+    "strata": [],
+    "support": [],
+    "telemetry": {
+      "days": {}
+    },
+    "tracker": {
+      "channels": [],
+      "days": {},
+      "evidence_days": [],
+      "keys": [],
+      "notified": 0,
+      "onset_day": null,
+      "pending": false,
+      "reasons": [],
+      "revision": 0,
+      "since_ts": null,
+      "state": "insufficient_evidence",
+      "zones": []
+    }
+  },
+  "baseline": {
+    "schema": 2,
+    "slots": [
+      180.0,
+      null,
+      null,
+      null,
+      null,
+      null,
+      186.0,
+      null,
+      null,
+      null,
+      null,
+      null,
+      192.0,
+      null,
+      null,
+      null,
+      null,
+      null,
+      198.0,
+      null,
+      null,
+      null,
+      null,
+      null,
+      204.0,
+      null,
+      null,
+      null,
+      null,
+      null,
+      210.0,
+      null,
+      null,
+      null,
+      null,
+      null,
+      216.0,
+      null,
+      null,
+      null,
+      null,
+      null,
+      222.0,
+      null,
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "controller": {
+    "anchor_since": 0.0,
+    "anchor_zone": null,
+    "cop_timing": "none",
+    "cop_widen_k": 0.0,
+    "cop_widen_mode": null,
+    "mode": "cool",
+    "mode_since": 1750000000.0,
+    "mode_source": "model",
+    "override_mode": null,
+    "override_since": 0.0,
+    "override_zone": null,
+    "plant_below_since": 0.0,
+    "plant_compress_since": 1750000600.0,
+    "regime": "cycling",
+    "regime_mode": null,
+    "regime_since": 0.0,
+    "sibling_sustain": {},
+    "tevap_active": [],
+    "tevap_blocked": false,
+    "window_suggest_out_since": {},
+    "window_suggest_since": {},
+    "zone_fan": {},
+    "zone_fan_backoff": {},
+    "zone_fan_ref": {},
+    "zone_force_chase_until": {},
+    "zone_head_depth_k": {},
+    "zone_last_cool": {},
+    "zone_last_heat": {},
+    "zone_last_park_abort": {},
+    "zone_last_park_probe": {},
+    "zone_mode_changes": {},
+    "zone_on": {
+      "room": true
+    },
+    "zone_park_margin": {},
+    "zone_park_preferred": {
+      "room": 1.5
+    },
+    "zone_park_probe_entry": {},
+    "zone_park_ref": {},
+    "zone_parked_since": {},
+    "zone_since": {
+      "room": 1750000600.0
+    },
+    "zone_track_delta": {}
+  },
+  "cop_schema": 4,
+  "cop_table": {
+    "cool|2": [
+      3.1,
+      40
+    ],
+    "heat|1": [
+      3.6,
+      8
+    ]
+  },
+  "cop_table_banded": {
+    "cool|2|hot": [
+      2.8,
+      20
+    ]
+  },
+  "cop_table_depth": {
+    "cool|-0.5": [
+      3.0,
+      11
+    ]
+  },
+  "cop_table_state": {
+    "cool|park": [
+      2.2,
+      15
+    ]
+  },
+  "draws": {
+    "events": {}
+  },
+  "electrical": {
+    "above": null,
+    "armed": false,
+    "last_qualified_ts": null,
+    "run_observed": false,
+    "run_since": null,
+    "side_since": 0.0
+  },
+  "energy": {
+    "house_wh": 0.0,
+    "last_wh": {},
+    "mode": "max",
+    "pending_reset_wh": {}
+  },
+  "fingerprints": {
+    "ambient": "3da1563844e541a0096a466a781cd4a1d5306ee634f68f0b5be89b14f3e4aa5e",
+    "meter": "db68d1b8f4e6a181d7a84a330a07d656a82a273838aafa429195e3e79b569315",
+    "room": "6f6a8f321973d58741338bb85cbe0570bc7d77de5e2c493a75e4f05900350bfc"
+  },
+  "model": {
+    "aux": {},
+    "delivery": {
+      "duty": {},
+      "latency": {},
+      "power": {},
+      "rates": {},
+      "timing": {}
+    },
+    "filter": null,
+    "fingerprint": "f875b1535882906b",
+    "holdout": {},
+    "latent": {},
+    "links": {
+      "beta": {},
+      "holdout": {},
+      "mult": [],
+      "reports": [],
+      "stats": {}
+    },
+    "moisture": {},
+    "schema": 1,
+    "storage": {
+      "room": [
+        [
+          -0.5108256237659907,
+          -0.2876820724517809
+        ],
+        [
+          1.5624999999999998,
+          1.0
+        ],
+        0
+      ]
+    },
+    "zone_fingerprints": {
+      "room": "5bdea5f9b8e3cd25"
+    },
+    "zones": {}
+  },
+  "outdoor_diurnal": {
+    "lam": 0.999,
+    "p": [
+      [
+        100.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      [
+        0.0,
+        100.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      [
+        0.0,
+        0.0,
+        100.0,
+        0.0,
+        0.0
+      ],
+      [
+        0.0,
+        0.0,
+        0.0,
+        100.0,
+        0.0
+      ],
+      [
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        100.0
+      ]
+    ],
+    "samples": 0,
+    "theta": [
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0
+    ]
+  },
+  "predictor_scorer": {
+    "endpoints": [],
+    "events": [],
+    "legacy": {},
+    "schema": 2
+  },
+  "preset_before_manual": "eco",
+  "prev_house_occupied": null,
+  "qualified_cop": {
+    "schema": 5,
+    "tables": {
+      "banded": {},
+      "depth": {},
+      "heads": {
+        "cool|2": [
+          900.0,
+          300.0,
+          6,
+          1750000600.0
+        ]
+      },
+      "state": {}
+    }
+  },
+  "settings": {
+    "adaptive_blend": 0.3,
+    "auto_regime": true,
+    "band_k": 1.0,
+    "contracted_kva": 3.45,
+    "coordination": true,
+    "fan_assist": false,
+    "fan_floor_per_head_w": 55.0,
+    "hvac_mode": "cool",
+    "min_off_min": 10.0,
+    "min_on_min": 25.0,
+    "night_ventilate": true,
+    "park_learning": true,
+    "power_factor": 1.0,
+    "predictive_control": "shadow",
+    "prefer_continuous": false,
+    "presence_adaptation": true,
+    "preset": "eco",
+    "shed_restore_pct": 0.75,
+    "shed_start_pct": 0.88,
+    "shedding_enabled": false,
+    "target": 21.5,
+    "tracking": true,
+    "window_suggest": false,
+    "zone_enabled": {
+      "room": true
+    },
+    "zone_offsets": {
+      "room": 0.5
+    },
+    "zone_presence_adaptation": true,
+    "zone_quiet_night": {
+      "room": true
+    }
+  },
+  "sources": {},
+  "starts": {
+    "events": []
+  },
+  "t_rm": 19.25,
+  "zones": {
+    "room": {
+      "drift": {
+        "climate.head": {
+          "counts": {
+            "cooling": 3,
+            "standby": 3
+          },
+          "offsets": {
+            "cooling": -2.8,
+            "standby": -0.4
+          },
+          "schema": 2,
+          "tau_s": {},
+          "variances": {
+            "cooling": 1.0,
+            "standby": 1.0
+          }
+        }
+      },
+      "occupancy": {
+        "effective": null,
+        "false_since": null,
+        "last_true_ts": null
+      },
+      "park": {
+        "active_mode": "cool",
+        "legacy": {
+          "active_ratio": null,
+          "extraction_w": 30.0,
+          "margin_bins": {},
+          "preferred_margin_k": 1.0,
+          "samples": 9
+        },
+        "modes": {
+          "cool": {
+            "active_ratio": null,
+            "extraction_w": null,
+            "margin_bins": {},
+            "preferred_margin_k": 1.5,
+            "samples": 0
+          },
+          "heat": {
+            "active_ratio": null,
+            "extraction_w": null,
+            "margin_bins": {},
+            "preferred_margin_k": 1.0,
+            "samples": 0
+          }
+        },
+        "schema": 2
+      },
+      "thermal": {
+        "delivery": {
+          "last_mode": null,
+          "ledgers": {
+            "cool": {
+              "censored": 0,
+              "days": [],
+              "last_ts": null,
+              "rejected": {},
+              "settled": [
+                0.0,
+                0.0,
+                0.0,
+                0
+              ],
+              "total": [
+                0.0,
+                0.0,
+                0.0,
+                0
+              ],
+              "with_latent": [
+                0.0,
+                0.0,
+                0.0,
+                0
+              ]
+            },
+            "heat": {
+              "censored": 0,
+              "days": [],
+              "last_ts": null,
+              "rejected": {},
+              "settled": [
+                0.0,
+                0.0,
+                0.0,
+                0
+              ],
+              "total": [
+                0.0,
+                0.0,
+                0.0,
+                0
+              ],
+              "with_latent": [
+                0.0,
+                0.0,
+                0.0,
+                0
+              ]
+            }
+          }
+        },
+        "fit_closed": {
+          "candidate": null,
+          "committed": {
+            "days": [],
+            "envelope": [
+              0.0,
+              0.0
+            ],
+            "episodes": 0,
+            "last_ts": null,
+            "stats": {
+              "count": 0,
+              "info": [
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ]
+              ],
+              "score": [
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0
+              ],
+              "weight": 0.0,
+              "yy": 0.0
+            }
+          },
+          "holdout": {
+            "err": [
+              0.0,
+              0.0
+            ],
+            "sse": [
+              0.0,
+              0.0
+            ],
+            "sse_zero": 0.0,
+            "weight": 0.0,
+            "z2": [
+              0.0,
+              0.0
+            ]
+          },
+          "last_end_ts": null,
+          "noise_var": 0.25,
+          "pending": {
+            "days": [],
+            "envelope": [
+              0.0,
+              0.0
+            ],
+            "episodes": 0,
+            "last_ts": null,
+            "stats": {
+              "count": 0,
+              "info": [
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ]
+              ],
+              "score": [
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0
+              ],
+              "weight": 0.0,
+              "yy": 0.0
+            }
+          },
+          "prior": [
+            0.3,
+            0.1,
+            0.2,
+            0.1,
+            -0.1,
+            0.05,
+            0.0
+          ],
+          "prior_source": "legacy_fit",
+          "quarantine": null,
+          "rejections": {},
+          "reliability": {
+            "bias": 0.0,
+            "blocks": 0,
+            "calibration": 0.0,
+            "mse": 0.0,
+            "mse_zero": 0.0
+          },
+          "solve_noise_var": 0.25
+        },
+        "fit_open": {
+          "candidate": null,
+          "committed": {
+            "days": [],
+            "envelope": [
+              0.0,
+              0.0
+            ],
+            "episodes": 0,
+            "last_ts": null,
+            "stats": {
+              "count": 0,
+              "info": [
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ]
+              ],
+              "score": [
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0
+              ],
+              "weight": 0.0,
+              "yy": 0.0
+            }
+          },
+          "holdout": {
+            "err": [
+              0.0,
+              0.0
+            ],
+            "sse": [
+              0.0,
+              0.0
+            ],
+            "sse_zero": 0.0,
+            "weight": 0.0,
+            "z2": [
+              0.0,
+              0.0
+            ]
+          },
+          "last_end_ts": null,
+          "noise_var": 0.25,
+          "pending": {
+            "days": [],
+            "envelope": [
+              0.0,
+              0.0
+            ],
+            "episodes": 0,
+            "last_ts": null,
+            "stats": {
+              "count": 0,
+              "info": [
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ]
+              ],
+              "score": [
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0
+              ],
+              "weight": 0.0,
+              "yy": 0.0
+            }
+          },
+          "prior": [
+            0.3,
+            0.1,
+            0.2,
+            0.1,
+            -0.1,
+            0.05,
+            0.0
+          ],
+          "prior_source": "legacy_fit",
+          "quarantine": null,
+          "rejections": {},
+          "reliability": {
+            "bias": 0.0,
+            "blocks": 0,
+            "calibration": 0.0,
+            "mse": 0.0,
+            "mse_zero": 0.0
+          },
+          "solve_noise_var": 0.25
+        },
+        "moisture": {
+          "samples": 0,
+          "sources_kg_h": 0.0
+        },
+        "q_transient": 0.0,
+        "schema": 2,
+        "volume_m3": 31.200000000000003
+      }
+    }
+  }
+}

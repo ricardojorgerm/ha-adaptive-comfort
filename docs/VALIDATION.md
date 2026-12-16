@@ -47,6 +47,9 @@ Use this after installing via HACS or manual copy on your Home Assistant instanc
 
 ## Diagnostics
 
+- [ ] In Shadow, **Predictive readiness** shows no enabled stages even when some have earned sufficient evidence.
+- [ ] Compare **Daily comfort score** with the observed minutes and minutes outside the band. Check energy source and coverage before comparing kWh across days.
+- [ ] With the house tracker away, one occupied room sample leaves automatic Away in place. Two consecutive samples in that room clear it. Check the **House occupied** source and the five-minute release.
 - [ ] Download diagnostics from integration page; JSON includes `runtime`, `subentries`, model state
 
 ## Cold start (first 24 h)

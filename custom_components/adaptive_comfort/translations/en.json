@@ -24,7 +24,7 @@
           "known_load_entities": "Monitored appliances subtracted from the load before disaggregating the AC.",
           "consumption_entities": "Indoor energy totals. Do not sum them into 60 s watts. Max merge for heads that duplicate outdoor kWh; sum when they partition.",
           "energy_merge": "Max: each running head copies outdoor energy (this multi-split). Sum: partitioned per-head energy.",
-          "presence_entity": "Person (home/not_home) or presence sensor. Falls back to zone sensors if unavailable.",
+          "presence_entity": "Primary person or presence sensor. Sustained room occupancy also counts as home.",
           "contracted_kva": "3.45 kVA converts to a 3450 W limit at power factor 1.0."
         }
       },
@@ -240,6 +240,16 @@
         }
       },
       "compressor_starts_per_hour": { "name": "Compressor starts per hour" },
+      "predictive_readiness": {
+        "name": "Predictive readiness",
+        "state": {
+          "paused": "Evaluation paused",
+          "learning": "Learning",
+          "partial": "Partially ready",
+          "ready": "Ready"
+        }
+      },
+      "daily_comfort_score": { "name": "Daily comfort score" },
       "equipment_assessment": {
         "name": "Equipment assessment",
         "state": {

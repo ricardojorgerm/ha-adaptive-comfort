@@ -24,7 +24,7 @@
           "known_load_entities": "Eletrodomésticos monitorizados subtraídos da carga antes de isolar o AC.",
           "consumption_entities": "Contadores de energia interior. Não os converta em watts a cada 60 s. Máximo quando cada cabeça duplica o kWh da unidade exterior; soma quando a energia está particionada.",
           "energy_merge": "Máximo: cada cabeça em funcionamento copia a energia da unidade exterior. Soma: energia real por cabeça.",
-          "presence_entity": "Pessoa (em casa/fora) ou sensor de presença. Recorre aos sensores das zonas se indisponível.",
+          "presence_entity": "Pessoa ou sensor de presença principal. A presença contínua numa zona também conta como presença em casa.",
           "contracted_kva": "3,45 kVA convertem-se num limite de 3450 W com fator de potência 1,0."
         }
       },
@@ -240,6 +240,16 @@
         }
       },
       "compressor_starts_per_hour": { "name": "Arranques do compressor por hora" },
+      "predictive_readiness": {
+        "name": "Prontidão do controlo preditivo",
+        "state": {
+          "paused": "Avaliação em pausa",
+          "learning": "Em aprendizagem",
+          "partial": "Parcialmente pronto",
+          "ready": "Pronto"
+        }
+      },
+      "daily_comfort_score": { "name": "Índice diário de conforto" },
       "equipment_assessment": {
         "name": "Avaliação do equipamento",
         "state": {
