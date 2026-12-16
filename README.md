@@ -93,13 +93,21 @@ Add bathrooms and hallways as unconditioned rooms. Optional temperature sensors 
 
 Corrected temperature, predicted +60 min, k, ACH, UA, COP, sensible/latent power, drift offset, fit confidence, want/control_state (with park/track attributes), head internal temp, park margin/extraction/classification, conditioning/shed/window-suggestion/occupied binary sensors, comfort offset, zone enabled.
 
+### Learning between AC runs
+
+The integration waits until every head is off and the power meter confirms the compressor has stopped. Each room can then qualify for learning independently. After at least 15 quiet minutes and 12 fresh reports from an external room sensor, it checks how much the previous run could still be changing the temperature. A room can start contributing complete five-minute intervals before the usual 45 minutes have passed. A slow or uncertain response can still require the full wait.
+
+In the diagnostics download, check each room's `thermal_intervals.tail_decay` for the report count and reason. A `decayed` result means the room qualified early. The restart timer stays unchanged. Sensible power and COP still need a reliable estimate of how the room behaves with the AC off.
+
 ### Inter-room exchange
 
 When one zone heats or cools, another zone can record how the two room temperatures change together. Both zones need separate room temperature sensors. After the observing zone's heads have been off for 45 minutes, each complete five-minute interval can count if the sensors report, the meter confirms steady compression in the shared system, and no other zone is active. Door changes and circulation or exhaust fans in either zone can interrupt collection.
 
 Open **House mixing constant k** and check its `exchange_evidence` attribute. A negative `last_sibling_minus_room_k` means the active room was cooler on average. The diagnostics download includes the latest 288 qualifying intervals per zone under `thermal_intervals.exchange.windows`.
 
-These observations help investigate mixing. Outdoor losses, sunlight and stored heat also affect each room, so the observations alone cannot tell us how many watts moved between rooms. The passive model still learns its mixing rate during settled periods with the whole system off.
+The same sensor's `exchange_estimate` attribute shows whether mixing helps explain those temperature changes. Only runs with at least four consecutive qualifying intervals count toward the estimate. The integration checks at least 36 intervals across multiple runs in the last 14 days, accounts for outdoor conditions and sunlight, and tests the estimate on later runs. It can withhold an estimate when a room warms despite already being warmer than its neighbour.
+
+An `improves` result lets the model try the estimate on quiet periods. It must reduce prediction error on a later block of quiet readings before the published mixing rate changes on its account. The paired observations never count as quiet samples or directly measure heat transfer in watts.
 
 ### Regime and parking (summary)
 

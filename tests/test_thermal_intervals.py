@@ -1,9 +1,12 @@
 """Interval qualification: which ticks may teach the passive fit (plan S3 passive side)."""
 
 import math
+import random
+from dataclasses import replace
 
 import pytest
 
+from custom_components.adaptive_comfort.core.tail_decay import MIN_DWELL_S
 from custom_components.adaptive_comfort.core.thermal_intervals import (
     DELIVERY_LAG_S,
     INTERVAL_S,
@@ -272,3 +275,155 @@ def test_local_hour_mid_uses_elapsed_time_across_midnight():
     interval = closed(run(ZoneIntervalBuilder(), ticks))[0].interval
     # 23.98 h + 2.5 min wraps to 00:01.3, not the 12:00 an average of clock hours gives.
     assert interval.local_hour_mid == pytest.approx(0.98 + 2.5 / 60.0 - 1.0, abs=1e-9)
+
+
+# -- measured residual decay -------------------------------------------------------------
+
+FINE_STEP_K = 0.0027
+
+
+CYCLE_MIN = 34  # 4 min run, then 30 min off of which 3 min are compression run-on
+
+
+def winter_cycles(
+    cycles: int,
+    *,
+    own: bool = True,
+    resolution_k: float = FINE_STEP_K,
+    compression: bool | None = True,
+    seed: int = 3,
+    **overrides,
+):
+    """Repeated short winter cycles: 4 min run, 3 min run-on, 27 quiet minutes.
+
+    The room drifts at -0.5 K/h and gains 1.5 K/h while the run delivers;
+    after the heads stop the coil keeps delivering 2 K/h decaying with a
+    4 min time constant (a residual of B < 0 in the room reading). A 0.0027 K
+    sensor with 0.001 K noise reads it. ``own`` False: a sibling runs and
+    this zone stays off throughout.
+    """
+    rng = random.Random(seed)
+    ticks, temp = [], 21.0
+    for m in range(CYCLE_MIN * cycles):
+        phase = m % CYCLE_MIN
+        running, run_on = phase < 4, 4 <= phase < 7
+        ts = TS0 + 60.0 * m
+        residual = 0.0 if running else 2.0 * math.exp(-60.0 * (phase - 4) / 240.0)
+        temp += (-0.5 + (1.5 if running else residual)) / 60.0
+        value = round((temp + rng.gauss(0.0, 0.001)) / resolution_k) * resolution_k
+        values = {
+            "activity": ZoneActivity.HEAT if running and own else OFF,
+            "plant_quiet": not (running or run_on),
+            "sole_active": own or not running,
+            "compression_active": compression if (running or run_on) else False,
+            "temp_observed_ts": ts,
+        }
+        values.update(overrides)
+        ticks.append(tick(ts, value, **values))
+    return ticks
+
+
+def passive_per_cycle(outcomes, cycles: int) -> list[int]:
+    counts = [0] * cycles
+    for o in outcomes:
+        if o.kind is IntervalKind.PASSIVE:
+            counts[int((o.interval.start_ts - TS0) // (60.0 * CYCLE_MIN))] += 1
+    return counts
+
+
+def cycles_learning(**case) -> tuple[int, list]:
+    """Quiet periods that yielded a passive interval, over five noise draws of 6 cycles."""
+    learned, outcomes = 0, []
+    for seed in range(5):
+        drawn = closed(run(ZoneIntervalBuilder(), winter_cycles(6, seed=seed, **case)))
+        learned += sum(n >= 1 for n in passive_per_cycle(drawn, 6))
+        outcomes += drawn
+    return learned, outcomes
+
+
+def test_short_own_cycles_learn_from_a_precise_sensor():
+    # The fixed settle would yield nothing: 27 quiet minutes < PASSIVE_SETTLE_S.
+    learned, outcomes = cycles_learning()
+    assert learned >= 15  # of 30 quiet periods
+    # Every passive interval starts at least the dwell after the plant fell silent.
+    for o in outcomes:
+        if o.kind is IntervalKind.PASSIVE:
+            assert (o.interval.start_ts - TS0) % (60.0 * CYCLE_MIN) >= 420.0 + MIN_DWELL_S
+    builder = ZoneIntervalBuilder()
+    run(builder, winter_cycles(6, seed=3))
+    assert builder.counts["tail_decay:decayed"] >= 4
+
+
+def test_sibling_stop_lets_the_off_room_learn_too():
+    learned, outcomes = cycles_learning(own=False)
+    assert learned >= 20
+    assert not any(o.kind is IntervalKind.TAIL for o in outcomes)
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        {"own": False, "compression": None},  # unknown, unqualified plant
+        {"resolution_k": 0.1},  # a coarse sensor cannot resolve 23 minutes
+        {"temp_observed_ts": None},  # re-polled values are not reports
+        {"temp_source": "heads"},  # head internals sit on the coil
+    ],
+)
+def test_without_evidence_short_cycles_keep_the_fixed_settle(case):
+    outcomes = closed(run(ZoneIntervalBuilder(), winter_cycles(6, **case)))
+    assert not any(o.kind is IntervalKind.PASSIVE for o in outcomes)
+
+
+def test_startup_restart_gap_and_clock_step_never_shorten_the_settle():
+    quiet = [tick(t.ts, t.t_in, temp_observed_ts=t.ts) for t in winter_cycles(4)]
+    # Fresh builder on a quiet plant: nothing proves when the last run ended.
+    outcomes = closed(run(builder := ZoneIntervalBuilder(), quiet))
+    passive = [o for o in outcomes if o.kind is IntervalKind.PASSIVE]
+    assert passive and min(o.interval.start_ts for o in passive) - TS0 >= PASSIVE_SETTLE_S
+    assert builder.tail is None and "tail_decay:decayed" not in builder.counts
+    cycle = winter_cycles(1)
+    gap = [*cycle[:12], *[replace(t, ts=t.ts + 400.0) for t in cycle[12:]]]
+    builder = ZoneIntervalBuilder()
+    run(builder, gap)
+    assert builder.counts["tail_decay:reset"] == 1 and builder.tail is None
+    builder = ZoneIntervalBuilder()
+    run(builder, cycle[:12])
+    builder.add(replace(cycle[12], ts=TS0))
+    assert builder.counts["tail_decay:reset"] == 1 and builder.tail is None
+
+
+@pytest.mark.parametrize(
+    ("override", "outcome"),
+    [
+        ({"t_in": None}, "temp_missing"),
+        ({"temp_trusted": False}, "temp_untrusted"),
+        ({"temp_source": "heads"}, "segment_change"),
+        ({"door_open": False}, "segment_change"),
+    ],
+)
+def test_a_dropout_or_segment_change_ends_the_measured_record(override, outcome):
+    cycle = winter_cycles(1)
+    builder = ZoneIntervalBuilder()
+    run(builder, cycle[:12])
+    assert builder.tail is not None
+    builder.add(replace(cycle[12], **override))
+    assert builder.tail is None and builder.counts[f"tail_decay:{outcome}"] == 1
+    later = closed(run(builder, cycle[13:]))
+    assert not any(o.kind is IntervalKind.PASSIVE for o in later)
+
+
+def test_the_record_stops_growing_after_success_on_a_long_quiet_period():
+    ticks = winter_cycles(1)
+    last = ticks[-1]
+    ticks += [
+        replace(last, ts=last.ts + 60.0 * k, temp_observed_ts=last.ts + 60.0 * k)
+        for k in range(1, 180)
+    ]
+    builder = ZoneIntervalBuilder()
+    run(builder, ticks[:30])
+    settled = builder.tail
+    assert settled is not None and settled.settled_ts is not None
+    reports = settled.reports
+    run(builder, ticks[30:])
+    assert builder.tail is settled and settled.reports == reports
+    assert builder.diagnostics()["tail_decay"]["reason"] == "decayed"

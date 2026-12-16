@@ -17,6 +17,11 @@ worsen the held-out error on that block. A rejected candidate, an
 ill-conditioned or nonfinite solve, or a physically implausible solution
 leaves committed statistics, parameters and covariance untouched.
 
+A validated sibling estimate can centre the mixing prior of a second
+candidate on exactly the same quiet statistics. It must outperform both
+the ordinary candidate and the incumbent on the following quiet block.
+No sibling measurement is ever added to those statistics.
+
 Estimation is one jointly box-constrained ridge (MAP) problem: the prior
 regularizes weakly excited directions (k_mix in a solo zone, harmonics
 collinear with the outdoor swing) and the bounds act jointly through the
@@ -153,7 +158,8 @@ def passive_sample(interval: ZoneInterval) -> tuple[list[float], float]:
     return phi, interval.rate_k_per_h - interval.rain_sink_k_per_h
 
 
-def _admission_problem(phi: Sequence[float], y: float) -> str | None:
+def admission_problem(phi: Sequence[float], y: float) -> str | None:
+    """Common bounds for synchronized quiet and sibling regressors."""
     if not (all_finite(phi) and math.isfinite(y)):
         return "nonfinite"
     if abs(y) > RATE_ADMIT_MAX_K_H:
@@ -300,6 +306,10 @@ class _Candidate:
     solution: BoxRidgeSolution
     noise_var: float
     solve_noise_var: float
+    mixing_prior: float | None = None
+
+    def residual(self, phi: Sequence[float], y: float) -> tuple[float, float]:
+        return y - self.solution.predict(phi), self.noise_var + self.solution.variance(phi)
 
 
 @dataclass(frozen=True, slots=True)
@@ -312,12 +322,12 @@ class HoldoutSummary:
 
 @dataclass
 class _Holdout:
-    """Prequential scores of the block being collected: committed and candidate."""
+    """Prequential scores of the block being collected: committed, ordinary and mixing-informed."""
 
     weight: float = 0.0
-    sse: list[float] = field(default_factory=lambda: [0.0, 0.0])
-    err: list[float] = field(default_factory=lambda: [0.0, 0.0])
-    z2: list[float] = field(default_factory=lambda: [0.0, 0.0])
+    sse: list[float] = field(default_factory=lambda: [0.0, 0.0, 0.0])
+    err: list[float] = field(default_factory=lambda: [0.0, 0.0, 0.0])
+    z2: list[float] = field(default_factory=lambda: [0.0, 0.0, 0.0])
     sse_zero: float = 0.0
 
     def add(self, w: float, y: float, scored: Sequence[tuple[float, float] | None]) -> None:
@@ -340,9 +350,11 @@ class _Holdout:
     def to_dict(self) -> dict:
         return {
             "weight": self.weight,
-            "sse": self.sse,
-            "err": self.err,
-            "z2": self.z2,
+            # Keep the original pairs readable on downgrade.
+            "sse": self.sse[:2],
+            "err": self.err[:2],
+            "z2": self.z2[:2],
+            "mixing": [self.sse[2], self.err[2], self.z2[2]],
             "sse_zero": self.sse_zero,
         }
 
@@ -355,9 +367,14 @@ class _Holdout:
             [float(v) for v in data["z2"]],
             float(data["sse_zero"]),
         )
+        for scores, extra in zip(
+            (out.sse, out.err, out.z2), data.get("mixing", (0, 0, 0)), strict=True
+        ):
+            if len(scores) != 2:
+                raise ValueError("invalid holdout")
+            scores.append(float(extra))
         values = [out.weight, out.sse_zero, *out.sse, *out.err, *out.z2]
-        shapes = (len(out.sse), len(out.err), len(out.z2)) == (2, 2, 2)
-        if not shapes or not all_finite(values) or out.weight < 0:
+        if not all_finite(values) or min(out.weight, out.sse_zero, *out.sse, *out.z2) < 0:
             raise ValueError("invalid holdout")
         return out
 
@@ -499,6 +516,8 @@ class PassiveFit:
             raise ValueError("prior-only solve failed")
         self.solution = solution
         self.candidate: _Candidate | None = None
+        self.mixing_candidate: _Candidate | None = None
+        self.committed_mixing_prior: float | None = None
         self.pending = _Block.empty()
         self.holdout = _Holdout()
         self.reliability = Reliability()
@@ -557,24 +576,31 @@ class PassiveFit:
 
     # -- learning ------------------------------------------------------------------
 
-    def _solve(self, stats: NormalEquations, noise_var: float) -> BoxRidgeSolution | None:
+    def _solve(
+        self, stats: NormalEquations, noise_var: float, mixing_prior: float | None = None
+    ) -> BoxRidgeSolution | None:
+        prior = self.prior_mean
+        if mixing_prior is not None:
+            prior = (prior[0], mixing_prior, *prior[2:])
         return solve_box_ridge(
             stats,
             noise_var=noise_var,
-            prior_mean=self.prior_mean,
+            prior_mean=prior,
             prior_precision=PRIOR_PRECISION,
             lower=THETA_LOWER,
             upper=THETA_UPPER,
         )
 
-    def observe(self, interval: ZoneInterval) -> PassiveUpdate:
+    def observe(
+        self, interval: ZoneInterval, *, mixing_prior: float | None = None
+    ) -> PassiveUpdate:
         """Admit one qualified passive interval: score it held-out, then stage it."""
         problem = interval.measurement_problem()
         if problem is not None:
             bump(self.rejections, problem)
             return PassiveUpdate(False, problem)
         phi, y = passive_sample(interval)
-        problem = _admission_problem(phi, y)
+        problem = admission_problem(phi, y)
         if problem is not None:
             bump(self.rejections, problem)
             return PassiveUpdate(False, problem)
@@ -587,14 +613,9 @@ class PassiveFit:
         # is learned at full weight rather than treated as a run of outliers.
         z = abs(e) / math.sqrt(max(var, self.reliability.mse))
         w = 1.0 if z <= HUBER_Z else HUBER_Z / z
-        candidate = self.candidate
-        scored_candidate = None
-        if candidate is not None:
-            scored_candidate = (
-                y - candidate.solution.predict(phi),
-                candidate.noise_var + candidate.solution.variance(phi),
-            )
-        self.holdout.add(w, y, ((e, var), scored_candidate))
+        ordinary = self.candidate.residual(phi, y) if self.candidate else None
+        mixed = self.mixing_candidate.residual(phi, y) if self.mixing_candidate else None
+        self.holdout.add(w, y, ((e, var), ordinary, mixed))
         new_episode = self._last_end_ts is None or (
             interval.start_ts - self._last_end_ts > EPISODE_GAP_S
         )
@@ -604,22 +625,52 @@ class PassiveFit:
         self.pending.support = self.pending.support.observed(interval, new_episode)
         closed = self.pending.stats.count >= BLOCK_SAMPLES
         if closed:
-            self._close_block()
+            self._close_block(finite_float(mixing_prior, K_MIX_MIN, K_MIX_MAX))
         return PassiveUpdate(True, None, e, w, closed)
 
-    def _close_block(self) -> None:
+    def _candidate(
+        self, block: _Block, solve_var: float, mixing_prior: float | None = None
+    ) -> _Candidate | None:
+        solution = self._solve(block.stats, solve_var, mixing_prior)
+        problem = _solution_problem(solution, block.envelope)
+        if solution is None or problem is not None:
+            bump(self.rejections, problem or "solve_failed")
+            return None
+        noise = _residual_variance(block.stats, solution.theta)
+        return _Candidate(block, solution, noise, solve_var, mixing_prior)
+
+    def _stage_mixing(self, prior: float | None) -> None:
+        # Change only the prior centre, never its precision or the observations.
+        self.mixing_candidate = None
+        if self.candidate is not None and prior is not None:
+            self.mixing_candidate = self._candidate(
+                self.candidate.block, self.candidate.solve_noise_var, prior
+            )
+
+    def _promote(self, mixing_prior: float | None) -> HoldoutSummary:
         scored = self.holdout.summary(0)
         candidate = self.candidate
-        if candidate is not None:
-            challenger = self.holdout.summary(1)
-            if challenger.mse <= scored.mse * (1.0 + HOLDOUT_REL_TOL) + HOLDOUT_ABS_TOL:
-                self.committed = candidate.block
-                self.solution = candidate.solution
-                self.noise_var = candidate.noise_var
-                self.solve_noise_var = candidate.solve_noise_var
-                scored = challenger
-            else:
-                bump(self.rejections, "holdout_worse")
+        if candidate is None:
+            return scored
+        challenger = self.holdout.summary(1)
+        # Withdraw a stale proposal. A new estimate never gets credit for
+        # this block: only the frozen alternative was scored on it.
+        if self.mixing_candidate is not None and mixing_prior is not None:
+            mixed = self.holdout.summary(2)
+            if mixed.mse < min(scored.mse, challenger.mse) * (1.0 - SKILL_TARGET):
+                candidate, challenger = self.mixing_candidate, mixed
+        if challenger.mse > scored.mse * (1.0 + HOLDOUT_REL_TOL) + HOLDOUT_ABS_TOL:
+            bump(self.rejections, "holdout_worse")
+            return scored
+        self.committed = candidate.block
+        self.committed_mixing_prior = candidate.mixing_prior
+        self.solution = candidate.solution
+        self.noise_var = candidate.noise_var
+        self.solve_noise_var = candidate.solve_noise_var
+        return challenger
+
+    def _close_block(self, mixing_prior: float | None) -> None:
+        scored = self._promote(mixing_prior)
         if self.samples > 0:  # reliability describes learned fits, not the prior
             self.reliability.add(scored)
         # Held-out residuals far beyond the model's own uncertainty are evidence
@@ -628,14 +679,8 @@ class PassiveFit:
         # instead of bending k_out / k_mix against the old regime.
         shift_var = scored.bias**2 if scored.calibration > CALIBRATION_MAX else 0.0
         merged = self._drifted_committed(shift_var).merged(self.pending, PASSIVE_FORGET)
-        solution = self._solve(merged.stats, self.noise_var)
-        problem = _solution_problem(solution, merged.envelope)
-        if problem is not None or solution is None:
-            bump(self.rejections, problem or "solve_failed")
-            self.candidate = None
-        else:
-            noise = _residual_variance(merged.stats, solution.theta)
-            self.candidate = _Candidate(merged, solution, noise, self.noise_var)
+        self.candidate = self._candidate(merged, self.noise_var)
+        self._stage_mixing(mixing_prior)
         self.pending = _Block.empty()
         self.holdout = _Holdout()
 
@@ -664,6 +709,10 @@ class PassiveFit:
             "noise_var": self.noise_var,
             "solve_noise_var": self.solve_noise_var,
             "committed": self.committed.to_dict(),
+            "committed_mixing_prior": self.committed_mixing_prior,
+            "candidate_mixing_prior": self.mixing_candidate.mixing_prior
+            if self.mixing_candidate
+            else None,
             "candidate": None
             if candidate is None
             else {
@@ -704,7 +753,11 @@ class PassiveFit:
             if solve_noise is None or not NOISE_FLOOR_K_H**2 <= solve_noise <= NOISE_CEIL_K_H**2:
                 fit.quarantine = Quarantine("invalid_solve_variance", "restore")
                 return fit
-            solution = fit._solve(committed.stats, solve_noise)
+            prior = finite_float(data.get("committed_mixing_prior"), K_MIX_MIN, K_MIX_MAX)
+            if data.get("committed_mixing_prior") is not None and prior is None:
+                fit.quarantine = Quarantine("invalid_mixing_prior", "restore")
+                return fit
+            solution = fit._solve(committed.stats, solve_noise, prior)
             problem = _solution_problem(solution, committed.envelope)
             if problem is not None or solution is None:
                 theta = None if solution is None else solution.theta
@@ -712,6 +765,7 @@ class PassiveFit:
                 return fit
             fit.committed, fit.solution, fit.noise_var = committed, solution, noise_var
             fit.solve_noise_var = solve_noise
+            fit.committed_mixing_prior = prior
             fit.reliability = decode(Reliability.from_dict, data.get("reliability")) or (
                 Reliability()
             )
@@ -722,6 +776,9 @@ class PassiveFit:
         holdout = decode(_Holdout.from_dict, data.get("holdout"))
         if pending is not None and holdout is not None:
             fit.pending, fit.holdout = pending, holdout
+            if "mixing" in data["holdout"]:
+                prior = finite_float(data.get("candidate_mixing_prior"), K_MIX_MIN, K_MIX_MAX)
+                fit._stage_mixing(prior)
             fit._last_end_ts = finite_float(data.get("last_end_ts"))
         return fit
 
@@ -808,6 +865,8 @@ class PassiveFit:
             },
             "confidence": round(self.confidence(), 3),
             "candidate_pending": self.candidate is not None,
+            "mixing_prior_h": self.committed_mixing_prior,
+            "mixing_candidate_pending": self.mixing_candidate is not None,
             "pending_samples": self.pending.stats.count,
             "rejections": dict(self.rejections),
             "quarantine": None if self.quarantine is None else self.quarantine.to_dict(),

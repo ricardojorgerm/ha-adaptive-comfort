@@ -13,6 +13,7 @@ last one writing that store layout:
 * ``f28ebb8`` baseline ``schema`` 2 (signed ``compose_load``), energy ledger.
 * ``34c2b0e`` predictive controller before daily totals and confirmed room presence.
 * ``a75b521`` daily totals before sibling exchange history.
+* ``afc9a65`` paired history before independent mixing proposals.
 """
 
 import json
@@ -90,7 +91,7 @@ def assert_user_state(rt) -> None:
 
 def test_every_released_generation_has_a_fixture():
     assert sorted(p.stem.removeprefix("store_") for p in FIXTURES.glob("store_*.json")) == sorted(
-        [*GENERATIONS, "34c2b0e", "a75b521"]
+        [*GENERATIONS, "34c2b0e", "a75b521", "afc9a65"]
     )
 
 
@@ -203,7 +204,7 @@ async def test_future_section_schema_starts_fresh_without_touching_settings(hass
     assert section(rt._persist()) == section(fresh)
 
 
-@pytest.mark.parametrize("rev", ["34c2b0e", "a75b521"])
+@pytest.mark.parametrize("rev", ["34c2b0e", "a75b521", "afc9a65"])
 async def test_predictive_checkpoint_and_downgrade(hass, rev):
     original = released(rev)
     rt = restored(hass, original)
@@ -212,7 +213,13 @@ async def test_predictive_checkpoint_and_downgrade(hass, rev):
     assert not rt.zones["room"].occupancy.confirmed
     saved = rt._persist()
     # The outgoing reader ignores the optional new keys. Simulate its next save.
-    assert saved.pop("exchange") == {}
+    for key in ("fit_open", "fit_closed"):
+        fit = saved["zones"]["room"]["thermal"][key]
+        assert fit.pop("committed_mixing_prior") is None
+        assert fit.pop("candidate_mixing_prior") is None
+        assert fit["holdout"].pop("mixing") == [0, 0, 0]
+    if rev != "afc9a65":
+        assert saved.pop("exchange") == {}
     if rev == "34c2b0e":
         saved.pop("daily")
         saved["zones"]["room"]["occupancy"].pop("confirmed")

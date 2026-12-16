@@ -49,6 +49,8 @@ Use this after installing via HACS or manual copy on your Home Assistant instanc
 
 - [ ] With two independent room sensors, leave one zone off for 45 minutes. While only the other zone heats or cools with steady compression, check that **House mixing constant k** gains an `exchange_evidence` sample after a full interval with fresh readings. Verify the sign of `last_sibling_minus_room_k` against the room temperatures.
 - [ ] Verify that `thermal_intervals.counts.sibling_only` grows independently of the passive count. After restart the closed exchange windows survive and the local off timer begins again.
+- [ ] Check the `exchange_estimate` attribute on **House mixing constant k**. Sparse or confounded observations must leave the published rate alone. A validated proposal still needs a later block of quiet readings.
+- [ ] After a normal heating or cooling stop, check the per-room decay diagnostics and passive count. A fast decay may allow learning within a 30-minute off cycle. A running compressor, ambiguous head state or a gap in the readings must never qualify a partial interval.
 - [ ] In Shadow, **Predictive readiness** shows no enabled stages even when some have earned sufficient evidence.
 - [ ] Compare **Daily comfort score** with the observed minutes and minutes outside the band. Check energy source and coverage before comparing kWh across days.
 - [ ] With the house tracker away, one occupied room sample leaves automatic Away in place. Two consecutive samples in that room clear it. Check the **House occupied** source and the five-minute release.

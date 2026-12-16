@@ -1,0 +1,174 @@
+"""HA exchange review through the real quiet fitting and restart paths."""
+
+import json
+import math
+
+import pytest
+
+from custom_components.adaptive_comfort.core.drift import TempSource
+from custom_components.adaptive_comfort.core.exchange import ExchangeWindow
+from custom_components.adaptive_comfort.core.mixing import STALE_S, MixingStatus
+from custom_components.adaptive_comfort.core.model import PassiveRates
+from custom_components.adaptive_comfort.core.power import ElectricalEvidence
+from custom_components.adaptive_comfort.core.thermal_intervals import ZoneIntervalBuilder
+from custom_components.adaptive_comfort.core.types import HeadObservation
+from custom_components.adaptive_comfort.sensor import ZONE_SENSORS
+from tests.test_electrical_evidence import BASE, sample
+from tests.test_exchange import house
+from tests.thermal_fixtures import TS0
+
+
+def room_sample(zone, ts, temp, mode="off"):
+    zone.temp_source = TempSource.EXTERNAL
+    zone.temp_trusted, zone.temp_observed_ts, zone.temp = True, ts, temp
+    action = {"heat": "heating", "cool": "cooling", "off": "off"}[mode]
+    zone.heads = tuple(HeadObservation(h, True, mode, action, ts, TS0) for h in zone.config.heads)
+
+
+def paired_history(zone):
+    """Known mixing, with a different mean temperature contrast on each run."""
+    for run in range(10):
+        room = 22.0
+        for index in range(18):
+            start = TS0 + run * 10800 + index * 300
+            contrast = (index - 8) / 4 + run / 10
+            change = 0.55 * contrast / 12
+            local = room + change / 2
+            window = ExchangeWindow(
+                start_ts=start,
+                end_ts=start + 300,
+                sibling_id="east",
+                direction="heat",
+                door_open=True,
+                sibling_door_open=True,
+                local_hour=(start / 3600) % 24,
+                room_c=local,
+                sibling_c=local + contrast,
+                outdoor_c=local,
+                house_other_c=local + contrast,
+                room_change_k=change,
+                sibling_change_k=0.25 + change,
+                solar_scale=0,
+                rain_sink_k_per_h=0,
+            )
+            assert zone.intervals.exchange.add(window)
+            room += change
+    return window.end_ts
+
+
+async def test_sibling_proposal_is_independent_until_quiet_holdout(hass):
+    rt = house(hass)
+    west = rt.zones["west"]
+    west.intervals = ZoneIntervalBuilder(settle_s=0)
+    end = paired_history(west)
+    await rt._async_refresh_mixing(end)
+    estimate = west.mixing
+    assert estimate.supplies_prior(end)
+    assert estimate.k_mix_h == pytest.approx(0.55, abs=0.01)
+    assert west.model.k_mix(True) == pytest.approx(0.15)
+    assert west.model.fit_samples(True) == 0
+    assert rt.zones["east"].mixing is None
+    desc = next(s for s in ZONE_SENSORS if s.key == "k_mix")
+    assert desc.attr_fn(west, rt)["exchange_estimate"]["status"] == "improves"
+    await rt._async_refresh_mixing(end + 1)
+    assert west.mixing is estimate
+    # Two distinct blocks of quiet evidence. First no contrast, then the
+    # neighbour is 1 K warmer. Never model those 180 sibling windows as quiet.
+    rt.ambient_trusted = True
+    for m in range(121):
+        now = end + 3600 + m * 60
+        rt.electrical.latest = ElectricalEvidence(now, p_ac_w=0, compressing=False)
+        rt.t_out = 22 + max(0, m - 60) * 0.55 / 60
+        room_sample(west, now, rt.t_out)
+        room_sample(rt.zones["east"], now, rt.t_out + (1 if m > 60 else 0))
+        await rt._async_refresh_mixing(now)
+        rt._update_zone_estimators(west, now, 12.0)
+        if m == 60:
+            assert west.model.fits[True].mixing_candidate is not None
+            assert west.model.fit_samples(True) == 0
+    assert west.model.fit_samples(True) == 12
+    assert west.model.k_mix(True) == pytest.approx(0.55, abs=0.01)
+    assert PassiveRates.from_thermal(west.model).k_mix(True) == west.model.k_mix(True)
+    assert west.model.fits[True].delivery_basis_problem() == "passive_unvalidated"
+    assert west.model.moisture.samples == 0
+    assert west.model.cop is None
+    state = json.loads(json.dumps(rt._persist(), allow_nan=False))
+    again = house(hass)
+    again._restore(state)
+    restored = again.zones["west"]
+    assert restored.model.k_mix(True) == west.model.k_mix(True)
+    # Compare against the actual reported rate even when the other door
+    # regime supplies it. Open-door observations stay out of closed runs.
+    restored.door_open = False
+    await again._async_refresh_mixing(now)
+    assert restored.model.fit_is_fallback(False)
+    assert restored.mixing.current_k_mix_h == restored.model.k_mix(False)
+    assert restored.mixing.windows == 0
+
+
+async def test_exchange_cache_withdraws_on_door_change_expiry_and_interruption(hass):
+    rt = house(hass)
+    west = rt.zones["west"]
+    end = paired_history(west)
+    await rt._async_refresh_mixing(end)
+    assert west.mixing.supplies_prior(end)
+    west.door_open = False
+    await rt._async_refresh_mixing(end + 1)
+    assert not west.mixing.supplies_prior(end + 1)
+    west.door_open = True
+    await rt._async_refresh_mixing(end + 2)
+    assert west.mixing.supplies_prior(end + 2)
+    rt._interrupt.set()
+    await rt._async_refresh_mixing(end + STALE_S + 1)
+    assert west.mixing is None
+    rt._interrupt.clear()
+    await rt._async_refresh_mixing(end + STALE_S + 2)
+    assert west.mixing.status is MixingStatus.STALE
+
+
+@pytest.mark.parametrize("age,power", [(60, 900), (0, None)])
+async def test_old_or_unqualified_power_cannot_start_a_sibling_decay_record(hass, age, power):
+    rt = house(hass)
+    west = rt.zones["west"]
+    rt.t_out, rt.ambient_trusted = 16, True
+    for zone in rt.zones.values():
+        room_sample(zone, TS0, 22)
+    rt.electrical.latest = ElectricalEvidence(TS0 - age, p_ac_w=power, compressing=True)
+    rt._update_zone_estimators(west, TS0, 9.0)
+    assert west.intervals.plant_quiet_since is None
+    now = TS0 + 60
+    rt.electrical.latest = ElectricalEvidence(now, p_ac_w=0, compressing=False)
+    room_sample(west, now, 21.99)
+    rt._update_zone_estimators(west, now, 9.0)
+    assert west.intervals.plant_quiet_since == now
+    assert west.intervals.tail is None
+
+
+@pytest.mark.parametrize("mode,sign", [("heat", 1), ("cool", -1)])
+async def test_real_debounce_leaves_time_to_learn_before_a_30_minute_restart(hass, mode, sign):
+    rt = house(hass)
+    west, east = rt.zones["west"], rt.zones["east"]
+    rt.t_out, rt.ambient_trusted = 22 - sign * 6, True
+    # A short run in East only, followed by 30 min off. Include the real
+    # three-minute electrical stop debounce and quantized external sensors.
+    for minute in range(-20, 30):
+        ts = TS0 + minute * 60
+        running = minute < 0
+        rt.electrical.observe(sample(ts, BASE + 900 * running, conditioning=running))
+        elapsed = max(0, minute) * 60
+        drift = -0.5 * elapsed / 3600
+        tail = 2 * 240 / 3600 * (1 - math.exp(-elapsed / 240))
+
+        def reading(change):
+            return round((22 + sign * change) / 0.00267) * 0.00267
+
+        room_sample(west, ts, reading(drift))
+        room_sample(east, ts, reading(drift + tail), mode if running else "off")
+        for zone in (west, east):
+            rt._update_zone_estimators(zone, ts, 9.0)
+            if minute <= 3:
+                assert not zone.intervals.counts.get("passive")
+    for zone in (west, east):
+        assert zone.intervals.plant_quiet_since == TS0 + 180
+        assert zone.intervals.counts.get("passive", 0) > 0, zone.intervals.diagnostics()
+        assert zone.model.fits[True].pending.stats.count == zone.intervals.counts["passive"]

@@ -13,6 +13,7 @@ from collections.abc import Callable, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import asdict
 from datetime import timedelta
+from functools import partial
 from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
@@ -86,6 +87,7 @@ from .core.drift import (
 )
 from .core.exchange import ExchangeHistory, SiblingReading
 from .core.head_depth import release_hold
+from .core.mixing import STALE_S, MixingEstimate, derive_mixing
 from .core.planning import Stage
 from .core.power import BaselineModel, DrawEstimator, EnergyMerge
 from .core.predictor import PredictorScorer
@@ -177,6 +179,8 @@ class ZoneRuntime:
         self.all_off_since: float | None = 0.0
         # Qualifies each tick's synchronized inputs into passive / delivery intervals.
         self.intervals = ZoneIntervalBuilder()
+        self.mixing: MixingEstimate | None = None
+        self.mixing_key: tuple | None = None
         # Sign-checked delivery of the last usable interval (sensed room, prior-scaled).
         self.sensible_w = 0.0  # signed: heat in > 0
         self.sensible_ts: float | None = None  # end of the interval sensible_w describes
@@ -1044,6 +1048,7 @@ class AdaptiveComfortRuntime:
                 self._sample_zone_environment(now_ts, local_hour)
                 self._process_power_events(now_ts)
                 self.prediction.score(self, now_ts)
+                await self._async_refresh_mixing(now_ts)
                 self._update_estimators(now_ts, local_hour)
                 self._finalize_demand(now_ts)
             await self.advisory.observe(self, now_ts, local_hour)
@@ -1078,6 +1083,33 @@ class AdaptiveComfortRuntime:
                 interrupted.cancel()
                 future.cancel()
         return None
+
+    async def _async_refresh_mixing(self, now_ts: float) -> None:
+        """Review completed exchange intervals before learning this sample.
+
+        Cache only for the same observations and door-specific quiet reference.
+        A discarded executor result cannot keep an old proposal in use.
+        """
+        for zone in self.zones.values():
+            windows = zone.intervals.exchange.windows
+            if not windows:
+                zone.mixing = zone.mixing_key = None
+                continue
+            door = zone.door_open
+            theta = zone.model.passive_parameters(door)
+            recent = tuple(w for w in windows if 0 <= now_ts - w.end_ts <= STALE_S)
+            key = (door, theta, recent, windows[-1].end_ts)
+            if zone.mixing_key == key:
+                continue
+            zone.mixing = zone.mixing_key = None
+            if self._interrupt.is_set():
+                continue
+            job = partial(
+                derive_mixing, tuple(windows), door_open=door, now=now_ts, prior_theta=theta
+            )
+            estimate = await self._bounded_job("mixing", job)
+            if estimate is not None:
+                zone.mixing, zone.mixing_key = estimate, key
 
     async def _async_infer(self, now_ts, local_hour):
         for zone in self.zones.values():
@@ -1534,7 +1566,11 @@ class AdaptiveComfortRuntime:
             zone.sensible_ts = None
         if result.closed is None:
             return
-        observation = zone.model.observe(result.closed, n_rooms=zone.config.n_rooms)
+        estimate = zone.mixing
+        prior = estimate.k_mix_h if estimate and estimate.supplies_prior(now_ts) else None
+        observation = zone.model.observe(
+            result.closed, n_rooms=zone.config.n_rooms, mixing_prior=prior
+        )
         delivery = observation.delivery
         if delivery is None:
             if tick.activity is ZoneActivity.OFF:
@@ -1577,12 +1613,8 @@ class AdaptiveComfortRuntime:
         sole_active = not non_off
         evidence = self.electrical.latest
         p_ac_w = evidence.p_ac_w if evidence.ts == now_ts else None
-        plant_quiet = (
-            sole_active
-            and activity is ZoneActivity.OFF
-            and evidence.compressing is False
-            and p_ac_w is not None
-        )
+        compression_active = evidence.compressing if p_ac_w is not None else None
+        plant_quiet = sole_active and activity is ZoneActivity.OFF and compression_active is False
         readings = {
             other_id: (other.temp, other.config.total_volume_m3)
             for other_id, other in self.zones.items()
@@ -1604,6 +1636,7 @@ class AdaptiveComfortRuntime:
             ambient_trusted=self.ambient_trusted,
             activity=activity,
             plant_quiet=plant_quiet,
+            compression_active=compression_active,
             sole_active=sole_active,
             # Learning stays on the passive fit's own volume convention (links at
             # 1): the coupled model's link learner corrects on top of that fit.
@@ -2330,6 +2363,7 @@ class AdaptiveComfortRuntime:
             },
             "house_mixing": {
                 "k_mix_h": round(model.k_mix(active), 4),
+                "exchange_estimate": zone.mixing.diagnostics() if zone.mixing else None,
                 "ua_mix_w_per_k": round(
                     model.ua_mix_scaled_w_per_k(
                         active,

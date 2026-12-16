@@ -220,10 +220,13 @@ class ThermalModel:
     # -- parameters --------------------------------------------------------------------
 
     def _fit(self, door_open: bool) -> PassiveFit:
-        fit = self.fits[door_open]
-        if fit.samples == 0 and self.fits[not door_open].samples > 0:
+        if self.fit_is_fallback(door_open):
             return self.fits[not door_open]
-        return fit
+        return self.fits[door_open]
+
+    def passive_parameters(self, door_open: bool) -> tuple[float, ...]:
+        """Current coefficients, including the fallback used for predictions."""
+        return self._fit(door_open).theta
 
     def _scaled_k(
         self,
@@ -238,15 +241,15 @@ class ThermalModel:
 
     def k(self, door_open: bool = False) -> float:
         """Outdoor exchange constant k_out (h⁻¹)."""
-        return self._fit(door_open).theta[0]
+        return self.passive_parameters(door_open)[0]
 
     def k_mix(self, door_open: bool = False) -> float:
         """Inter-zone / house mixing constant k_mix (h⁻¹)."""
-        return self._fit(door_open).theta[1]
+        return self.passive_parameters(door_open)[1]
 
     def q_hat(self, local_hour: float, door_open: bool = False) -> float:
         """Clear-sky disturbance term in K/h (solar/internal gains per unit capacitance)."""
-        theta = self._fit(door_open).theta
+        theta = self.passive_parameters(door_open)
         return theta[2] + harmonic(theta, local_hour)
 
     def q_mean(self, door_open: bool = False) -> float:
@@ -512,14 +515,19 @@ class ThermalModel:
 
     # -- observation -------------------------------------------------------------------
 
-    def observe(self, outcome: IntervalOutcome, *, n_rooms: int = 1) -> ThermalObservation:
+    def observe(
+        self, outcome: IntervalOutcome, *, n_rooms: int = 1, mixing_prior: float | None = None
+    ) -> ThermalObservation:
         """The single learning entry point for one classified interval.
 
         ``n_rooms``: mirrored heads sharing this sensed room's zone.
+        ``mixing_prior``: independent proposal for the next quiet candidate only.
         """
         if outcome.kind is IntervalKind.PASSIVE:
             self.delivery.close(censored=False)
-            return ThermalObservation(outcome, passive=self._observe_passive(outcome.interval))
+            return ThermalObservation(
+                outcome, passive=self._observe_passive(outcome.interval, mixing_prior)
+            )
         if outcome.kind in (IntervalKind.DELIVERY, IntervalKind.TAIL):
             mode, phase = outcome.direction, outcome.phase
             if mode in (MODE_COOL, MODE_HEAT) and phase is not None:
@@ -529,12 +537,12 @@ class ThermalModel:
         self.interrupt_delivery()
         return ThermalObservation(outcome)
 
-    def _observe_passive(self, interval: ZoneInterval) -> PassiveUpdate:
+    def _observe_passive(self, interval: ZoneInterval, mixing_prior: float | None) -> PassiveUpdate:
         basis = self._fit(interval.door_open)
         prior_solution = basis.solution
         trusted = basis.delivery_basis_problem() is None
         learner = self.fits[interval.door_open]
-        update = learner.observe(interval)
+        update = learner.observe(interval, mixing_prior=mixing_prior)
         if update.accepted:
             if trusted and basis.delivery_basis_problem() is None:
                 phi, y = passive_sample(interval)

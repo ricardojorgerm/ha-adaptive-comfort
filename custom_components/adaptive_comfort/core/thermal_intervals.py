@@ -10,9 +10,15 @@ interval, so a derivative never spans an unknown transition.
 Each closed interval is classified:
 
 * ``PASSIVE`` - every head in the house available and selected off, no
-  compression evidence, and the plant quiet for ``PASSIVE_SETTLE_S`` (coil,
-  supply-air and fabric decay after any head's run). Only these train the
-  passive model. A zone left idle while a sibling runs is *not* passive.
+  compression evidence, and the plant settled: quiet for ``PASSIVE_SETTLE_S``
+  (three fast coil / supply-air / fabric time constants after any head's
+  run), or earlier once this room's own reports show the residual of the
+  run has decayed (``tail_decay.TailDecay``). The measured path needs a
+  quiet start that ends known activity (own heads selected, or qualified
+  compression) on an external sensor with real report times; startup, gaps,
+  clock steps, sensor dropouts and segment changes keep the full settle.
+  Only these train the passive model. A zone left idle while a sibling
+  runs is *not* passive.
 * ``DELIVERY`` - this zone selects a compressor direction, with a phase
   (start-up lag, steady, hold) so a lagging response is not read as the
   wrong direction.
@@ -36,6 +42,7 @@ from .drift import TempSource
 from .exchange import ExchangeHistory, ExchangeWindow, SiblingReading
 from .numeric import all_finite
 from .persisted import bump
+from .tail_decay import TailDecay
 from .types import MODE_COOL, MODE_FAN, MODE_HEAT
 from .types import THERMAL_INTERVAL_S as INTERVAL_S
 
@@ -148,7 +155,10 @@ class ThermalTick:
 
     ``plant_quiet``: every head in the house is available and selected off
     and no compression evidence exists. ``sole_active``: every head outside
-    this zone is available and selected off.
+    this zone is available and selected off. ``compression_active``: fresh,
+    qualified electrical evidence of compression (None when unknown); with
+    this zone's own selected heads it is the only proof that a quiet start
+    ends real activity rather than an unknown or unqualified plant.
     """
 
     ts: float
@@ -173,6 +183,7 @@ class ThermalTick:
     p_ac_w: float | None = None  # plant electrical residual; None when unqualified
     temp_observed_ts: float | None = None  # actual room report, when given by the adapter
     sibling: SiblingReading | None = None
+    compression_active: bool | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -299,6 +310,12 @@ def _tick_problem(tick: ThermalTick) -> str | None:
     return None
 
 
+def _known_activity(tick: ThermalTick) -> bool:
+    """Real plant activity, never an unknown or unqualified plant."""
+    own = tick.activity not in (ZoneActivity.OFF, ZoneActivity.UNKNOWN)
+    return own or tick.compression_active is True
+
+
 def _segment_key(tick: ThermalTick) -> tuple:
     return (
         tick.activity.group,
@@ -381,6 +398,11 @@ class ZoneIntervalBuilder:
         self.off_since: float | None = None
         self.exchange = ExchangeHistory()
         self.counts: dict[str, int] = {}
+        # Measured residual decay since the plant fell silent, and the segment
+        # (source, door, fans, house composition) its reports belong to.
+        self.tail: TailDecay | None = None
+        self._tail_key: tuple | None = None
+        self._activity_seen = False  # a quiet start is timed only after known activity
         self._ticks: list[ThermalTick] = []
         self._last_ts: float | None = None
         self._run: _Run | None = None
@@ -413,10 +435,13 @@ class ZoneIntervalBuilder:
         self._track(tick)
         problem = _tick_problem(tick)
         if problem is not None:
+            self._end_tail(problem)  # a dropout breaks the measured record
             discarded = problem if self._ticks else discarded
             self._ticks = []
-        elif self._ticks and _segment_key(self._ticks[0]) != _segment_key(tick):
-            discarded, self._ticks = "segment_change", []
+        else:
+            self._observe_tail(tick)
+            if self._ticks and _segment_key(self._ticks[0]) != _segment_key(tick):
+                discarded, self._ticks = "segment_change", []
         closed = None
         if problem is None:
             self._ticks.append(tick)
@@ -425,14 +450,42 @@ class ZoneIntervalBuilder:
                 self._ticks = [tick]
         if discarded is not None:
             bump(self.counts, f"discarded:{discarded}")
+        if self.tail is not None:
+            self.tail.evaluate(tick.ts)
         return TickResult(elapsed_s / 3600.0, self._settled(tick.ts), closed, discarded)
 
     def _reset(self) -> None:
+        self._end_tail("reset")
         self._run = self.off_since = self.plant_quiet_since = None
+        self._activity_seen = False
         self._ticks = []
 
     def _settled(self, ts: float) -> bool:
-        return self.plant_quiet_since is not None and ts - self.plant_quiet_since >= self.settle_s
+        since = self.plant_quiet_since
+        if since is None:
+            return False
+        return ts - since >= self.settle_s or (self.tail is not None and self.tail.settled_at(ts))
+
+    def _end_tail(self, outcome: str | None = None) -> None:
+        """Close the residual record, counting how its quiet period ended."""
+        tail = self.tail
+        if tail is None:
+            return
+        if outcome is None:
+            outcome = "none" if tail.last is None else tail.last.reason.value
+        bump(self.counts, f"tail_decay:{outcome}")
+        self.tail = self._tail_key = None
+
+    def _observe_tail(self, tick: ThermalTick) -> None:
+        """Feed one qualified reading to the residual record, until the fixed settle."""
+        if self.tail is None:
+            return
+        if tick.ts - self.plant_quiet_since >= self.settle_s and not self.tail.settled_at(tick.ts):
+            self._end_tail()  # the fixed settle got there first
+        elif _segment_key(tick) != self._tail_key:
+            self._end_tail("segment_change")
+        elif tick.temp_observed_ts is not None:  # a re-polled value is not a report
+            self.tail.observe(tick.temp_observed_ts, tick.t_in)
 
     def _track(self, tick: ThermalTick) -> None:
         if tick.activity is not ZoneActivity.OFF:
@@ -441,8 +494,13 @@ class ZoneIntervalBuilder:
             self.off_since = tick.ts
         if not tick.plant_quiet:
             self.plant_quiet_since = None
+            self._activity_seen |= _known_activity(tick)
+            self._end_tail()
         elif self.plant_quiet_since is None:
             self.plant_quiet_since = tick.ts
+            if self._activity_seen and tick.temp_source == TempSource.EXTERNAL:
+                self.tail, self._tail_key = TailDecay(tick.ts), _segment_key(tick)
+            self._activity_seen = False  # each quiet start must follow its own activity
         direction = tick.activity.direction
         run = self._run
         if direction is None:
@@ -460,6 +518,8 @@ class ZoneIntervalBuilder:
     def _close(self) -> IntervalOutcome:
         ticks = self._ticks
         interval = _integrate(ticks)
+        if self.tail is not None:
+            self.tail.evaluate(ticks[0].ts)  # judged with the interval's own reports
         kind, reason, direction, phase = self._classify(interval)
         bump(self.counts, kind.value if reason is None else f"{kind.value}:{reason}")
         run = self._run if direction is not None else None
@@ -567,6 +627,7 @@ class ZoneIntervalBuilder:
         return {
             "plant_quiet_since": self.plant_quiet_since,
             "off_since": self.off_since,
+            "tail_decay": None if self.tail is None else self.tail.diagnostics(),
             "exchange": self.exchange.summary() | self.exchange.to_dict(),
             "open_start_ts": self.open_start_ts,
             "open_ticks": len(self._ticks),

@@ -296,3 +296,47 @@ def test_unusable_legacy_input_starts_from_the_default_prior(raw, quarantine):
     fit = PassiveFit.from_legacy(raw)
     assert fit.prior_mean == pytest.approx(DEFAULT_PRIOR)
     assert (fit.quarantine and fit.quarantine.reason) == quarantine
+
+
+def _mixing_holdout():
+    # The first block has no temperature contrast. The house then warms
+    # independently of the outdoor boundary on the unseen second block.
+    return passive_intervals(
+        Truth(k_out=0.2, k_mix=0.55, a0=0),
+        hours=2.25,
+        t0=22,
+        outdoor=lambda h: 22,
+        house=lambda h: 22 if h < 1.01 else 24,
+    )[:24]
+
+
+def test_mixing_proposal_needs_later_quiet_validation_across_restarts():
+    rows = _mixing_holdout()
+    fit = PassiveFit()
+    for row in rows[:18]:
+        fit.observe(row, mixing_prior=0.55)
+    assert fit.mixing_candidate is not None
+    assert fit.theta == DEFAULT_PRIOR
+    assert fit.samples == 0
+    restored = PassiveFit.from_dict(fit.to_dict())
+    for row in rows[18:]:
+        assert fit.observe(row, mixing_prior=0.55) == restored.observe(row, mixing_prior=0.55)
+    assert restored.to_dict() == fit.to_dict()
+    assert fit.committed_mixing_prior == 0.55
+    assert fit.theta[1] == pytest.approx(0.55)
+    assert fit.samples == 12
+    assert fit.delivery_basis_problem() == "passive_unvalidated"
+    assert PassiveFit.from_dict(fit.to_dict()).solution == fit.solution
+    corrupt = fit.to_dict()
+    corrupt["committed_mixing_prior"] = 20
+    assert PassiveFit.from_dict(corrupt).stage == "quarantined"
+
+
+@pytest.mark.parametrize("initial,later", [(1.2, 1.2), (0.55, None), (None, 0.55), (1.2, 0.55)])
+def test_bad_withdrawn_or_late_mixing_evidence_cannot_beat_quiet_fit(initial, later):
+    rows = _mixing_holdout()
+    fit = PassiveFit()
+    for i, row in enumerate(rows):
+        fit.observe(row, mixing_prior=initial if i < 12 else later)
+    assert fit.committed_mixing_prior is None
+    assert fit.solution == _fit(rows).solution
