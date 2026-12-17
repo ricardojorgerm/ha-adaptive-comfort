@@ -52,7 +52,7 @@ and test both disruption and recovery.
 | `core/passive_fit.py` | Passive 1R1C parameters: regularized fit, held-out promotion, validation, quarantine; `confidence()` / `stage` = fit maturity. |
 | `core/learning.py` | Owner-facing `LearningMonitor`: why passive learning is waiting (`LearningState`), validation progress, and `Attention` only for persistent actionable faults (15 min input dwell, repeated rejections, 24 h without quiet periods). Read-only; never feeds control or learning. |
 | `core/thermal_intervals.py` | `ZoneIntervalBuilder` classifies ~5 min intervals as `PASSIVE`, `SIBLING`, `DELIVERY`, `TAIL` or `UNSUPPORTED`. |
-| `core/tail_decay.py` | Per-room residual decay and uncertainty after verified compressor shutdown. |
+| `core/tail_decay.py` | Per-room step response after verified compressor shutdown: fast coil + slow fabric residual, settle verdict (withdrawn by a later slow tail), `residuals()` corrections for passive training. |
 | `core/exchange.py` | `ExchangeHistory` keeps up to 288 paired observations per off zone while one other zone conditions. |
 | `core/mixing.py` | Per-door mixing estimates from paired histories, checked on later runs before quiet validation. |
 | `core/delivery.py` | Sign-checked AC response per interval, mode-split episode ledgers, prior-scaled `CopEstimate`. |
@@ -137,8 +137,20 @@ and test both disruption and recovery.
 - **`sensible_power_w` is signed**: negative while cooling. It is
   `c_eff · (dT/dt − free_float_rate)` with the passive rates the model forecasts with, so
   standing load / COP / park extraction agree with it. `C_eff` is a volume prior, never
-  learned: derived watts are prior-scaled. Only `PASSIVE` intervals (every head off, plant
-  verified quiet, previous run settled by decay evidence or `PASSIVE_SETTLE_S`) train the fit.
+  learned: derived watts are prior-scaled. Only whole-plant quiet intervals train the fit.
+  Switching off is a step: a room with a residual record (`TailDecay`, from a measured
+  quiet start on an external sensor) fits `drift + B·e^(−t/τ)` over its whole quiet period
+  (≤ `MAX_RECORD_S`), adding a slow fabric mode when the record shows one, and settles
+  when its own reports show the run decayed — no fixed time. Every quiet interval on the
+  record (settling, or settled `PASSIVE` marked `held`) waits `SETTLING_RELEASE_S` or the
+  record's end and trains as a `SettlingSample` with the fitted residual subtracted and its
+  variance down-weighting it (refused above `RESIDUAL_MAX_SD_K_H`). A later slow tail that
+  was still above tolerance at the settle withdraws it. Without a measurable record the
+  fixed settle applies: the room's learned coil discharge (`DeliveryBook.settle_s`, 3×
+  fan-off coil τ at +1σ, 15–90 min, after `SETTLE_MIN_EPISODES`) or `PASSIVE_SETTLE_S`.
+  `SettlingCheck` compares early (< `SETTLING_EARLY_S`) and later intervals under the same
+  fit; an offset above `SETTLING_BIAS_K_H` (a slow tail no record could see) stops early
+  ones until it clears. Unsettled samples never train moisture or `q_transient`.
   Idle beside a running sibling cannot qualify.
   `DELIVERY`/`TAIL` become sign-checked `delivery` evidence. `q_transient` is never fit.
 - **Inter-room observations** start after the local heads have been off for `PASSIVE_SETTLE_S`.

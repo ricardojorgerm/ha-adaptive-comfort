@@ -40,6 +40,8 @@ from typing import Any
 from .numeric import all_finite, finite_float
 from .persisted import bump, counts, decode
 from .rls import BoxRidgeSolution, NormalEquations, solve_box_ridge
+from .stats import DecayingMoments
+from .tail_decay import Residual
 from .thermal_intervals import ZoneInterval
 
 # -- parameters --------------------------------------------------------------------
@@ -111,6 +113,15 @@ BIAS_REVOKE_K_H = 0.3  # twice the 0.15 K/h shadow-release bias target
 # old regime's statistics; k_out-a0 collinearity still slows it to days.
 GAIN_DRIFT_VAR_PER_H = (0.0, 0.0, 0.2**2 / 24.0, *(0.05**2 / 24.0,) * 4)
 DRIFT_MAX_H = 24.0 * 30.0
+# Early quiet intervals (corrected, within SETTLING_EARLY_S of the stop) are
+# checked against later ones under the same fit: a residual too slow for one
+# quiet period to separate from drift (fabric storage) would offset them.
+# Above this, early intervals stop training until the offset clears.
+SETTLING_EARLY_S = 2700.0
+SETTLING_BIAS_K_H = 0.15
+SETTLING_CHECK_MIN = 12  # samples of each kind before the offset is judged
+SETTLING_CHECK_HALF_LIFE_S = 7 * 86400.0
+SETTLING_CHECK_Z = 2.0
 
 
 def regressors(
@@ -308,8 +319,12 @@ class _Candidate:
     solve_noise_var: float
     mixing_prior: float | None = None
 
-    def residual(self, phi: Sequence[float], y: float) -> tuple[float, float]:
-        return y - self.solution.predict(phi), self.noise_var + self.solution.variance(phi)
+    def residual(
+        self, phi: Sequence[float], y: float, extra_var: float = 0.0
+    ) -> tuple[float, float]:
+        return y - self.solution.predict(phi), (
+            self.noise_var + self.solution.variance(phi) + extra_var
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -487,6 +502,45 @@ class Quarantine:
         )
 
 
+@dataclass
+class SettlingCheck:
+    """Innovations of early (``settling``) and later (``settled``) quiet intervals."""
+
+    settled: DecayingMoments = field(default_factory=DecayingMoments)
+    settling: DecayingMoments = field(default_factory=DecayingMoments)
+
+    def add(self, settling: bool, ts: float, innovation: float, weight: float) -> None:
+        moments = self.settling if settling else self.settled
+        moments.decay_to(ts, SETTLING_CHECK_HALF_LIFE_S)
+        moments.add(innovation, weight)
+
+    def offset(self) -> float | None:
+        """Mean settling minus settled innovation (K/h), once both are supported."""
+        a, b = self.settling, self.settled
+        if min(a.count, b.count) < SETTLING_CHECK_MIN:
+            return None
+        return a.mean - b.mean
+
+    def biased(self) -> bool:
+        offset = self.offset()
+        if offset is None:
+            return False
+        a, b = self.settling, self.settled
+        var_a, var_b = a.variance or 0.0, b.variance or 0.0
+        se = math.sqrt(var_a / max(a.weight, 1.0) + var_b / max(b.weight, 1.0))
+        return abs(offset) > max(SETTLING_BIAS_K_H, SETTLING_CHECK_Z * se)
+
+    def to_dict(self) -> dict:
+        return {"settled": self.settled.to_dict(), "settling": self.settling.to_dict()}
+
+    @classmethod
+    def from_dict(cls, data: dict) -> SettlingCheck:
+        return cls(
+            DecayingMoments.from_dict(data["settled"]),
+            DecayingMoments.from_dict(data["settling"]),
+        )
+
+
 @dataclass(frozen=True, slots=True)
 class PassiveUpdate:
     accepted: bool
@@ -524,6 +578,7 @@ class PassiveFit:
         self.reliability = Reliability()
         self.rejections: dict[str, int] = {}
         self.quarantine: Quarantine | None = None
+        self.settling_check = SettlingCheck()
         self._last_end_ts: float | None = None
 
     # -- read side ----------------------------------------------------------------
@@ -609,20 +664,35 @@ class PassiveFit:
         )
 
     def observe(
-        self, interval: ZoneInterval, *, mixing_prior: float | None = None
+        self,
+        interval: ZoneInterval,
+        *,
+        mixing_prior: float | None = None,
+        residual: Residual | None = None,
     ) -> PassiveUpdate:
-        """Admit one qualified passive interval: score it held-out, then stage it."""
+        """Admit one qualified passive interval: score it held-out, then stage it.
+
+        ``residual``: a settling interval's fitted leftover from the last run.
+        It is subtracted from the target, and its variance both widens the
+        held-out score and lowers the interval's weight by inverse variance.
+        """
         problem = interval.measurement_problem()
         if problem is not None:
             bump(self.rejections, problem)
             return PassiveUpdate(False, problem)
         phi, y = passive_sample(interval)
-        problem = admission_problem(phi, y)
+        extra_var = 0.0
+        if residual is not None:
+            y -= residual.rate_k_per_h
+            extra_var = residual.variance
+        problem = admission_problem(phi, y) or (
+            None if math.isfinite(extra_var) and extra_var >= 0.0 else "nonfinite"
+        )
         if problem is not None:
             bump(self.rejections, problem)
             return PassiveUpdate(False, problem)
         e = y - self.predict(phi)
-        var = self.predictive_variance(phi)
+        var = self.predictive_variance(phi) + extra_var
         # Huber weight: a burst (shower, open window) is down-weighted, never
         # refused outright - hard rejection could lock out a genuine change.
         # The scale is the larger of the model's own variance and the error it
@@ -630,8 +700,14 @@ class PassiveFit:
         # is learned at full weight rather than treated as a run of outliers.
         z = abs(e) / math.sqrt(max(var, self.reliability.mse))
         w = 1.0 if z <= HUBER_Z else HUBER_Z / z
-        ordinary = self.candidate.residual(phi, y) if self.candidate else None
-        mixed = self.mixing_candidate.residual(phi, y) if self.mixing_candidate else None
+        settling = residual is not None and residual.age_s < SETTLING_EARLY_S
+        self.settling_check.add(settling, interval.end_ts, e, w)
+        if settling and self.settling_check.biased():
+            bump(self.rejections, "settling_biased")
+            return PassiveUpdate(False, "settling_biased", e)
+        w *= self.noise_var / (self.noise_var + extra_var)
+        ordinary = self.candidate.residual(phi, y, extra_var) if self.candidate else None
+        mixed = self.mixing_candidate.residual(phi, y, extra_var) if self.mixing_candidate else None
         self.holdout.add(w, y, ((e, var), ordinary, mixed))
         new_episode = self._last_end_ts is None or (
             interval.start_ts - self._last_end_ts > EPISODE_GAP_S
@@ -746,6 +822,7 @@ class PassiveFit:
             "reliability": self.reliability.to_dict(),
             "rejections": dict(self.rejections),
             "quarantine": None if self.quarantine is None else self.quarantine.to_dict(),
+            "settling_check": self.settling_check.to_dict(),
         }
 
     @classmethod
@@ -791,6 +868,9 @@ class PassiveFit:
             )
         if fit.quarantine is None:
             fit.quarantine = decode(Quarantine.from_dict, data.get("quarantine"))
+        fit.settling_check = decode(SettlingCheck.from_dict, data.get("settling_check")) or (
+            SettlingCheck()
+        )
         fit._restore_candidate(data.get("candidate"))
         pending = decode(_Block.from_dict, data.get("pending"))
         holdout = decode(_Holdout.from_dict, data.get("holdout"))
@@ -875,6 +955,9 @@ class PassiveFit:
             "noise_std_k_per_h": round(math.sqrt(self.noise_var), 3),
             "validation_box_k": {"outdoor": round(box_out, 2), "house": round(box_house, 2)},
             "maturity": round(self.maturity(), 3),
+            "settling_offset_k_per_h": None
+            if (offset := self.settling_check.offset()) is None
+            else round(offset, 3),
             "reliability": {
                 "blocks": self.reliability.blocks,
                 "skill": None if skill is None else round(skill, 3),

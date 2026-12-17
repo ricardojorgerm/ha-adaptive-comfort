@@ -57,13 +57,24 @@ from .linalg import inverse_spd, mat_vec
 
 TAU_MIN_S = 120.0
 TAU_MAX_S = 900.0  # fast air / coil / supply time constant, as the fixed settle assumes
-SLOW_TAU_S = (1350.0, 1800.0, 2700.0, 3600.0)  # lingering tails, refused when visible
+# Lingering tails: when visible they block an early settle and join the τ grid
+# that corrects the quiet period's intervals.
+SLOW_TAU_S = (1350.0, 1800.0, 2700.0, 3600.0)
 TAU_GRID_POINTS = 9
 FIT_SKIP_S = 60.0
 MIN_DWELL_S = TAU_MAX_S  # see at least one full fast time constant before release
 MIN_REPORTS = 12
-MAX_REPORTS = 270  # a 45 min fixed settle at 10 s reports
+# The record follows the whole quiet period, not a fixed settle: a slow room
+# keeps correcting its intervals for as long as its tail can be seen.
+MAX_RECORD_S = 3 * 3600.0
+MIN_REPORT_SPACING_S = 30.0
+# Reports after a settle needed before a slow tail may take it back.
+WITHDRAW_WINDOW_S = 1200.0
+MAX_REPORTS = int(MAX_RECORD_S / MIN_REPORT_SPACING_S)
 RATE_TOL_K_H = 0.1  # what three τ_max leave of a ~2 K/h post-stop transient
+# A settling interval may train the passive fit once its residual is known
+# this well: half the 5 min interval noise the fit assumes before it learns.
+RESIDUAL_MAX_SD_K_H = 0.25
 MIN_RESOLUTION_K = 1e-3  # no sensor is trusted finer than this, however it reports
 Z = 2.0  # amplitude confidence
 Z_TAU = 3.3  # roughly 0.1% two-sided per look, since each minute tests again
@@ -73,6 +84,9 @@ _TAU_GRID_S = tuple(
     TAU_MIN_S * (TAU_MAX_S / TAU_MIN_S) ** (i / (TAU_GRID_POINTS - 1))
     for i in range(TAU_GRID_POINTS)
 )
+_FAST_GRID = tuple((tau,) for tau in _TAU_GRID_S)
+# Coil and supply air decaying fast on top of furnishings and fabric decaying slowly.
+_TWO_MODE_GRID = tuple((fast, slow) for fast in _TAU_GRID_S for slow in SLOW_TAU_S)
 
 
 class TailReason(StrEnum):
@@ -97,28 +111,105 @@ class TailVerdict:
 
 @dataclass(frozen=True, slots=True)
 class _Fit:
-    tau_s: float
+    """T = a + s·t + Σ B_k·exp(-t/τ_k) over one record: one fast mode, or fast plus slow."""
+
+    taus_s: tuple[float, ...]
     sse: float
-    tail_k: float  # B at the fit origin
-    tail_var: float  # (XᵀX)⁻¹ entry of B: se_B² = σ²·tail_var
+    amplitudes_k: tuple[float, ...]  # B_k at the fit origin
+    amplitude_cov: tuple[tuple[float, ...], ...]  # (XᵀX)⁻¹ block of the B_k (times σ²)
     residuals: tuple[float, ...]
 
+    @property
+    def tau_s(self) -> float:
+        return self.taus_s[-1]  # the slowest mode
 
-def _fit(times_h: Sequence[float], temps: Sequence[float], tau_s: float) -> _Fit | None:
-    """Least squares of T = a + s·t + B·exp(-t/τ)."""
-    tau_h = tau_s / 3600.0
-    rows = [(1.0, t, math.exp(-t / tau_h)) for t in times_h]
-    gram = [[math.fsum(r[i] * r[j] for r in rows) for j in range(3)] for i in range(3)]
+    @property
+    def tail_k(self) -> float:
+        return self.amplitudes_k[-1]
+
+    @property
+    def tail_var(self) -> float:
+        return self.amplitude_cov[-1][-1]
+
+    def decays(self, t0_s: float, t1_s: float) -> tuple[float, ...]:
+        """exp(-t1/τ) - exp(-t0/τ) per mode: the basis change each amplitude multiplies."""
+        return tuple(math.exp(-t1_s / tau) - math.exp(-t0_s / tau) for tau in self.taus_s)
+
+    def change(self, t0_s: float, t1_s: float) -> float:
+        """Residual temperature change (K) between two instants of the record."""
+        return math.fsum(
+            b * d for b, d in zip(self.amplitudes_k, self.decays(t0_s, t1_s), strict=True)
+        )
+
+    def change_var(self, t0_s: float, t1_s: float) -> float:
+        """dᵀ(XᵀX)⁻¹d of that change, to be scaled by σ²."""
+        d = self.decays(t0_s, t1_s)
+        cov = self.amplitude_cov
+        return math.fsum(d[i] * cov[i][j] * d[j] for i in range(len(d)) for j in range(len(d)))
+
+    def rate(self, at_s: float, amplitude_k: float) -> float:
+        """Residual rate (K/h) an amplitude of the slowest mode still drives at an instant."""
+        return amplitude_k * math.exp(-at_s / self.tau_s) * 3600.0 / self.tau_s
+
+
+@dataclass(frozen=True, slots=True)
+class _Analysis:
+    best: _Fit
+    bracket: tuple[_Fit, ...]  # every τ the data do not reject (widened one grid point in 1-D)
+    sigma2: float
+    plausible: float  # SSE bound of the τ the data do not reject
+
+    def spread(self, fit: _Fit) -> float:
+        return Z * math.sqrt(self.sigma2 * fit.tail_var)
+
+    def residual(self, start_s: float, end_s: float) -> Residual | str:
+        """Mean residual rate over seconds since the plant fell silent."""
+        t0, t1 = start_s - FIT_SKIP_S, end_s - FIT_SKIP_S
+        if t0 < 0.0 or t1 <= t0:
+            return "before_record"
+        dt_h = (t1 - t0) / 3600.0
+        best = self.best
+        rate = best.change(t0, t1) / dt_h
+        amplitude_var = self.sigma2 * best.change_var(t0, t1) / (dt_h * dt_h)
+        spread = max(abs(f.change(t0, t1) / dt_h - rate) for f in self.bracket)
+        variance = amplitude_var + spread * spread
+        if variance > RESIDUAL_MAX_SD_K_H**2:
+            return "residual_uncertain"
+        return Residual(rate, variance, start_s)
+
+
+@dataclass(frozen=True, slots=True)
+class Residual:
+    """The run's leftover in one interval: mean rate (K/h) and its variance ((K/h)^2)."""
+
+    rate_k_per_h: float
+    variance: float
+    age_s: float  # interval start, seconds after the plant fell silent
+
+
+def _fit(times_h: Sequence[float], temps: Sequence[float], *taus_s: float) -> _Fit | None:
+    """Least squares of T = a + s·t + Σ B_k·exp(-t/τ_k)."""
+    rates = [3600.0 / tau for tau in taus_s]
+    rows = [(1.0, t, *(math.exp(-t * r) for r in rates)) for t in times_h]
+    k = len(rows[0]) if rows else 2 + len(taus_s)
+    gram = [[math.fsum(row[i] * row[j] for row in rows) for j in range(k)] for i in range(k)]
     inverse = inverse_spd(gram)
     if inverse is None:
         return None
-    moments = [math.fsum(r[i] * y for r, y in zip(rows, temps, strict=True)) for i in range(3)]
+    moments = [math.fsum(row[i] * y for row, y in zip(rows, temps, strict=True)) for i in range(k)]
     coef = mat_vec(inverse, moments)
     residuals = tuple(
-        y - math.fsum(c * x for c, x in zip(coef, r, strict=True))
-        for r, y in zip(rows, temps, strict=True)
+        y - math.fsum(c * x for c, x in zip(coef, row, strict=True))
+        for row, y in zip(rows, temps, strict=True)
     )
-    return _Fit(tau_s, math.fsum(e * e for e in residuals), coef[2], inverse[2][2], residuals)
+    tail = range(2, k)
+    return _Fit(
+        tuple(taus_s),
+        math.fsum(e * e for e in residuals),
+        tuple(coef[i] for i in tail),
+        tuple(tuple(inverse[i][j] for j in tail) for i in tail),
+        residuals,
+    )
 
 
 def _correlation_inflation(residuals: Sequence[float]) -> float:
@@ -166,6 +257,7 @@ class TailDecay:
     def __init__(self, quiet_ts: float) -> None:
         self.quiet_ts = quiet_ts
         self.settled_ts: float | None = None
+        self.withdrawn = 0  # settled verdicts a longer record took back
         self.last: TailVerdict | None = None
         self._times_h: list[float] = []
         self._temps: list[float] = []
@@ -178,13 +270,18 @@ class TailDecay:
     def observe(self, report_ts: float, temp_c: float) -> None:
         """One room report; repeats, values reported before the skip and non-finite skip.
 
-        Collection stops once settled (the verdict latched) or full.
+        Collection continues after a settled verdict, so a slow tail that only
+        shows on a longer record can still withdraw it, and stops when full.
+        Reports closer than ``MIN_REPORT_SPACING_S`` are thinned so a long
+        record stays cheap to fit.
         """
-        if self.settled_ts is not None or len(self._temps) >= MAX_REPORTS:
+        if len(self._temps) >= MAX_REPORTS:
             return
         if not (math.isfinite(report_ts) and math.isfinite(temp_c)):
             return
-        if report_ts <= self._last_report_ts or report_ts < self.quiet_ts + FIT_SKIP_S:
+        if report_ts < self.quiet_ts + FIT_SKIP_S:
+            return
+        if report_ts - self._last_report_ts < MIN_REPORT_SPACING_S:
             return
         self._last_report_ts = report_ts
         self._times_h.append((report_ts - self.quiet_ts - FIT_SKIP_S) / 3600.0)
@@ -198,10 +295,16 @@ class TailDecay:
 
         Reports after ``at_ts`` (an interval judged at its close) pin the tail
         down better. The earliest settled instant latches: each plausible
-        tail only decays after it.
+        fast tail only decays after it. A slow tail that a longer record
+        shows withdraws the latch.
         """
         if self.settled_at(at_ts):
-            return self.last
+            lingering = self._premature()
+            if lingering is None:
+                return self.last
+            self.settled_ts, self.withdrawn = None, self.withdrawn + 1
+            self.last = lingering
+            return lingering
         verdict = self._verdict(at_ts)
         if verdict.settled:
             self.settled_ts = at_ts
@@ -209,43 +312,125 @@ class TailDecay:
             self.last = verdict
         return verdict
 
+    def _analysis(self, grid: Sequence[tuple[float, ...]]) -> _Analysis | TailReason:
+        """Fits of every report over a grid of mode sets, or why none can be trusted yet."""
+        n = len(self._temps)
+        if n < MIN_REPORTS:
+            return TailReason.FEW_REPORTS
+        resolution = _resolution_k(self._temps)
+        if resolution is None:
+            return TailReason.FLAT
+        fits = [f for taus in grid if (f := _fit(self._times_h, self._temps, *taus))]
+        if not fits:
+            return TailReason.FEW_REPORTS
+        best = min(fits, key=lambda f: f.sse)
+        sigma2 = max(resolution**2 / 12.0, best.sse / (n - 2 - 2 * len(best.taus_s)))
+        sigma2 *= _correlation_inflation(best.residuals)
+        plausible = best.sse + Z_TAU * Z_TAU * sigma2
+        index = [i for i, f in enumerate(fits) if f.sse <= plausible]
+        if len(best.taus_s) == 1:
+            # A 1-D grid brackets every plausible τ, so a sharp profile between
+            # two grid points still bounds the tail at both of its neighbours.
+            bracket = tuple(fits[max(index[0] - 1, 0) : index[-1] + 2])
+        else:
+            bracket = tuple(fits[i] for i in index)
+        return _Analysis(best, bracket, sigma2, plausible)
+
+    def _lingering(self, fast: _Analysis) -> list[_Fit]:
+        """Slow exponentials the data do not reject whose amplitude is significant."""
+        slow = [f for tau in SLOW_TAU_S if (f := _fit(self._times_h, self._temps, tau))]
+        return [f for f in slow if f.sse <= fast.plausible and abs(f.tail_k) > fast.spread(f)]
+
+    def _late_fits(self) -> list[_Fit]:
+        """Slow modes the reports since the settle show.
+
+        Past the settle the fast modes are spent, so those reports must follow
+        a line. Fabric that first looked like drift bends it: a slow mode that
+        clearly beats the line, with a significant amplitude, is visible.
+        """
+        if self.settled_ts is None:
+            return []
+        start_h = (self.settled_ts - self.quiet_ts - FIT_SKIP_S) / 3600.0
+        late = [(t, y) for t, y in zip(self._times_h, self._temps, strict=True) if t >= start_h]
+        if len(late) < MIN_REPORTS or late[-1][0] - start_h < WITHDRAW_WINDOW_S / 3600.0:
+            return []
+        times, temps = [t for t, _ in late], [y for _, y in late]
+        resolution = _resolution_k(temps)
+        line = _fit(times, temps)
+        if resolution is None or line is None:
+            return []
+        sigma2 = max(resolution**2 / 12.0, line.sse / (len(late) - 2))
+        sigma2 *= _correlation_inflation(line.residuals)
+        seen = []
+        for tau in SLOW_TAU_S:
+            fit = _fit(times, temps, tau)
+            if fit is None or line.sse - fit.sse <= Z_TAU * Z_TAU * sigma2:
+                continue
+            if abs(fit.tail_k) > Z * math.sqrt(sigma2 * fit.tail_var):
+                seen.append(fit)
+        return seen
+
+    def _premature(self) -> TailVerdict | None:
+        """A late slow mode that was still worth more than the tolerance at the settle."""
+        at_s = self.settled_ts - self.quiet_ts - FIT_SKIP_S
+        worst = max(
+            ((f.rate(at_s, abs(f.tail_k)), f.tau_s) for f in self._late_fits()), default=None
+        )
+        if worst is None or worst[0] <= RATE_TOL_K_H:
+            return None
+        return TailVerdict(TailReason.SLOW_TAIL, worst[0], worst[1])
+
+    def _slow_tail(self, ts: float, fast: _Analysis | None = None) -> TailVerdict | None:
+        """A visible slow tail still worth more than the tolerance at ``ts``."""
+        fast = fast or self._analysis(_FAST_GRID)
+        if isinstance(fast, TailReason):
+            return None
+        at_s = ts - self.quiet_ts - FIT_SKIP_S
+        visible = self._lingering(fast)
+        lingering = max(visible, key=lambda f: f.rate(at_s, abs(f.tail_k)), default=None)
+        if lingering is None:
+            return None
+        left = lingering.rate(at_s, abs(lingering.tail_k))
+        if left <= RATE_TOL_K_H:
+            return None
+        return TailVerdict(TailReason.SLOW_TAIL, left, lingering.tau_s)
+
     def _verdict(self, ts: float) -> TailVerdict:
         if ts - self.quiet_ts < MIN_DWELL_S:
             return TailVerdict(TailReason.DWELL)
-        n = len(self._temps)
-        if n < MIN_REPORTS:
-            return TailVerdict(TailReason.FEW_REPORTS)
-        resolution = _resolution_k(self._temps)
-        if resolution is None:
-            return TailVerdict(TailReason.FLAT)
-        fits = [f for tau in _TAU_GRID_S if (f := _fit(self._times_h, self._temps, tau))]
-        slow = [f for tau in SLOW_TAU_S if (f := _fit(self._times_h, self._temps, tau))]
-        if not fits:
-            return TailVerdict(TailReason.FEW_REPORTS)
-        best = min(fits, key=lambda f: f.sse)
-        sigma2 = max(resolution**2 / 12.0, best.sse / (n - 4))
-        sigma2 *= _correlation_inflation(best.residuals)
-        plausible = best.sse + Z_TAU * Z_TAU * sigma2
+        fast = self._analysis(_FAST_GRID)
+        if isinstance(fast, TailReason):
+            return TailVerdict(fast)
         at_s = ts - self.quiet_ts - FIT_SKIP_S
+        residual = max(f.rate(at_s, abs(f.tail_k) + fast.spread(f)) for f in fast.bracket)
+        if residual > RATE_TOL_K_H:
+            return TailVerdict(TailReason.RESIDUAL, residual, fast.best.tau_s)
+        # Only a settle the fast modes allow needs the slower look.
+        return self._slow_tail(ts, fast) or TailVerdict(
+            TailReason.DECAYED, residual, fast.best.tau_s
+        )
 
-        def rate(fit: _Fit, amplitude_k: float) -> float:
-            return amplitude_k * math.exp(-at_s / fit.tau_s) * 3600.0 / fit.tau_s
+    def residuals(self, spans: Sequence[tuple[float, float]], at_ts: float) -> list[Residual | str]:
+        """Mean residual rate the run left over each [start_ts, end_ts], from reports to ``at_ts``.
 
-        def spread(fit: _Fit) -> float:
-            return Z * math.sqrt(sigma2 * fit.tail_var)
-
-        visible = [f for f in slow if f.sse <= plausible and abs(f.tail_k) > spread(f)]
-        lingering = max(visible, key=lambda f: rate(f, abs(f.tail_k)), default=None)
-        if lingering is not None and rate(lingering, abs(lingering.tail_k)) > RATE_TOL_K_H:
-            left = rate(lingering, abs(lingering.tail_k))
-            return TailVerdict(TailReason.SLOW_TAIL, left, lingering.tau_s)
-        # The grid brackets every plausible τ, so a sharp profile between two
-        # grid points still bounds the tail at both of its neighbours.
-        index = [i for i, f in enumerate(fits) if f.sse <= plausible]
-        bracket = fits[max(index[0] - 1, 0) : index[-1] + 2]
-        residual = max(rate(f, abs(f.tail_k) + spread(f)) for f in bracket)
-        reason = TailReason.DECAYED if residual <= RATE_TOL_K_H else TailReason.RESIDUAL
-        return TailVerdict(reason, residual, best.tau_s)
+        The residual is one exponential of τ on the fast grid, extended over
+        the slow grid when the record shows a lingering tail. The estimate is
+        the best fit's; its variance adds that fit's amplitude uncertainty to
+        the spread of every τ the data do not reject, so an early interval
+        under a poorly pinned tail carries a wide variance. Returns the reason
+        per span when the record cannot separate the residual from drift.
+        """
+        if at_ts - self.quiet_ts < MIN_DWELL_S:
+            return [TailReason.DWELL.value] * len(spans)
+        analysis = self._analysis(_FAST_GRID)
+        slow = self.withdrawn or self._late_fits()
+        if not isinstance(analysis, TailReason) and (slow or self._lingering(analysis)):
+            analysis = self._analysis(_TWO_MODE_GRID)
+        if isinstance(analysis, TailReason):
+            return [analysis.value] * len(spans)
+        return [
+            analysis.residual(start - self.quiet_ts, end - self.quiet_ts) for start, end in spans
+        ]
 
     def diagnostics(self) -> dict:
         last = self.last
@@ -253,6 +438,7 @@ class TailDecay:
             "quiet_ts": self.quiet_ts,
             "reports": self.reports,
             "settled_ts": self.settled_ts,
+            "withdrawn": self.withdrawn,
             "reason": None if last is None else last.reason.value,
             "residual_k_per_h": None if last is None else last.residual_k_per_h,
             "tau_s": None if last is None else last.tau_s,

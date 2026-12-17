@@ -298,7 +298,7 @@
           "baseline": "A aprender o consumo base da casa",
           "ac_running": "À espera: AC ligado",
           "other_room_running": "À espera: AC de outra divisão ligado",
-          "settling": "À espera que o calor residual dissipe",
+          "settling": "A medir a resposta após o AC desligar",
           "collecting": "A recolher dados em repouso",
           "validating": "A validar o modelo",
           "learned": "Aprendido",

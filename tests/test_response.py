@@ -277,3 +277,29 @@ def test_holdout_is_chronological():
     assert HoldoutGate.accept(0.10, 0.104)
     assert not HoldoutGate.accept(0.10, 0.2)
     assert HoldoutGate.accept(None, 0.3) and not HoldoutGate.accept(0.1, None)
+
+
+def test_learned_settle_waits_for_evidence_then_follows_the_slow_coil():
+    from custom_components.adaptive_comfort.core.response import (
+        SETTLE_MAX_S,
+        SETTLE_MIN_EPISODES,
+        TIMING_FIELDS,
+        DeliveryBook,
+        Direction,
+        TimingPosterior,
+    )
+
+    book = DeliveryBook()
+    assert book.settle_s("room") is None  # the wide prior never replaces the fixed settle
+    coil = TIMING_FIELDS.index("coil_s")
+    post = TimingPosterior.prior(Direction.HEAT)
+    post.mean[coil], post.precision[coil] = math.log(120.0), 100.0
+    post.episodes = SETTLE_MIN_EPISODES
+    book.set_timing("room", Direction.HEAT, post)
+    fast = book.settle_s("room")
+    # 3 x (120 s e^0.1, fan stopped x4) = ~26.5 min
+    assert fast == pytest.approx(3 * 120.0 * math.exp(0.1) * 4.0)
+    slow = TimingPosterior.prior(Direction.COOL)
+    slow.mean[coil], slow.precision[coil], slow.episodes = math.log(900.0), 100.0, 5
+    book.set_timing("room", Direction.COOL, slow)
+    assert book.settle_s("room") == SETTLE_MAX_S  # the slower direction, capped

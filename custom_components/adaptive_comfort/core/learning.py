@@ -8,6 +8,7 @@ never feeds control, learning or forecast skill.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 
@@ -41,7 +42,7 @@ class LearningState(StrEnum):
     BASELINE = "baseline"  # still learning the house load with the AC off
     AC_RUNNING = "ac_running"
     OTHER_ROOM_RUNNING = "other_room_running"  # inter-room exchange still recorded
-    SETTLING = "settling"  # residual heat or cold from the last run
+    SETTLING = "settling"  # step response after a run; learned when its residual is fitted
     COLLECTING = "collecting"
     VALIDATING = "validating"
     LEARNED = "learned"
@@ -155,13 +156,13 @@ class LearningMonitor:
         result: TickResult,
         evidence: ElectricalEvidence,
         fit: PassiveFit,
-        update: PassiveUpdate | None,
+        updates: Sequence[PassiveUpdate] = (),
     ) -> None:
         now = tick.ts
         if self.last_tick is None or not 0.0 <= now - self.last_tick <= MAX_TICK_GAP_S:
             self._restart(now)
         self.last_tick = now
-        rejection = self._record(result, update)
+        rejection = self._record(result, updates)
         if rejection and rejection != self.last_rejection:
             self.last_rejection, self.rejected_at = rejection, now
         state = learning_state(tick, result, evidence, fit, rejection)
@@ -179,7 +180,7 @@ class LearningMonitor:
         self.fault = self.fault_since = None
         self.repeated_reports = self.failed_intervals = self.failed_blocks = 0
 
-    def _record(self, result: TickResult, update: PassiveUpdate | None) -> str | None:
+    def _record(self, result: TickResult, updates: Sequence[PassiveUpdate]) -> str | None:
         """Update the failure counters; return this sample's rejection, if any."""
         rejection = result.input_problem
         closed = result.closed
@@ -190,13 +191,12 @@ class LearningMonitor:
             rejection = closed.reason if repeated else rejection
         elif result.discarded:
             self.last_result = result.discarded
-        if update is None:
-            return rejection
-        self.failed_intervals = 0 if update.accepted else self.failed_intervals + 1
-        if update.block_closed:
-            self.failed_blocks = self.failed_blocks + 1 if update.fit_rejection else 0
-        rejection = update.reason or update.fit_rejection
-        self.last_result = rejection or "accepted"
+        for update in updates:
+            self.failed_intervals = 0 if update.accepted else self.failed_intervals + 1
+            if update.block_closed:
+                self.failed_blocks = self.failed_blocks + 1 if update.fit_rejection else 0
+            rejection = update.reason or update.fit_rejection
+            self.last_result = rejection or "accepted"
         return rejection
 
     def _attention(self, now: float, fit: PassiveFit) -> Attention | None:

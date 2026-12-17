@@ -1582,11 +1582,12 @@ class AdaptiveComfortRuntime:
     ) -> None:
         """One synchronized thermal tick; learn from the interval it closes, if any.
 
-        Passive parameters learn only from whole-plant quiet, settled
-        intervals. Delivery is sign-checked against the selected direction
+        Passive parameters learn from whole-plant quiet intervals: settled
+        ones directly, settling ones once the run's residual is fitted. Delivery is sign-checked against the selected direction
         before any magnitude is published (``zone.delivery``, ``sensible_w``).
         """
         tick = self._thermal_tick(zone, now_ts, local_hour, solar_scale, rain_sink_k_per_h)
+        zone.intervals.learned_settle_s = self.prediction.settle_s(zone.config.zone_id)
         result = zone.intervals.add(tick)
         if not result.passive_observable:
             zone.model.forget_q_transient(result.elapsed_h)
@@ -1598,19 +1599,20 @@ class AdaptiveComfortRuntime:
             zone.delivery = None
             zone.sensible_w = zone.latent_w = 0.0
             zone.sensible_ts = None
+        estimate = zone.mixing
+        prior = estimate.k_mix_h if estimate and estimate.supplies_prior(now_ts) else None
+        updates = [
+            zone.model.observe_settling(sample, mixing_prior=prior) for sample in result.settling
+        ]
         observation = None
         if result.closed is not None:
-            estimate = zone.mixing
-            prior = estimate.k_mix_h if estimate and estimate.supplies_prior(now_ts) else None
             observation = zone.model.observe(
                 result.closed, n_rooms=zone.config.n_rooms, mixing_prior=prior
             )
+            if observation.passive is not None:
+                updates.append(observation.passive)
         zone.learning.observe(
-            tick,
-            result,
-            self.electrical_at(now_ts),
-            zone.model.fits[tick.door_open],
-            observation.passive if observation else None,
+            tick, result, self.electrical_at(now_ts), zone.model.fits[tick.door_open], updates
         )
         if observation is None:
             return

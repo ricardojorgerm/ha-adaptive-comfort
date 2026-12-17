@@ -185,7 +185,18 @@ async def test_real_debounce_leaves_time_to_learn_before_a_30_minute_restart(
         assert zone.intervals.plant_quiet_since == TS0 + 180
         assert zone.intervals.counts.get("accounting_step:phase_held", 0) == len(spikes)
         assert zone.intervals.counts.get("passive", 0) > 0, zone.intervals.diagnostics()
-        assert zone.model.fits[True].pending.stats.count == zone.intervals.counts["passive"]
+    # The restart ends the quiet period: every held interval trains, corrected
+    # for whatever the run left behind.
+    ts = TS0 + 30 * 60
+    rt.electrical.observe(sample(ts, BASE + 900, known=(0,), conditioning=True))
+    room_sample(west, ts, west.temp)
+    room_sample(east, ts, east.temp, mode)
+    for zone in (west, east):
+        rt._update_zone_estimators(zone, ts, 9.0)
+        counts = zone.intervals.counts
+        released = counts.get("settled_released", 0) + counts.get("settling_released", 0)
+        assert counts.get("settled_released", 0) > 0, zone.intervals.diagnostics()
+        assert zone.model.fits[True].pending.stats.count == released
 
 
 @pytest.mark.parametrize("mode", ["heat", "cool", "off"])

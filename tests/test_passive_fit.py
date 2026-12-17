@@ -340,3 +340,34 @@ def test_bad_withdrawn_or_late_mixing_evidence_cannot_beat_quiet_fit(initial, la
         fit.observe(row, mixing_prior=initial if i < 12 else later)
     assert fit.committed_mixing_prior is None
     assert fit.solution == _fit(rows).solution
+
+
+def test_a_settling_residual_is_removed_and_down_weighted():
+    from custom_components.adaptive_comfort.core.tail_decay import Residual
+
+    interval = passive_intervals(hours=0.5)[0]
+    plain = PassiveFit().observe(interval)
+    corrected = PassiveFit().observe(interval, residual=Residual(1.0, 0.25**2, 0.0))
+    assert corrected.accepted and corrected.weight < plain.weight
+    assert corrected.innovation_k_per_h == pytest.approx(plain.innovation_k_per_h - 1.0)
+    refused = PassiveFit().observe(interval, residual=Residual(0.0, float("nan"), 0.0))
+    assert not refused.accepted and refused.reason == "nonfinite"
+
+
+def test_settling_samples_offset_from_settled_ones_stop_training():
+    """A slow tail the decay fit cannot see would bias settling samples: catch it, recover."""
+    from custom_components.adaptive_comfort.core.tail_decay import Residual
+
+    fit = PassiveFit()
+    intervals = passive_intervals(hours=8.0)
+    honest, biased = Residual(0.0, 0.01, 0.0), Residual(-0.6, 0.01, 0.0)  # leaves +0.6 K/h in y
+    for i, interval in enumerate(intervals[:48]):
+        fit.observe(interval, residual=honest if i % 2 else None)
+    assert fit.settling_check.offset() is not None and not fit.settling_check.biased()
+    updates = [
+        fit.observe(interval, residual=biased if i % 2 else None)
+        for i, interval in enumerate(intervals[48:])
+    ]
+    assert any(u.reason == "settling_biased" for u in updates)
+    restored = PassiveFit.from_dict(fit.to_dict())
+    assert restored.settling_check.offset() == pytest.approx(fit.settling_check.offset())

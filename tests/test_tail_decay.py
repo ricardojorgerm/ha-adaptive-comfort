@@ -126,11 +126,28 @@ def test_a_large_fast_tail_waits_until_it_has_decayed():
             assert verdict.residual_k_per_h >= residual_k_per_h(modes, 60.0 * minute)
 
 
-def test_reports_stop_once_settled():
+def test_recording_continues_after_settling_and_stays_latched_without_a_slow_tail():
     tail, _ = quiet_period((), -0.8, FINE, minutes=40)
-    count = tail.reports
-    tail.observe(41 * 60.0, 20.0)
-    assert tail.settled_ts is not None and tail.reports == count
+    count, settled = tail.reports, tail.settled_ts
+    tail.observe(41 * 60.0, tail._temps[-1] - 0.0135)
+    assert settled is not None and tail.reports == count + 1
+    assert tail.evaluate(41 * 60.0).settled and tail.settled_ts == settled
+
+
+def test_a_slow_tail_a_longer_record_reveals_withdraws_the_settle():
+    """Fabric under the coil: early on it looks like drift; later it does not."""
+    rng = random.Random(4)
+    modes = ((-0.6, 300.0), (-0.5, 2400.0))
+    tail = TailDecay(0.0)
+    withdrawn_at = None
+    for k in range(1, 151):
+        t = 60.0 * k
+        tail.observe(t, reading(modes, -0.3, t, FINE, rng))
+        tail.evaluate(t)
+        if tail.withdrawn and withdrawn_at is None:
+            withdrawn_at = t
+    assert withdrawn_at is not None
+    assert tail.settled_ts is None or tail.settled_ts > withdrawn_at
 
 
 def test_flat_sensor_is_no_evidence():

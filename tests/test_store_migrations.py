@@ -16,6 +16,7 @@ last one writing that store layout:
 * ``afc9a65`` paired history before independent mixing proposals.
 * ``4a76476`` predictive control with four cumulative approval levels.
 * ``b37ae5c`` signed EWMA baselines before isolated high-slot screening.
+* ``da07833`` passive fits before the settling-sample bias check.
 """
 
 import json
@@ -93,7 +94,7 @@ def assert_user_state(rt) -> None:
 
 def test_every_released_generation_has_a_fixture():
     assert sorted(p.stem.removeprefix("store_") for p in FIXTURES.glob("store_*.json")) == sorted(
-        [*GENERATIONS, "34c2b0e", "a75b521", "afc9a65", "4a76476", "b37ae5c"]
+        [*GENERATIONS, "34c2b0e", "a75b521", "afc9a65", "4a76476", "b37ae5c", "da07833"]
     )
 
 
@@ -155,6 +156,12 @@ async def test_migration_is_a_fixed_point(hass, rev):
     """A migrated store re-saved and restored again loses or re-migrates nothing."""
     once = restored(hass, released(rev))._persist()
     assert restored(hass, json.loads(json.dumps(once)))._persist() == once
+
+
+def drop_settling_check(saved: dict) -> None:
+    """What a release before ``SettlingCheck`` writes back: it ignores the key."""
+    for key in ("fit_open", "fit_closed"):
+        saved["zones"]["room"]["thermal"][key].pop("settling_check")
 
 
 def populated(hass):
@@ -238,6 +245,7 @@ async def test_predictive_modes_migrate_without_expanding_access_and_downgrade(h
     assert rt.settings.predictive_control == mode
     saved = rt._persist()
     assert saved["settings"]["predictive_control"] == mode
+    drop_settling_check(saved)
     assert saved["zones"] == original["zones"]
     # 4a76476 ignores an unrecognised "automatic" token and saves its
     # default Shadow on downgrade. Re-upgrading honours that decision.
@@ -245,7 +253,9 @@ async def test_predictive_modes_migrate_without_expanding_access_and_downgrade(h
     again = restored(hass, saved)
     assert_user_state(again)
     assert not again.approved_stages
-    assert again._persist() == saved
+    resaved = again._persist()
+    drop_settling_check(resaved)
+    assert resaved == saved
 
 
 @pytest.mark.parametrize("rev", ["34c2b0e", "a75b521", "afc9a65"])
@@ -270,3 +280,20 @@ async def test_predictive_checkpoint_and_downgrade(hass, rev):
     again = restored(hass, saved)
     assert_user_state(again)
     assert again._persist() == rt._persist()
+
+
+async def test_settling_check_restores_fresh_and_downgrades(hass):
+    original = released("da07833")
+    rt = restored(hass, original)
+    assert_user_state(rt)
+    fit = rt.zones["room"].model.fits[True]
+    stored = original["zones"]["room"]["thermal"]["fit_open"]
+    assert fit.pending.stats.count == stored["pending"]["stats"]["count"] > 0
+    assert fit.settling_check.offset() is None
+    saved = rt._persist()
+    assert restored(hass, saved)._persist() == saved
+    drop_settling_check(saved)
+    assert saved["zones"] == original["zones"]
+    again = restored(hass, saved)
+    assert_user_state(again)
+    assert again.zones["room"].model.fits[True].settling_check.offset() is None

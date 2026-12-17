@@ -48,7 +48,7 @@ def tick(ts: float, **kw) -> ThermalTick:
 def run(monitor, fit, minutes, *, start=T0, result=QUIET, evidence=None, **kw):
     for k in range(minutes):
         ts = start + 60.0 * k
-        monitor.observe(tick(ts, **kw), result, evidence or ElectricalEvidence(ts), fit, None)
+        monitor.observe(tick(ts, **kw), result, evidence or ElectricalEvidence(ts), fit)
     return start + 60.0 * minutes
 
 
@@ -172,7 +172,7 @@ def test_rejected_quiet_interval_is_reported_as_rejected():
     interval = replace(passive_intervals(hours=0.5)[0], t_end=float("nan"))
     update = fit.observe(interval)
     assert not update.accepted
-    monitor.observe(tick(T0), QUIET, ElectricalEvidence(T0), fit, update)
+    monitor.observe(tick(T0), QUIET, ElectricalEvidence(T0), fit, [update])
     assert monitor.state is LearningState.REJECTED
     assert monitor.report(fit)["last_rejection"] == update.reason
 

@@ -56,7 +56,14 @@ from .passive_fit import (
 )
 from .persisted import decode
 from .rls import RLS
-from .thermal_intervals import DeliveryPhase, IntervalKind, IntervalOutcome, ZoneInterval
+from .tail_decay import Residual
+from .thermal_intervals import (
+    DeliveryPhase,
+    IntervalKind,
+    IntervalOutcome,
+    SettlingSample,
+    ZoneInterval,
+)
 from .types import MODE_COOL, MODE_HEAT
 
 THERMAL_SCHEMA = 2  # 1: unqualified RLS fits with per-coordinate clipping
@@ -525,6 +532,8 @@ class ThermalModel:
         """
         if outcome.kind is IntervalKind.PASSIVE:
             self.delivery.close(censored=False)
+            if outcome.held:  # trains when released with its residual
+                return ThermalObservation(outcome)
             return ThermalObservation(
                 outcome, passive=self._observe_passive(outcome.interval, mixing_prior)
             )
@@ -537,15 +546,36 @@ class ThermalModel:
         self.interrupt_delivery()
         return ThermalObservation(outcome)
 
-    def _observe_passive(self, interval: ZoneInterval, mixing_prior: float | None) -> PassiveUpdate:
+    def observe_settling(
+        self, sample: SettlingSample, *, mixing_prior: float | None = None
+    ) -> PassiveUpdate:
+        """Learn passive rates from the step response to switching off.
+
+        The run's fitted residual is removed first. A settling interval still
+        carries the run's moisture and transient load, so it trains only the
+        fit; a settled one trains like any passive interval.
+        """
+        if sample.settled:
+            return self._observe_passive(sample.interval, mixing_prior, sample.residual)
+        learner = self.fits[sample.interval.door_open]
+        return learner.observe(sample.interval, mixing_prior=mixing_prior, residual=sample.residual)
+
+    def _observe_passive(
+        self,
+        interval: ZoneInterval,
+        mixing_prior: float | None,
+        residual: Residual | None = None,
+    ) -> PassiveUpdate:
         basis = self._fit(interval.door_open)
         prior_solution = basis.solution
         trusted = basis.delivery_basis_problem() is None
         learner = self.fits[interval.door_open]
-        update = learner.observe(interval, mixing_prior=mixing_prior)
+        update = learner.observe(interval, mixing_prior=mixing_prior, residual=residual)
         if update.accepted:
             if trusted and basis.delivery_basis_problem() is None:
                 phi, y = passive_sample(interval)
+                if residual is not None:
+                    y -= residual.rate_k_per_h
                 self.update_q_transient(y - prior_solution.predict(phi))
             else:
                 self.forget_q_transient(interval.dt_h)

@@ -396,7 +396,7 @@
           "baseline": "Learning house base load",
           "ac_running": "Waiting: AC running",
           "other_room_running": "Waiting: another room's AC running",
-          "settling": "Waiting for residual heat to fade",
+          "settling": "Measuring the response after the AC stopped",
           "collecting": "Collecting quiet data",
           "validating": "Validating fit",
           "learned": "Learned",

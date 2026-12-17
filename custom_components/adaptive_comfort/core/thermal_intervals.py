@@ -17,13 +17,19 @@ Each closed interval is classified:
   quiet start that ends known activity (own heads selected, or qualified
   compression) on an external sensor with real report times; startup, gaps,
   clock steps, sensor dropouts and segment changes keep the full settle.
-  Only these train the passive model. A zone left idle while a sibling
-  runs is *not* passive.
+  These train the passive model directly. A zone left idle while a
+  sibling runs is *not* passive.
 * ``DELIVERY`` - this zone selects a compressor direction, with a phase
   (start-up lag, steady, hold) so a lagging response is not read as the
   wrong direction.
 * ``TAIL`` - this zone's own sole run just ended and the plant is otherwise
   quiet but not yet settled: post-run decay that belongs to that episode.
+  While a residual record is open, every quiet interval on it (tail,
+  settling or settled ``PASSIVE`` marked ``held``) waits ``SETTLING_RELEASE_S``
+  or until the record ends, and is then released as a ``SettlingSample``: the
+  step response to switching off, with the fitted residual (fast coil, plus
+  slow fabric once the record shows one) subtracted so the passive fit
+  learns the drift underneath.
 * ``SIBLING`` - local heads off and settled, one other zone conditioning.
   Exchange evidence only, never passive training or local AC delivery.
 * ``UNSUPPORTED`` - anything else (fan only, unavailable
@@ -42,12 +48,20 @@ from .drift import TempSource
 from .exchange import ExchangeHistory, ExchangeWindow, SiblingReading
 from .numeric import all_finite
 from .persisted import bump
-from .tail_decay import TailDecay
+from .tail_decay import MAX_RECORD_S, Residual, TailDecay, TailReason
 from .types import MODE_COOL, MODE_FAN, MODE_HEAT
 from .types import THERMAL_INTERVAL_S as INTERVAL_S
 
 MAX_TICK_GAP_S = 150.0
 PASSIVE_SETTLE_S = 2700.0  # three ~15 min fast (air / coil / supply) time constants
+# A held interval is released this long after it closes: about two of the
+# slowest fabric time constants the record can resolve, so a slow tail that
+# only a longer record shows still corrects it. The rest go when the record
+# ends (the next run, a segment change, or MAX_RECORD_S).
+SETTLING_RELEASE_S = 5400.0
+# Past the fixed settle, a record keeps holding intervals only while it still
+# measures a residual; one that cannot measure hands over to the fixed settle.
+MEASURED_RESIDUAL = frozenset({TailReason.RESIDUAL, TailReason.SLOW_TAIL})
 DELIVERY_LAG_S = 600.0
 _REPORTED_DIRECTIONS = {"heating": MODE_HEAT, "cooling": MODE_COOL, "drying": MODE_COOL}
 
@@ -274,6 +288,22 @@ class IntervalOutcome:
     # Identity of the run a delivery or tail interval belongs to: the first
     # tick that selected its direction (episodes never span two runs).
     run_started_ts: float | None = None
+    # A passive interval held on the residual record: it trains when released
+    # as a ``SettlingSample``, never directly.
+    held: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class SettlingSample:
+    """A whole-plant quiet interval on a residual record, with the run's fitted residual.
+
+    ``settled``: the record judged the run decayed by then (a passive interval
+    held so a slow tail found later can still correct it).
+    """
+
+    interval: ZoneInterval
+    residual: Residual
+    settled: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -283,6 +313,8 @@ class TickResult:
     closed: IntervalOutcome | None = None
     discarded: str | None = None  # why an open interval was dropped
     input_problem: str | None = None  # also reported when no interval could start
+    # Settling intervals released this tick, oldest first, before ``closed``.
+    settling: tuple[SettlingSample, ...] = ()
 
 
 @dataclass
@@ -396,6 +428,10 @@ class ZoneIntervalBuilder:
     ) -> None:
         self.length_s = length_s
         self.settle_s = settle_s
+        # This room's learned coil settle (``DeliveryBook.settle_s``), replacing
+        # ``settle_s`` once runs have taught it. Only used when the room's own
+        # reports cannot measure the decay.
+        self.learned_settle_s: float | None = None
         self.lag_s = lag_s
         self.plant_quiet_since: float | None = None
         self.off_since: float | None = None
@@ -405,10 +441,16 @@ class ZoneIntervalBuilder:
         # (source, door, fans, house composition) its reports belong to.
         self.tail: TailDecay | None = None
         self._tail_key: tuple | None = None
+        self._settling: list[tuple[ZoneInterval, bool]] = []  # held, with settled flag
+        self._released: list[SettlingSample] = []
         self._activity_seen = False  # a quiet start is timed only after known activity
         self._ticks: list[ThermalTick] = []
         self._last_ts: float | None = None
         self._run: _Run | None = None
+
+    @property
+    def fixed_settle_s(self) -> float:
+        return self.settle_s if self.learned_settle_s is None else self.learned_settle_s
 
     @property
     def open_start_ts(self) -> float | None:
@@ -479,7 +521,10 @@ class ZoneIntervalBuilder:
             bump(self.counts, f"discarded:{discarded}")
         if self.tail is not None:
             self.tail.evaluate(tick.ts)
-        return TickResult(elapsed_s / 3600.0, self._settled(tick.ts), closed, discarded, problem)
+        released, self._released = tuple(self._released), []
+        return TickResult(
+            elapsed_s / 3600.0, self._settled(tick.ts), closed, discarded, problem, released
+        )
 
     def _reset(self) -> None:
         self._end_tail("reset")
@@ -488,10 +533,13 @@ class ZoneIntervalBuilder:
         self._ticks = []
 
     def _settled(self, ts: float) -> bool:
+        """Measured decay when this room has a residual record; else the fixed settle."""
         since = self.plant_quiet_since
         if since is None:
             return False
-        return ts - since >= self.settle_s or (self.tail is not None and self.tail.settled_at(ts))
+        if self.tail is not None:
+            return self.tail.settled_at(ts)
+        return ts - since >= self.fixed_settle_s
 
     def _end_tail(self, outcome: str | None = None) -> None:
         """Close the residual record, counting how its quiet period ended."""
@@ -501,15 +549,38 @@ class ZoneIntervalBuilder:
         if outcome is None:
             outcome = "none" if tail.last is None else tail.last.reason.value
         bump(self.counts, f"tail_decay:{outcome}")
+        self._release(self._last_ts)
         self.tail = self._tail_key = None
 
+    def _release(self, at_ts: float | None, before_ts: float = math.inf) -> None:
+        """Correct held intervals ending by ``before_ts`` with every report so far."""
+        tail = self.tail
+        held = [h for h in self._settling if h[0].end_ts <= before_ts]
+        self._settling = [h for h in self._settling if h[0].end_ts > before_ts]
+        if tail is None or at_ts is None or not held:
+            return
+        spans = [(i.start_ts, i.end_ts) for i, _ in held]
+        for (interval, settled), residual in zip(held, tail.residuals(spans, at_ts), strict=True):
+            if isinstance(residual, str):
+                bump(self.counts, f"settling_refused:{residual}")
+                continue
+            bump(self.counts, "settled_released" if settled else "settling_released")
+            self._released.append(SettlingSample(interval, residual, settled))
+
     def _observe_tail(self, tick: ThermalTick) -> None:
-        """Feed one qualified reading to the residual record, until the fixed settle."""
+        """Feed one reading to the residual record while it can still measure the residual."""
         if self.tail is None:
             return
-        if tick.ts - self.plant_quiet_since >= self.settle_s and not self.tail.settled_at(tick.ts):
-            self._end_tail()  # the fixed settle got there first
-        elif _segment_key(tick) != self._tail_key:
+        quiet_s = tick.ts - self.plant_quiet_since
+        if quiet_s >= MAX_RECORD_S:
+            self._end_tail("record_full")
+            return
+        if quiet_s >= self.fixed_settle_s and not self.tail.settled_at(tick.ts):
+            last = self.tail.last
+            if last is None or last.reason not in MEASURED_RESIDUAL:
+                self._end_tail()  # nothing measured: the fixed settle takes over
+                return
+        if _segment_key(tick) != self._tail_key:
             self._end_tail("segment_change")
         elif tick.temp_observed_ts is not None:  # a re-polled value is not a report
             self.tail.observe(tick.temp_observed_ts, tick.t_in)
@@ -547,7 +618,11 @@ class ZoneIntervalBuilder:
         interval = _integrate(ticks)
         if self.tail is not None:
             self.tail.evaluate(ticks[0].ts)  # judged with the interval's own reports
+            self._release(ticks[-1].ts, ticks[-1].ts - SETTLING_RELEASE_S)
         kind, reason, direction, phase = self._classify(interval)
+        held = self._holds(kind, reason)
+        if held:
+            self._settling.append((interval, kind is IntervalKind.PASSIVE))
         bump(self.counts, kind.value if reason is None else f"{kind.value}:{reason}")
         run = self._run if direction is not None else None
         return IntervalOutcome(
@@ -559,11 +634,20 @@ class ZoneIntervalBuilder:
             sole_active=all(t.sole_active for t in ticks),
             energy_wh=_energy_wh(ticks),
             run_started_ts=None if run is None else run.started_ts,
+            held=held and kind is IntervalKind.PASSIVE,
+        )
+
+    def _holds(self, kind: IntervalKind, reason: str | None) -> bool:
+        """A quiet interval on this room's residual record, settled or not."""
+        if self.tail is None or not all(t.plant_quiet for t in self._ticks):
+            return False
+        return kind in (IntervalKind.PASSIVE, IntervalKind.TAIL) or (
+            kind is IntervalKind.UNSUPPORTED and reason == "settling"
         )
 
     def _exchange_window(self, interval: ZoneInterval) -> ExchangeWindow | None:
         """Only off intervals reach here. Require fresh evidence from both rooms."""
-        if self.off_since is None or interval.start_ts - self.off_since < self.settle_s:
+        if self.off_since is None or interval.start_ts - self.off_since < self.fixed_settle_s:
             return None
         ticks = self._ticks
         first, last = ticks[0], ticks[-1]
@@ -655,6 +739,7 @@ class ZoneIntervalBuilder:
             "plant_quiet_since": self.plant_quiet_since,
             "off_since": self.off_since,
             "tail_decay": None if self.tail is None else self.tail.diagnostics(),
+            "settling_held": len(self._settling),
             "exchange": self.exchange.summary() | self.exchange.to_dict(),
             "open_start_ts": self.open_start_ts,
             "open_ticks": len(self._ticks),

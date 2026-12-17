@@ -399,6 +399,10 @@ RATE_PRIOR_SIGMA_LOG = 1.0
 PARAM_PRIOR_SIGMA_LOG = 0.8
 LEAK_PRIOR_SIGMA = 1.0
 PRECISION_MAX = 400.0
+# Learned fallback settle for passive learning (``DeliveryBook.settle_s``).
+SETTLE_MIN_EPISODES = 3
+SETTLE_MIN_S = 900.0
+SETTLE_MAX_S = 5400.0
 EPISODE_FORGET = 0.92  # prior precision kept per fitted episode (bounded window)
 POOL_PRECISION = 1.0  # light pooling of zone estimates toward the house
 
@@ -588,6 +592,27 @@ class DeliveryBook:
         ]
         prec = [p + POOL_PRECISION for p in own.precision]
         return TimingPosterior(mean, prec, own.episodes)
+
+    def settle_s(self, zone_id: str) -> float | None:
+        """Quiet time after which this room's coil no longer biases passive learning.
+
+        Three coil discharge time constants with the head fan stopped, taken
+        one sigma above the learned mean, for the slower direction this room
+        has learned. None until a direction has ``SETTLE_MIN_EPISODES``: the
+        prior is too wide to replace the fixed settle.
+        """
+        worst = None
+        for direction in Direction:
+            post = self.timing_posterior(zone_id, direction)
+            if post.episodes < SETTLE_MIN_EPISODES:
+                continue
+            index = TIMING_FIELDS.index("coil_s")
+            coil_s = math.exp(post.mean[index] + 1.0 / math.sqrt(post.precision[index]))
+            tau = coil_s * PRIOR_PARAMS[direction].coil_off_factor
+            worst = tau if worst is None else max(worst, tau)
+        if worst is None:
+            return None
+        return min(max(3.0 * worst, SETTLE_MIN_S), SETTLE_MAX_S)
 
     def set_timing(self, zone_id: str, direction: Direction, posterior: TimingPosterior) -> None:
         posterior.precision = [min(p, PRECISION_MAX) for p in posterior.precision]

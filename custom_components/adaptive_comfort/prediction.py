@@ -304,6 +304,10 @@ class PredictionRuntime:
                 )
             )
 
+    def settle_s(self, zid: str) -> float | None:
+        """This room's learned coil settle for passive learning, once runs have taught it."""
+        return None if self.house is None else self.house.delivery.settle_s(zid)
+
     def passive_trusted(self, zid: str, mode: str, *, half_band_k: float, now: float) -> bool:
         """The zone's all-off forecast has passed the scorer's skill gate."""
         gate = planning.passive_gate(self.scorer, zid, mode, half_band_k=half_band_k, now_ts=now)

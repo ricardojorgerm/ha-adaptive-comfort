@@ -98,6 +98,9 @@ Minimums: Python 3.13 (`pyproject.toml`), Home Assistant 2025.4.0 (`hacs.json`).
   isolated high half hour. The other 47 slots survive. On downgrade, the old reader
   accepts the signed slots and leaves withheld slots empty. Saving in the old version
   drops the quarantine history and pending rises.
+  `store_da07833.json` holds a passive fit before the settling-sample bias check. It
+  restores with an empty check. The old reader ignores `settling_check`, so a downgrade
+  only loses that check, which then needs 12 new settled and 12 new settling samples.
 - Before a change to any persisted format ships, add the outgoing release's fixture plus a migration and downgrade test. Never build fixtures from field exports.
 - Physics and planning tests use synthetic trajectories (`core/simulator.py`, `tests/thermal_fixtures.py`, `tests/planning_oracle.py`).
 

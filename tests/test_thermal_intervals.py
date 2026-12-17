@@ -6,7 +6,7 @@ from dataclasses import replace
 
 import pytest
 
-from custom_components.adaptive_comfort.core.tail_decay import MIN_DWELL_S
+from custom_components.adaptive_comfort.core.tail_decay import MIN_DWELL_S, RESIDUAL_MAX_SD_K_H
 from custom_components.adaptive_comfort.core.thermal_intervals import (
     DELIVERY_LAG_S,
     INTERVAL_S,
@@ -424,12 +424,17 @@ def test_a_dropout_or_segment_change_ends_the_measured_record(override, outcome)
     assert not any(o.kind is IntervalKind.PASSIVE for o in later)
 
 
-def test_the_record_stops_growing_after_success_on_a_long_quiet_period():
+def test_the_record_keeps_listening_after_success_on_a_long_quiet_period():
     ticks = winter_cycles(1)
     last = ticks[-1]
-    ticks += [
-        replace(last, ts=last.ts + 60.0 * k, temp_observed_ts=last.ts + 60.0 * k)
-        for k in range(1, 180)
+    ticks += [  # the room keeps drifting at -0.5 K/h
+        replace(
+            last,
+            ts=last.ts + 60.0 * k,
+            temp_observed_ts=last.ts + 60.0 * k,
+            t_in=round((last.t_in - 0.5 * k / 60.0) / FINE_STEP_K) * FINE_STEP_K,
+        )
+        for k in range(1, 120)  # inside MAX_RECORD_S
     ]
     builder = ZoneIntervalBuilder()
     run(builder, ticks[:30])
@@ -437,5 +442,82 @@ def test_the_record_stops_growing_after_success_on_a_long_quiet_period():
     assert settled is not None and settled.settled_ts is not None
     reports = settled.reports
     run(builder, ticks[30:])
-    assert builder.tail is settled and settled.reports == reports
+    # Still listening for a slow tail, without one the settle stands.
+    assert builder.tail is settled and settled.reports > reports
+    assert settled.withdrawn == 0
     assert builder.diagnostics()["tail_decay"]["reason"] == "decayed"
+
+
+def settling_samples(builder, ticks):
+    return [s for r in run(builder, ticks) for s in r.settling]
+
+
+def test_settling_intervals_learn_the_drift_under_the_residual():
+    """Switching off is a step: the drift under the fitted residual is passive evidence."""
+    builder = ZoneIntervalBuilder()
+    samples = settling_samples(builder, winter_cycles(6))
+    passive = builder.counts.get("passive", 0)
+    assert len(samples) >= 3 * passive >= 12
+    drift = [s.interval.rate_k_per_h - s.residual.rate_k_per_h for s in samples]
+    assert abs(sum(drift) / len(drift) + 0.5) < 0.05  # truth: -0.5 K/h
+    assert all(s.residual.variance <= RESIDUAL_MAX_SD_K_H**2 for s in samples)
+    # Released oldest first, never overlapping the settled intervals that follow.
+    ends = [s.interval.end_ts for s in samples]
+    assert ends == sorted(ends)
+
+
+def test_a_sibling_run_also_leaves_settling_evidence():
+    assert len(settling_samples(ZoneIntervalBuilder(), winter_cycles(6, own=False))) >= 12
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        {"own": False, "compression": None},  # unknown plant: no quiet start to time
+        {"temp_observed_ts": None},  # re-polled values are not reports
+        {"temp_source": "heads"},  # head internals sit on the coil
+    ],
+)
+def test_without_a_residual_record_settling_is_never_learned(case):
+    assert not settling_samples(ZoneIntervalBuilder(), winter_cycles(6, **case))
+
+
+def fabric_quiet_period(seed: int, *, slow_k: float, minutes: int = 150):
+    """A 10 min heat run, then coil (0.6 K, 5 min) and fabric (slow_k, 40 min) decays.
+
+    The room's true passive drift underneath is -0.3 K/h.
+    """
+    rng = random.Random(seed)
+    ticks = [
+        with_activity(
+            tick(TS0 + 60.0 * m, 21.0, temp_observed_ts=TS0 + 60.0 * m), ZoneActivity.HEAT
+        )
+        for m in range(10)
+    ]
+    ticks = [replace(t, plant_quiet=False, compression_active=True) for t in ticks]
+    for m in range(1, minutes + 1):
+        t, ts = 60.0 * m, TS0 + 600.0 + 60.0 * m
+        true = 21.0 - 0.3 * t / 3600.0 - 0.6 * (1 - math.exp(-t / 300.0))
+        true -= slow_k * (1 - math.exp(-t / 2400.0))
+        value = round((true + rng.gauss(0.0, 0.002)) / FINE_STEP_K) * FINE_STEP_K
+        ticks.append(tick(ts, value, temp_observed_ts=ts, compression_active=False))
+    end = TS0 + 600.0 + 60.0 * (minutes + 1)
+    ticks.append(replace(ticks[-1], ts=end, plant_quiet=False, compression_active=True))
+    return ticks
+
+
+@pytest.mark.parametrize("slow_k", [0.0, 0.5])
+def test_a_fabric_tail_is_corrected_out_of_the_whole_quiet_period(slow_k):
+    """Fabric that first looks like drift: every quiet interval waits for its correction."""
+    drift = []
+    for seed in range(4):
+        builder = ZoneIntervalBuilder()
+        for result in run(builder, fabric_quiet_period(seed, slow_k=slow_k)):
+            assert (
+                result.closed is None
+                or result.closed.kind is not IntervalKind.PASSIVE
+                or (result.closed.held)
+            )
+            drift += [s.interval.rate_k_per_h - s.residual.rate_k_per_h for s in result.settling]
+    assert len(drift) >= 4 * 20
+    assert abs(sum(drift) / len(drift) + 0.3) < 0.06
