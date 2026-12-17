@@ -185,6 +185,7 @@ class ThermalTick:
     sibling: SiblingReading | None = None
     compression_active: bool | None = None
     phase_held: bool = False  # established phase through meter skew, no electrical energy
+    unverified_zones: tuple[str, ...] = ()  # heads unavailable or contradictory this tick
 
 
 @dataclass(frozen=True, slots=True)
@@ -281,6 +282,7 @@ class TickResult:
     passive_observable: bool  # the plant is quiet and settled at this tick
     closed: IntervalOutcome | None = None
     discarded: str | None = None  # why an open interval was dropped
+    input_problem: str | None = None  # also reported when no interval could start
 
 
 @dataclass
@@ -477,7 +479,7 @@ class ZoneIntervalBuilder:
             bump(self.counts, f"discarded:{discarded}")
         if self.tail is not None:
             self.tail.evaluate(tick.ts)
-        return TickResult(elapsed_s / 3600.0, self._settled(tick.ts), closed, discarded)
+        return TickResult(elapsed_s / 3600.0, self._settled(tick.ts), closed, discarded, problem)
 
     def _reset(self) -> None:
         self._end_tail("reset")

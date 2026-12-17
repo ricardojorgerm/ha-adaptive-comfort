@@ -89,6 +89,7 @@ Add bathrooms and hallways as unconditioned rooms. Optional temperature sensors 
 | Equipment assessment | Current assessment, affected rooms and supporting evidence |
 | Equipment alert | Binary problem sensor for notification automations |
 | Predictive readiness | Forecast evidence, enabled capabilities and blockers by zone |
+| Learning needs attention | Problem sensor: a room's learning has been blocked for a while by something you can fix (see its attributes) |
 | Daily comfort score | Percentage of observed zone-minutes inside the comfort band today |
 | Timer advice | Findings about minimum run and restart times |
 | Predictive control | Automatic or Shadow only |
@@ -97,13 +98,19 @@ Add bathrooms and hallways as unconditioned rooms. Optional temperature sensors 
 
 ### Zone devices
 
-Corrected temperature, predicted +60 min, k, ACH, UA, COP, sensible/latent power, drift offset, fit confidence, want/control_state (with park/track attributes), head internal temp, park margin/extraction/classification, conditioning/shed/window-suggestion/occupied binary sensors, comfort offset, zone enabled.
+Corrected temperature, predicted +60 min, k, ACH, UA, COP, sensible/latent power, drift offset, fit confidence, learning status, learning progress, want/control_state (with park/track attributes), head internal temp, park margin/extraction/classification, conditioning/shed/window-suggestion/occupied binary sensors, comfort offset, zone enabled.
 
 ### Learning between AC runs
 
 The integration waits until every head is off and the power meter confirms the compressor has stopped. Each room can then qualify for learning independently. After at least 15 quiet minutes and 12 fresh reports from an external room sensor, it checks how much the previous run could still be changing the temperature. A room can start contributing complete five-minute intervals before the usual 45 minutes have passed. A slow or uncertain response can still require the full wait.
 
 In the diagnostics download, check each room's `thermal_intervals.tail_decay` for the report count and reason. A `decayed` result means the room qualified early. The restart timer stays unchanged. Sensible power and COP still need a reliable estimate of how the room behaves with the AC off.
+
+### Learning status
+
+Fit confidence stays at 0 % until a fit has been checked against later data, which can take days. Each zone's **Learning status** says what is happening now: waiting for the AC or another room to stop, settling after a run, collecting, validating, learned, or blocked by an input such as a stale room sensor, an unavailable meter or a head that does not report. **Learning progress** rises with every accepted five-minute interval, before confidence does. Its attributes show the intervals in the current block, the validation blocks completed and the most recent rejection.
+
+Short disturbances are normal and do not raise an alert. **Learning needs attention** turns on only when an input fault lasts 15 minutes, a room sensor repeats the same report, intervals or fits are rejected three times in a row, or an unvalidated room has had no usable quiet period for 24 hours. Its attributes name the affected zones and the cause.
 
 ### Inter-room exchange
 
@@ -146,7 +153,7 @@ Choose **Predictive control** under **Configuration** on the **Adaptive Comfort 
 
 On upgrade, **Efficiency timing** becomes **Automatic**. **Shadow only** stays selected. The old partial permissions become **Shadow only** so an upgrade cannot grant additional control. Select **Automatic** once to let the system manage capabilities from then on. Home Assistant automations that set this option should use `automatic` or `shadow`.
 
-**Predictive readiness** reflects the current heating or cooling direction. Learning means no capability has enough evidence yet. Partially ready means some have qualified. Ready means every evaluated zone qualifies for all four capabilities. Evaluation paused means there is no current plan to review. Check each zone's `ready`, `missing` and `enabled` attributes and the house `withheld` reasons. The existing `approval_limit` attribute reports the selected mode. Shadow can show Ready with no enabled capabilities. See [validation and rollback](docs/VALIDATION.md#rollback).
+**Predictive readiness** reflects the current heating or cooling direction. Not ready yet means no capability has enough evidence yet. Partially ready means some have qualified. Ready means every evaluated zone qualifies for all four capabilities. Evaluation paused means there is no current plan to review. Check each zone's `ready`, `missing` and `enabled` attributes and the house `withheld` reasons. The existing `approval_limit` attribute reports the selected mode. Shadow can show Ready with no enabled capabilities. See [validation and rollback](docs/VALIDATION.md#rollback).
 
 ### Daily comfort score
 

@@ -1,0 +1,224 @@
+"""Read-only explanation of passive learning for users.
+
+Fit confidence stays at 0 % until a fit has been validated on held-out data,
+which can take days. This module says what the learner is doing meanwhile,
+how far it has got, and whether something needs the owner's attention. It
+never feeds control, learning or forecast skill.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from enum import StrEnum
+
+from .passive_fit import BLOCK_SAMPLES, RELIABILITY_MIN_BLOCKS, PassiveFit, PassiveUpdate
+from .power import ElectricalEvidence, EvidenceIssue
+from .thermal_intervals import MAX_TICK_GAP_S, ThermalTick, TickResult, ZoneActivity
+
+# A broken input must persist this long before it asks for attention.
+FAULT_DWELL_S = 15 * 60
+# With no accepted quiet interval for this long, the house may never go quiet.
+NO_PROGRESS_S = 24 * 3600
+# Consecutive failures before the owner is told.
+REPEATED_FAILURES = 3
+
+
+class LearningState(StrEnum):
+    """What passive learning is doing this sample, most actionable first."""
+
+    ROOM_SENSOR = "room_sensor"  # room temperature missing, stale or stuck
+    OUTDOOR_SENSOR = "outdoor_sensor"
+    HEAD_REPORT = "head_report"  # a head is unavailable or contradicts itself
+    GRID_METER = "grid_meter"
+    BATTERY_METER = "battery_meter"
+    LOAD_METER = "load_meter"
+    POWER_BALANCE = "power_balance"  # the meters disagree with each other
+    POWER_SETTLING = "power_settling"  # waiting for a clean compressor reading
+    BASELINE = "baseline"  # still learning the house load with the AC off
+    AC_RUNNING = "ac_running"
+    OTHER_ROOM_RUNNING = "other_room_running"  # inter-room exchange still recorded
+    SETTLING = "settling"  # residual heat or cold from the last run
+    COLLECTING = "collecting"
+    VALIDATING = "validating"
+    LEARNED = "learned"
+    POOR_FIT = "poor_fit"  # validated, but no better than "no change"
+    REJECTED = "rejected"
+
+
+class Attention(StrEnum):
+    """A persistent condition the owner can act on."""
+
+    INPUT = "input"  # see ``fault`` for which one
+    STUCK_ROOM_SENSOR = "stuck_room_sensor"
+    INTERVALS_REJECTED = "intervals_rejected"
+    FITS_REJECTED = "fits_rejected"
+    NO_QUIET_PERIODS = "no_quiet_periods"
+
+
+INPUT_FAULTS = frozenset(
+    {
+        LearningState.ROOM_SENSOR,
+        LearningState.OUTDOOR_SENSOR,
+        LearningState.HEAD_REPORT,
+        LearningState.GRID_METER,
+        LearningState.BATTERY_METER,
+        LearningState.LOAD_METER,
+        LearningState.POWER_BALANCE,
+        LearningState.POWER_SETTLING,
+    }
+)
+
+_METER_FAULTS = (
+    (frozenset({EvidenceIssue.NO_GRID, EvidenceIssue.GRID_STALE}), LearningState.GRID_METER),
+    (frozenset({EvidenceIssue.BATTERY_UNAVAILABLE}), LearningState.BATTERY_METER),
+    (frozenset({EvidenceIssue.KNOWN_LOAD_UNAVAILABLE}), LearningState.LOAD_METER),
+    (frozenset({EvidenceIssue.ACCOUNTING_STEP}), LearningState.POWER_SETTLING),
+    (frozenset({EvidenceIssue.BASELINE_UNLEARNED}), LearningState.BASELINE),
+)
+
+REPEATED_REPORT = "temp_report_repeated"
+
+
+def power_state(evidence: ElectricalEvidence) -> LearningState:
+    """Name the root electrical cause: a missing meter before its symptoms."""
+    issues = frozenset(evidence.issues)
+    for causes, state in _METER_FAULTS:
+        if issues & causes:
+            return state
+    return LearningState.POWER_BALANCE if issues else LearningState.POWER_SETTLING
+
+
+def learning_state(
+    tick: ThermalTick,
+    result: TickResult,
+    evidence: ElectricalEvidence,
+    fit: PassiveFit,
+    rejection: str | None,
+) -> LearningState:
+    if result.input_problem == "ambient_untrusted":
+        return LearningState.OUTDOOR_SENSOR
+    if result.input_problem or rejection == REPEATED_REPORT:
+        return LearningState.ROOM_SENSOR
+    if tick.unverified_zones:
+        return LearningState.HEAD_REPORT
+    if tick.activity is not ZoneActivity.OFF:
+        return LearningState.AC_RUNNING
+    if not tick.sole_active:
+        return LearningState.OTHER_ROOM_RUNNING
+    if tick.compression_active is None:
+        return power_state(evidence)
+    if not result.passive_observable:
+        return LearningState.SETTLING
+    if rejection:
+        return LearningState.REJECTED
+    if not fit.samples and fit.candidate is None:
+        return LearningState.COLLECTING
+    if fit.reliability.blocks < RELIABILITY_MIN_BLOCKS:
+        return LearningState.VALIDATING
+    _, withheld = fit.reliability.assess()
+    return LearningState.POOR_FIT if withheld else LearningState.LEARNED
+
+
+@dataclass
+class LearningMonitor:
+    """Per-zone status for this session. Progress itself is read from the persisted fit."""
+
+    state: LearningState | None = None
+    since: float | None = None
+    fault: LearningState | None = None
+    fault_since: float | None = None
+    started: float | None = None
+    last_tick: float | None = None
+    last_result: str | None = None
+    last_rejection: str | None = None
+    rejected_at: float | None = None
+    repeated_reports: int = 0
+    failed_intervals: int = 0
+    failed_blocks: int = 0
+    attention: Attention | None = None
+
+    def observe(
+        self,
+        tick: ThermalTick,
+        result: TickResult,
+        evidence: ElectricalEvidence,
+        fit: PassiveFit,
+        update: PassiveUpdate | None,
+    ) -> None:
+        now = tick.ts
+        if self.last_tick is None or not 0.0 <= now - self.last_tick <= MAX_TICK_GAP_S:
+            self._restart(now)
+        self.last_tick = now
+        rejection = self._record(result, update)
+        if rejection and rejection != self.last_rejection:
+            self.last_rejection, self.rejected_at = rejection, now
+        state = learning_state(tick, result, evidence, fit, rejection)
+        if state != self.state:
+            self.state, self.since = state, now
+        if state not in INPUT_FAULTS:
+            self.fault = self.fault_since = None
+        elif state != self.fault:
+            self.fault, self.fault_since = state, now
+        self.attention = self._attention(now, fit)
+
+    def _restart(self, now: float) -> None:
+        """A gap breaks continuity: counts and dwell clocks start again."""
+        self.started = now
+        self.fault = self.fault_since = None
+        self.repeated_reports = self.failed_intervals = self.failed_blocks = 0
+
+    def _record(self, result: TickResult, update: PassiveUpdate | None) -> str | None:
+        """Update the failure counters; return this sample's rejection, if any."""
+        rejection = result.input_problem
+        closed = result.closed
+        if closed is not None:
+            self.last_result = closed.reason or closed.kind.value
+            repeated = closed.reason == REPEATED_REPORT
+            self.repeated_reports = self.repeated_reports + 1 if repeated else 0
+            rejection = closed.reason if repeated else rejection
+        elif result.discarded:
+            self.last_result = result.discarded
+        if update is None:
+            return rejection
+        self.failed_intervals = 0 if update.accepted else self.failed_intervals + 1
+        if update.block_closed:
+            self.failed_blocks = self.failed_blocks + 1 if update.fit_rejection else 0
+        rejection = update.reason or update.fit_rejection
+        self.last_result = rejection or "accepted"
+        return rejection
+
+    def _attention(self, now: float, fit: PassiveFit) -> Attention | None:
+        if self.fault_since is not None and now - self.fault_since >= FAULT_DWELL_S:
+            return Attention.INPUT
+        if self.repeated_reports >= REPEATED_FAILURES:
+            return Attention.STUCK_ROOM_SENSOR
+        if self.failed_intervals >= REPEATED_FAILURES:
+            return Attention.INTERVALS_REJECTED
+        if self.failed_blocks >= REPEATED_FAILURES:
+            return Attention.FITS_REJECTED
+        validated = fit.reliability.assess()[1] is None
+        last_progress = fit.last_accepted_ts or self.started
+        if not validated and last_progress is not None and now - last_progress >= NO_PROGRESS_S:
+            return Attention.NO_QUIET_PERIODS
+        return None
+
+    def report(self, fit: PassiveFit) -> dict:
+        _, withheld = fit.reliability.assess()
+        quarantine = fit.quarantine
+        return {
+            "since": self.since,
+            "attention": self.attention,
+            "fault": self.fault if self.attention is Attention.INPUT else None,
+            "progress_pct": round(fit.validation_progress * 100.0, 1),
+            "intervals_in_block": fit.pending.stats.count,
+            "intervals_per_block": BLOCK_SAMPLES,
+            "learned_intervals": fit.samples,
+            "validation_blocks": fit.reliability.blocks,
+            "required_validation_blocks": RELIABILITY_MIN_BLOCKS,
+            "confidence_withheld": withheld.value if withheld else None,
+            "last_accepted": fit.last_accepted_ts,
+            "last_result": self.last_result,
+            "last_rejection": self.last_rejection,
+            "last_rejection_at": self.rejected_at,
+            "previous_fit_quarantined": quarantine.reason if quarantine else None,
+        }

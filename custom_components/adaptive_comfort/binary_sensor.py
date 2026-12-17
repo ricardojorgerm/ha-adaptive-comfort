@@ -28,6 +28,7 @@ async def async_setup_entry(
         [
             SheddingActiveSensor(runtime),
             EquipmentAlertSensor(runtime),
+            LearningAttentionSensor(runtime),
             WindowSuggestionSensor(runtime),
             HouseOccupiedSensor(runtime),
         ]
@@ -76,6 +77,28 @@ class EquipmentAlertSensor(AdaptiveComfortEntity, BinarySensorEntity):
     @property
     def is_on(self) -> bool | None:
         return self.runtime.advisory.assessment.status(time.time()).alert_active
+
+
+class LearningAttentionSensor(AdaptiveComfortEntity, BinarySensorEntity):
+    """On while a persistent problem keeps any room's model from learning."""
+
+    _attr_translation_key = "learning_attention"
+    _attr_device_class = BinarySensorDeviceClass.PROBLEM
+
+    def __init__(self, runtime: AdaptiveComfortRuntime) -> None:
+        super().__init__(runtime, "learning_attention")
+
+    @property
+    def is_on(self) -> bool:
+        return any(z.learning.attention for z in self.runtime.zones.values())
+
+    @property
+    def extra_state_attributes(self) -> dict:
+        return {
+            z.config.name: {"attention": z.learning.attention, "fault": z.learning.fault}
+            for z in self.runtime.zones.values()
+            if z.learning.attention
+        }
 
 
 class HouseOccupiedSensor(AdaptiveComfortEntity, BinarySensorEntity):

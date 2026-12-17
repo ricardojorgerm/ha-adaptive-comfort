@@ -241,7 +241,7 @@
         "name": "Predictive readiness",
         "state": {
           "paused": "Evaluation paused",
-          "learning": "Learning",
+          "learning": "Not ready yet",
           "partial": "Partially ready",
           "ready": "Ready"
         }
@@ -283,6 +283,29 @@
       "latent_power": { "name": "Latent power" },
       "drift_offset": { "name": "Sensor drift offset" },
       "zone_confidence": { "name": "Fit confidence" },
+      "learning_status": {
+        "name": "Learning status",
+        "state": {
+          "room_sensor": "Room sensor problem",
+          "outdoor_sensor": "Outdoor temperature untrusted",
+          "head_report": "AC head not reporting",
+          "grid_meter": "Grid meter problem",
+          "battery_meter": "Battery meter problem",
+          "load_meter": "Known-load meter problem",
+          "power_balance": "Power readings inconsistent",
+          "power_settling": "Waiting for clean power reading",
+          "baseline": "Learning house base load",
+          "ac_running": "Waiting: AC running",
+          "other_room_running": "Waiting: another room's AC running",
+          "settling": "Waiting for residual heat to fade",
+          "collecting": "Collecting quiet data",
+          "validating": "Validating fit",
+          "learned": "Learned",
+          "poor_fit": "Fit not better than baseline",
+          "rejected": "Data rejected"
+        }
+      },
+      "learning_progress": { "name": "Learning progress" },
       "allocated_power": { "name": "Allocated AC power" },
       "head_internal_temp": { "name": "Head internal temperature" },
       "zone_want": {
@@ -319,6 +342,7 @@
     },
     "binary_sensor": {
       "equipment_alert": { "name": "Equipment alert" },
+      "learning_attention": { "name": "Learning needs attention" },
       "shedding_active": { "name": "Shedding active" },
       "house_occupied": { "name": "House occupied" },
       "conditioning_active": { "name": "Conditioning" },

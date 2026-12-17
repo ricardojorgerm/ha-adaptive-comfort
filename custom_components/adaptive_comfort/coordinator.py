@@ -87,6 +87,7 @@ from .core.drift import (
 )
 from .core.exchange import ExchangeHistory, SiblingReading
 from .core.head_depth import release_hold
+from .core.learning import LearningMonitor
 from .core.mixing import STALE_S, MixingEstimate, derive_mixing
 from .core.planning import Stage
 from .core.power import BaselineModel, DrawEstimator, EnergyMerge
@@ -180,6 +181,8 @@ class ZoneRuntime:
         self.all_off_since: float | None = None
         # Qualifies each tick's synchronized inputs into passive / delivery intervals.
         self.intervals = ZoneIntervalBuilder()
+        # Explains passive learning to the owner; never feeds learning or control.
+        self.learning = LearningMonitor()
         self.mixing: MixingEstimate | None = None
         self.mixing_key: tuple | None = None
         # Sign-checked delivery of the last usable interval (sensed room, prior-scaled).
@@ -1595,13 +1598,22 @@ class AdaptiveComfortRuntime:
             zone.delivery = None
             zone.sensible_w = zone.latent_w = 0.0
             zone.sensible_ts = None
-        if result.closed is None:
-            return
-        estimate = zone.mixing
-        prior = estimate.k_mix_h if estimate and estimate.supplies_prior(now_ts) else None
-        observation = zone.model.observe(
-            result.closed, n_rooms=zone.config.n_rooms, mixing_prior=prior
+        observation = None
+        if result.closed is not None:
+            estimate = zone.mixing
+            prior = estimate.k_mix_h if estimate and estimate.supplies_prior(now_ts) else None
+            observation = zone.model.observe(
+                result.closed, n_rooms=zone.config.n_rooms, mixing_prior=prior
+            )
+        zone.learning.observe(
+            tick,
+            result,
+            self.electrical_at(now_ts),
+            zone.model.fits[tick.door_open],
+            observation.passive if observation else None,
         )
+        if observation is None:
+            return
         delivery = observation.delivery
         if delivery is None:
             if tick.activity is ZoneActivity.OFF:
@@ -1639,6 +1651,11 @@ class AdaptiveComfortRuntime:
             key: zone_activity(z.heads, at_ts=now_ts, max_age_s=source.POLICY_HEAD.max_stale_s)
             for key, z in self.zones.items()
         }
+        unverified = tuple(
+            key
+            for key, a in activities.items()
+            if a in (ZoneActivity.UNKNOWN, ZoneActivity.CONFLICT)
+        )
         activity = activities.pop(zid)
         non_off = {k: a for k, a in activities.items() if a is not ZoneActivity.OFF}
         sole_active = not non_off
@@ -1688,6 +1705,7 @@ class AdaptiveComfortRuntime:
             w_out=self._outdoor_humidity_ratio(),
             p_ac_w=evidence.p_ac_w,
             phase_held=evidence.phase_held,
+            unverified_zones=unverified,
             sibling=self._sibling_reading(zone, non_off, evidence)
             if activity is ZoneActivity.OFF
             else None,

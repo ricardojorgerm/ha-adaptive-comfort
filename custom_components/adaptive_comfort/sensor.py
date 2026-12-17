@@ -28,6 +28,7 @@ from .advisory import ADVICE_STATES
 from .const import DOMAIN
 from .coordinator import AdaptiveComfortRuntime, ZoneRuntime
 from .core.assessment_types import AssessmentState
+from .core.learning import LearningState
 from .entity import AdaptiveComfortEntity, AdaptiveComfortZoneEntity
 
 
@@ -488,6 +489,23 @@ ZONE_SENSORS: tuple[ZoneSensorDescription, ...] = (
         state_class=SensorStateClass.MEASUREMENT,
         entity_category=EntityCategory.DIAGNOSTIC,
         value_fn=lambda z, r: _round(z.model.confidence(z.door_open) * 100.0, 0),
+    ),
+    ZoneSensorDescription(
+        key="learning_status",
+        translation_key="learning_status",
+        device_class=SensorDeviceClass.ENUM,
+        options=list(LearningState),
+        entity_category=EntityCategory.DIAGNOSTIC,
+        value_fn=lambda z, r: z.learning.state,
+        attr_fn=lambda z, r: z.learning.report(z.model.fits[z.door_open]),
+    ),
+    ZoneSensorDescription(
+        key="learning_progress",
+        translation_key="learning_progress",
+        native_unit_of_measurement=PERCENTAGE,
+        state_class=SensorStateClass.MEASUREMENT,
+        entity_category=EntityCategory.DIAGNOSTIC,
+        value_fn=lambda z, r: _round(z.model.fits[z.door_open].validation_progress * 100.0, 1),
     ),
     ZoneSensorDescription(
         key="allocated_power",

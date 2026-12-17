@@ -494,6 +494,7 @@ class PassiveUpdate:
     innovation_k_per_h: float | None = None  # against the committed parameters
     weight: float = 0.0  # robust (Huber) weight the sample entered with
     block_closed: bool = False
+    fit_rejection: str | None = None  # an admitted interval can still end a failed check
 
 
 class PassiveFit:
@@ -530,6 +531,22 @@ class PassiveFit:
     @property
     def samples(self) -> int:
         return self.committed.stats.count
+
+    @property
+    def last_accepted_ts(self) -> float | None:
+        return self._last_end_ts
+
+    @property
+    def validation_progress(self) -> float:
+        """Fraction of the evidence needed to make the first reliability assessment.
+
+        The first block must produce a candidate. Subsequent blocks only
+        count when the learner actually scores a committed fit. Completion
+        says nothing about the result of the assessment.
+        """
+        initial = int(self.candidate is not None or self.samples > 0)
+        blocks = initial + self.reliability.blocks + self.pending.stats.count / BLOCK_SAMPLES
+        return min(1.0, blocks / (1 + RELIABILITY_MIN_BLOCKS))
 
     @property
     def theta(self) -> tuple[float, ...]:
@@ -624,9 +641,12 @@ class PassiveFit:
         self.pending.envelope = self.pending.envelope.including(phi)
         self.pending.support = self.pending.support.observed(interval, new_episode)
         closed = self.pending.stats.count >= BLOCK_SAMPLES
+        rejection = None
         if closed:
+            before = self.rejections.copy()
             self._close_block(finite_float(mixing_prior, K_MIX_MIN, K_MIX_MAX))
-        return PassiveUpdate(True, None, e, w, closed)
+            rejection = next((k for k, n in self.rejections.items() if n > before.get(k, 0)), None)
+        return PassiveUpdate(True, None, e, w, closed, rejection)
 
     def _candidate(
         self, block: _Block, solve_var: float, mixing_prior: float | None = None

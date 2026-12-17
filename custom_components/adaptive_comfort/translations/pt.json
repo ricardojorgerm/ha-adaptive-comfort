@@ -241,7 +241,7 @@
         "name": "Prontidão do controlo preditivo",
         "state": {
           "paused": "Avaliação em pausa",
-          "learning": "Em aprendizagem",
+          "learning": "Ainda não pronto",
           "partial": "Parcialmente pronto",
           "ready": "Pronto"
         }
@@ -283,6 +283,29 @@
       "latent_power": { "name": "Potência latente" },
       "drift_offset": { "name": "Desvio do sensor" },
       "zone_confidence": { "name": "Confiança do ajuste" },
+      "learning_status": {
+        "name": "Estado da aprendizagem",
+        "state": {
+          "room_sensor": "Problema no sensor da divisão",
+          "outdoor_sensor": "Temperatura exterior não fiável",
+          "head_report": "Unidade de AC sem resposta",
+          "grid_meter": "Problema no contador da rede",
+          "battery_meter": "Problema no contador da bateria",
+          "load_meter": "Problema num contador de carga",
+          "power_balance": "Leituras de potência inconsistentes",
+          "power_settling": "À espera de leitura de potência estável",
+          "baseline": "A aprender o consumo base da casa",
+          "ac_running": "À espera: AC ligado",
+          "other_room_running": "À espera: AC de outra divisão ligado",
+          "settling": "À espera que o calor residual dissipe",
+          "collecting": "A recolher dados em repouso",
+          "validating": "A validar o modelo",
+          "learned": "Aprendido",
+          "poor_fit": "Modelo não melhor que a referência",
+          "rejected": "Dados rejeitados"
+        }
+      },
+      "learning_progress": { "name": "Progresso da aprendizagem" },
       "allocated_power": { "name": "Potência AC atribuída" },
       "head_internal_temp": { "name": "Temperatura interna da cabeça" },
       "zone_want": {
@@ -319,6 +342,7 @@
     },
     "binary_sensor": {
       "equipment_alert": { "name": "Alerta do equipamento" },
+      "learning_attention": { "name": "Aprendizagem precisa de atenção" },
       "shedding_active": { "name": "Limitação de potência ativa" },
       "house_occupied": { "name": "Casa ocupada" },
       "conditioning_active": { "name": "Climatização" },

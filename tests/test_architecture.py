@@ -21,6 +21,7 @@ LAYERS = {
         "delivery",
         "drift",
         "exchange",
+        "learning",
         "linalg",
         "mixing",
         "model",

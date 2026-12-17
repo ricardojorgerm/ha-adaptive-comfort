@@ -50,6 +50,7 @@ and test both disruption and recovery.
 | `core/stats.py` | Bounded, exponentially forgotten sufficient statistics. |
 | `core/thermal.py` | Per-zone `ThermalModel`: a `PassiveFit` per door regime, `free_float_rate`, `sensible_power_w`, `q_transient`, solar/rain `q_eff`, `outdoor_airflow_m3h`, prior `c_eff_wh_per_k`, delivery evidence, zone COP. Learns only via `observe`. |
 | `core/passive_fit.py` | Passive 1R1C parameters: regularized fit, held-out promotion, validation, quarantine; `confidence()` / `stage` = fit maturity. |
+| `core/learning.py` | Owner-facing `LearningMonitor`: why passive learning is waiting (`LearningState`), validation progress, and `Attention` only for persistent actionable faults (15 min input dwell, repeated rejections, 24 h without quiet periods). Read-only; never feeds control or learning. |
 | `core/thermal_intervals.py` | `ZoneIntervalBuilder` classifies ~5 min intervals as `PASSIVE`, `SIBLING`, `DELIVERY`, `TAIL` or `UNSUPPORTED`. |
 | `core/tail_decay.py` | Per-room residual decay and uncertainty after verified compressor shutdown. |
 | `core/exchange.py` | `ExchangeHistory` keeps up to 288 paired observations per off zone while one other zone conditions. |
