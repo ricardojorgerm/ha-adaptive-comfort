@@ -385,6 +385,7 @@
         "name": "Learning status",
         "state": {
           "room_sensor": "Room sensor problem",
+          "room_sensor_settling": "Waiting for steady room readings",
           "outdoor_sensor": "Outdoor temperature untrusted",
           "head_report": "AC head not reporting",
           "grid_meter": "Grid meter problem",

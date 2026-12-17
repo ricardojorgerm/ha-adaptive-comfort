@@ -175,3 +175,36 @@ def test_rejected_quiet_interval_is_reported_as_rejected():
     monitor.observe(tick(T0), QUIET, ElectricalEvidence(T0), fit, update)
     assert monitor.state is LearningState.REJECTED
     assert monitor.report(fit)["last_rejection"] == update.reason
+
+
+SETTLING = TickResult(60 / 3600, passive_observable=True, input_problem="temp_untrusted")
+
+
+def test_restart_warm_up_is_not_a_sensor_problem():
+    """After a restart the room sensor needs a few steady reports; that is not a fault."""
+    monitor, fit = LearningMonitor(), PassiveFit()
+    run(monitor, fit, 5, result=SETTLING, temp_trusted=False, temp_source="external")
+    assert monitor.state is LearningState.ROOM_SENSOR_SETTLING and monitor.attention is None
+    # A busy house is the more useful explanation meanwhile.
+    run(
+        monitor,
+        fit,
+        1,
+        start=T0 + 300.0,
+        result=SETTLING,
+        temp_source="external",
+        sole_active=False,
+    )
+    assert monitor.state is LearningState.OTHER_ROOM_RUNNING
+
+
+def test_sensor_that_never_settles_asks_for_attention():
+    monitor, fit = LearningMonitor(), PassiveFit()
+    run(monitor, fit, int(FAULT_DWELL_S / 60) + 1, result=SETTLING, temp_source="external")
+    assert monitor.attention is Attention.INPUT
+
+
+def test_untrusted_head_fallback_is_a_sensor_problem():
+    monitor, fit = LearningMonitor(), PassiveFit()
+    run(monitor, fit, 1, result=SETTLING, temp_source="heads", sole_active=False)
+    assert monitor.state is LearningState.ROOM_SENSOR

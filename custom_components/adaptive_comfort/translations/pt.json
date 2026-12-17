@@ -287,6 +287,7 @@
         "name": "Estado da aprendizagem",
         "state": {
           "room_sensor": "Problema no sensor da divisão",
+          "room_sensor_settling": "A aguardar leituras estáveis da divisão",
           "outdoor_sensor": "Temperatura exterior não fiável",
           "head_report": "Unidade de AC sem resposta",
           "grid_meter": "Problema no contador da rede",

@@ -11,6 +11,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from enum import StrEnum
 
+from .drift import TempSource
 from .passive_fit import BLOCK_SAMPLES, RELIABILITY_MIN_BLOCKS, PassiveFit, PassiveUpdate
 from .power import ElectricalEvidence, EvidenceIssue
 from .thermal_intervals import MAX_TICK_GAP_S, ThermalTick, TickResult, ZoneActivity
@@ -27,6 +28,9 @@ class LearningState(StrEnum):
     """What passive learning is doing this sample, most actionable first."""
 
     ROOM_SENSOR = "room_sensor"  # room temperature missing, stale or stuck
+    ROOM_SENSOR_SETTLING = (
+        "room_sensor_settling"  # reporting, not yet steady (e.g. after a restart)
+    )
     OUTDOOR_SENSOR = "outdoor_sensor"
     HEAD_REPORT = "head_report"  # a head is unavailable or contradicts itself
     GRID_METER = "grid_meter"
@@ -58,6 +62,7 @@ class Attention(StrEnum):
 INPUT_FAULTS = frozenset(
     {
         LearningState.ROOM_SENSOR,
+        LearningState.ROOM_SENSOR_SETTLING,
         LearningState.OUTDOOR_SENSOR,
         LearningState.HEAD_REPORT,
         LearningState.GRID_METER,
@@ -77,6 +82,8 @@ _METER_FAULTS = (
 )
 
 REPEATED_REPORT = "temp_report_repeated"
+# The room sensor reports, but has not yet given enough steady readings to train on.
+SETTLING_REPORT = "temp_untrusted"
 
 
 def power_state(evidence: ElectricalEvidence) -> LearningState:
@@ -95,9 +102,11 @@ def learning_state(
     fit: PassiveFit,
     rejection: str | None,
 ) -> LearningState:
-    if result.input_problem == "ambient_untrusted":
+    problem = result.input_problem
+    settling = problem == SETTLING_REPORT and tick.temp_source == TempSource.EXTERNAL
+    if problem == "ambient_untrusted":
         return LearningState.OUTDOOR_SENSOR
-    if result.input_problem or rejection == REPEATED_REPORT:
+    if (problem and not settling) or rejection == REPEATED_REPORT:
         return LearningState.ROOM_SENSOR
     if tick.unverified_zones:
         return LearningState.HEAD_REPORT
@@ -105,6 +114,9 @@ def learning_state(
         return LearningState.AC_RUNNING
     if not tick.sole_active:
         return LearningState.OTHER_ROOM_RUNNING
+    if settling:
+        # Normal warm-up; it only becomes a fault if it outlasts FAULT_DWELL_S.
+        return LearningState.ROOM_SENSOR_SETTLING
     if tick.compression_active is None:
         return power_state(evidence)
     if not result.passive_observable:
