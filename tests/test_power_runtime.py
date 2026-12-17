@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
@@ -35,6 +35,7 @@ from custom_components.adaptive_comfort.core.types import (
     Settings,
     ZoneConfig,
 )
+from tests.test_checkpoint import runtime as house_runtime
 
 NOW = 1_700_000_000.0
 HOUR = 14.0
@@ -69,10 +70,11 @@ def runtime(
     rt.controller_state = ControllerState()
     rt.zones = {z.config.zone_id: z for z in zones}
     rt.baseline = power.BaselineModel()
-    rt.baseline.update(HOUR, 300.0)
+    rt.baseline.slots[rt.baseline.slot_for(HOUR)] = 300.0
     rt.draws = power.DrawEstimator()
     rt.sources = source.SourceRegistry()
     rt.electrical = power.ElectricalTracker()
+    rt._tick_electrical = None
     rt.starts = power.StartCounter()
     rt.cop = cop.CopLedgers()
     rt.cop_window = cop.CopAccumulator()
@@ -298,3 +300,50 @@ def test_persisted_power_state_round_trips_and_legacy_cop_stays_audit_only():
         power.PowerSample(ts=NOW + 60, grid=grid, baseline_w=300.0, conditioning=True)
     )
     assert resumed.compressing is True
+
+
+@pytest.mark.parametrize(
+    "mode,action",
+    [("heat", "idle"), ("fan_only", "fan"), ("unavailable", None), ("off", "heating")],
+)
+async def test_baseline_requires_confirmed_off_and_repairs_only_from_fresh_grid_data(
+    hass, freezer, mode, action
+):
+    start = datetime(2026, 1, 1, 21, 0, tzinfo=UTC)
+    freezer.move_to(start)
+    rt = house_runtime(hass)
+    rt.entry.data[CONF_GRID_POWER] = GRID
+    rt.entry.data[CONF_KNOWN_LOADS] = [OVEN]
+    slots = [60.0] * 48
+    slots[42] = 914
+    rt.baseline = power.BaselineModel.from_dict({"schema": 2, "slots": slots})
+
+    def observe(minute, watts):
+        freezer.move_to(start + timedelta(minutes=minute))
+        now = datetime.now(UTC).timestamp()
+        if watts is not None:
+            hass.states.async_set(GRID, str(watts), {"unit_of_measurement": "W"})
+        rt._sample_head_states(now)
+        rt._sample_power(now, 21 + minute / 60)
+        rt._learn_baseline(now, 21 + minute / 60)
+
+    hass.states.async_set("climate.head", mode, {"hvac_action": action})
+    hass.states.async_set(OVEN, "0", {"unit_of_measurement": "W"})
+    for minute in range(13):
+        observe(minute, 899)
+    assert rt._all_off_since is None
+    assert rt.zones["room"].all_off_since is None
+    assert rt.p_ac == 839 and rt.electrical.latest.p_ac_w is None
+    hass.states.async_set("climate.head", "off", {"hvac_action": "off"})
+    for minute in range(13, 23):
+        observe(minute, 200)
+    hass.states.async_set(OVEN, "900", {"unit_of_measurement": "W"})
+    observe(23, 1500)  # mismatched reports, still quarantined
+    observe(24, 961)
+    observe(25, None)  # repeated grid report
+    observe(26, 962)
+    assert rt.baseline.value(21, fallback=False) is None
+    observe(27, 963)
+    assert rt.baseline.value(21, fallback=False) == 62
+    observe(28, 962)
+    assert rt.electrical.latest.p_ac_w == 0

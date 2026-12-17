@@ -34,7 +34,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import StrEnum
 from typing import Protocol
 
@@ -184,6 +184,7 @@ class ThermalTick:
     temp_observed_ts: float | None = None  # actual room report, when given by the adapter
     sibling: SiblingReading | None = None
     compression_active: bool | None = None
+    phase_held: bool = False  # established phase through meter skew, no electrical energy
 
 
 @dataclass(frozen=True, slots=True)
@@ -313,7 +314,7 @@ def _tick_problem(tick: ThermalTick) -> str | None:
 def _known_activity(tick: ThermalTick) -> bool:
     """Real plant activity, never an unknown or unqualified plant."""
     own = tick.activity not in (ZoneActivity.OFF, ZoneActivity.UNKNOWN)
-    return own or tick.compression_active is True
+    return own or (tick.compression_active is True and not tick.phase_held)
 
 
 def _segment_key(tick: ThermalTick) -> tuple:
@@ -432,6 +433,30 @@ class ZoneIntervalBuilder:
         if elapsed_s > MAX_TICK_GAP_S:
             discarded = "gap" if self._ticks else None
             self._reset()
+        if tick.phase_held:
+            # Keep genuine temperature reports. A held phase cannot start a
+            # quiet clock or supply the first evidence of a sibling run.
+            previous = self._ticks[-1].sibling if self._ticks else None
+            peer = tick.sibling
+            if (
+                previous is None
+                or peer is None
+                or previous.zone_id != peer.zone_id
+                or previous.direction != peer.direction
+                or tick.compression_active is not True
+            ):
+                peer = None
+            tick = replace(
+                tick,
+                p_ac_w=None,
+                sibling=peer,
+                plant_quiet=(
+                    tick.plant_quiet
+                    and tick.compression_active is False
+                    and self.plant_quiet_since is not None
+                ),
+            )
+            bump(self.counts, "accounting_step:phase_held")
         self._track(tick)
         problem = _tick_problem(tick)
         if problem is not None:
@@ -552,7 +577,7 @@ class ZoneIntervalBuilder:
             peer = tick.sibling
             if peer is None or tick.plant_quiet or tick.sole_active:
                 return None
-            if tick.temp_observed_ts is None or tick.p_ac_w is None:
+            if tick.temp_observed_ts is None or (tick.p_ac_w is None and not tick.phase_held):
                 return None
             if peer.zone_id != source.zone_id or peer.direction != source.direction:
                 return None

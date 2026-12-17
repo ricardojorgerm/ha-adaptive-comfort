@@ -46,6 +46,12 @@ Copy `custom_components/adaptive_comfort` into your Home Assistant `config/custo
 | Contracted kVA | Yes (default 3.45) | 3.45 kVA × PF 1.0 → 3450 W limit |
 | Default target | Yes (default 22.5 °C) | House comfort center |
 
+Include large appliances such as an oven in **Known load sensors** if you have separate power readings for them. An unmetered appliance can temporarily inflate the AC estimate. It still counts toward the grid limit whether or not you meter it separately.
+
+The integration learns background power for each local half hour from at least three distinct grid reports after all heads have been confirmed off for ten minutes. With no history it collects readings for at least three more minutes. A long appliance run can still affect that first estimate. Lower readings in the same half hour can correct it automatically.
+
+An increase of 150 W or more over an established half hour needs confirmation on another day. For an empty half hour, the integration checks for unusually high loads against the home's typical level and daily variation. Diagnostics show learned values, withheld outliers and pending increases under `baseline_coverage` in `slots_w`, `quarantined_w` and `pending_rise_w`. Slot 0 starts at local midnight.
+
 ### 2. Climate zones (subentries)
 
 Add one zone per climatized area. Each zone can include **one or more AC heads** that mirror each other.
@@ -146,7 +152,7 @@ On upgrade, **Efficiency timing** becomes **Automatic**. **Shadow only** stays s
 
 Each minute of trusted temperature data in an enabled zone counts once. Two zones observed for an hour contribute 120 zone-minutes. If one spends 30 minutes outside its band, the score is 75%. The band includes preset and presence adjustments and excludes temporary efficiency and quiet-night widening. The score starts at local midnight and remains unknown until there is a usable interval. It skips missing readings, restarts and gaps longer than three minutes.
 
-The attributes show observed minutes, minutes outside the band and peak deviations above and below it in K, both overall and per zone. House AC energy in kWh is reported separately with its own coverage. It comes from your configured AC counters or, when none are configured, the qualified AC power estimate. Missing energy data leaves the comfort percentage unchanged.
+The attributes show observed minutes, minutes outside the band and peak deviations above and below it in K, both overall and per zone. House AC energy in kWh is reported separately with its own coverage. It comes from your configured AC counters or, when none are configured, the qualified AC power estimate. Counters that advance in coarse steps can miss short runs. They never supply instantaneous AC watts or determine compressor starts. Missing energy data leaves the comfort percentage unchanged.
 
 ### Suggest opening windows
 

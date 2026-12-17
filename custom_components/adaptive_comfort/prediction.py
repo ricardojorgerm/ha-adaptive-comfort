@@ -150,8 +150,7 @@ class PredictionRuntime:
             )
 
     def score(self, rt: AdaptiveComfortRuntime, now: float) -> None:
-        evidence = rt.electrical.latest
-        plant = evidence.compressing if evidence.qualified else None
+        plant = rt.electrical_at(now).thermal_compression
         self.observed = {}
         for zid, zone in rt.zones.items():
             stamp = zone.temp_observed_ts
@@ -175,8 +174,8 @@ class PredictionRuntime:
             return None
         direction = next(iter(directions), None)
         active = sum(a.mode == ZoneMode.CONDITION for a in actions.values())
-        evidence = rt.electrical.latest
-        plant = evidence.compressing if evidence.qualified else None
+        evidence = rt.electrical_at(now)
+        plant = evidence.thermal_compression
         readings, zones = [], []
         for zid, z in rt.zones.items():
             action = actions[zid]
@@ -192,7 +191,10 @@ class PredictionRuntime:
                     action.mode,
                     action.direction,
                     action.depth_k or 0.0,
-                    compressing=plant if active == 1 and action.direction else None,
+                    # A held plant phase isn't a fresh measurement of head duty.
+                    compressing=plant
+                    if evidence.qualified and active == 1 and action.direction
+                    else None,
                     rh_pct=z.rh,
                     command_latency_s=_latency(rt, z, now),
                     door_open=z.door_open,
@@ -221,7 +223,7 @@ class PredictionRuntime:
                 for b in boundaries
                 if b.observed and not b.disturbed
             ),
-            plant=model.PlantObservation(plant, direction, evidence.p_ac_w),
+            plant=model.PlantObservation(plant, direction, evidence.p_ac_w, evidence.phase_held),
             passive={k: model.PassiveRates.from_thermal(z.model) for k, z in rt.zones.items()},
         )
         inputs = model.FutureInputs(

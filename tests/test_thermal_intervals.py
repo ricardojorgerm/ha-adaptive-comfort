@@ -255,6 +255,18 @@ def test_energy_unknown_when_any_tick_lacks_power():
     assert outcome.energy_wh is None
 
 
+def test_held_phase_cannot_begin_quiet_time_or_bridge_a_sampling_gap():
+    builder = ZoneIntervalBuilder()
+    held = tick(TS0, 22, phase_held=True, compression_active=False)
+    builder.add(held)
+    assert builder.plant_quiet_since is None
+    builder.add(tick(TS0 + 60, 22))
+    builder.add(replace(held, ts=TS0 + 120))
+    assert builder.plant_quiet_since == TS0 + 60
+    builder.add(replace(held, ts=TS0 + 300))
+    assert builder.plant_quiet_since is None
+
+
 def test_humidity_balance_uses_a_matched_mean_and_requires_coverage():
     wet = [
         tick(TS0 + 60.0 * m, 22.0, w_in=0.010 if 1 <= m <= 4 else 0.008, w_out=0.007)

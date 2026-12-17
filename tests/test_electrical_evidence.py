@@ -1,5 +1,9 @@
 """One qualified, debounced electrical evidence record for plant, park and starts (P4)."""
 
+from dataclasses import replace
+
+import pytest
+
 from custom_components.adaptive_comfort.core import park, plant, power, source
 from custom_components.adaptive_comfort.core.power import (
     ElectricalTracker,
@@ -202,7 +206,51 @@ def test_simultaneous_charging_is_composed_out_and_its_step_is_quarantined():
     clean = tracker.observe(sample(t + 180, BASE + 2000, battery=-1000.0))
     assert clean.p_ac_w == 1000.0 and clean.load_w == BASE + 1000.0
     assert all(e.compressing for e in (step, held, clean))
+    assert step.phase_held and held.phase_held and not clean.phase_held
+    assert step.thermal_compression is True and step.settled_above is None
     assert starts.record(clean, "conditioning") is False
+
+
+@pytest.mark.parametrize("running", [False, True])
+def test_step_preserves_only_an_established_phase_until_expiry(running):
+    tracker = ElectricalTracker()
+    grid = BASE + 900 * running
+    feed(tracker, T0, [grid] * 4, known=(0,), conditioning=running)
+    last = tracker.latest
+    for offset, load in [(30, 1500), (80, 0), (130, 1500), (180, 0)]:
+        ev = tracker.observe(sample(last.ts + offset, grid, known=(load,), conditioning=running))
+        assert ev.phase_held and ev.thermal_compression is running
+        assert ev.run_since == last.run_since
+        assert ev.load_w is ev.p_ac_w is ev.settled_above is None
+    expired = tracker.observe(sample(last.ts + 181, grid, known=(0,), conditioning=running))
+    assert expired.thermal_compression is None and not expired.phase_held
+    assert expired.issues == (EvidenceIssue.ACCOUNTING_STEP,)
+    # Expiry doesn't make the contaminated reading usable. Re-establish
+    # the phase from clean observations after the quarantine.
+    recovered = feed(tracker, last.ts + 240, [grid] * 4, known=(0,), conditioning=running)
+    assert recovered[0].qualified and recovered[0].thermal_compression is None
+    assert recovered[-1].thermal_compression is running
+    assert not recovered[-1].start_observed
+
+
+@pytest.mark.parametrize("fault", ["grid", "plug", "baseline", "direction", "stop"])
+def test_fault_or_head_change_cancels_continuity_for_the_rest_of_a_step(fault):
+    tracker = ElectricalTracker()
+    start = replace(sample(T0, 1300, known=(0,)), head_modes=(("heat", "heating"),))
+    tracker.observe(start)
+    tracker.observe(replace(start, ts=T0 + 60))
+    step = replace(sample(T0 + 70, 1300, known=(700,)), head_modes=start.head_modes)
+    assert tracker.observe(step).phase_held
+    invalid = {
+        "grid": replace(step, grid=meter("sensor.grid", None, T0 + 80)),
+        "plug": replace(step, known=(meter("sensor.load_0", None, T0 + 80),)),
+        "baseline": replace(step, baseline_w=None),
+        "direction": replace(step, head_modes=(("cool", "cooling"),)),
+        "stop": replace(step, conditioning=False),
+    }[fault]
+    for ev in (replace(invalid, ts=T0 + 80), replace(step, ts=T0 + 90)):
+        assert tracker.observe(ev).thermal_compression is None
+    assert tracker.observe(replace(step, ts=T0 + 130)).qualified
 
 
 def test_skewed_step_seen_between_ticks_still_disqualifies_the_next_tick():
@@ -217,6 +265,26 @@ def test_skewed_step_seen_between_ticks_still_disqualifies_the_next_tick():
     assert EvidenceIssue.ACCOUNTING_STEP in tick.issues
     assert tick.compressing is False  # the phantom never held a qualified minute
     assert tracker.observe(sample(t + 90, BASE + 1000, battery=-1000.0)).p_ac_w == 0.0
+
+
+@pytest.mark.parametrize("running", [False, True])
+def test_quarantine_cannot_complete_a_tentative_compressor_transition(running):
+    tracker = ElectricalTracker()
+    feed(tracker, T0, [BASE + 900 * running] * 4, known=(0,))
+    edge = T0 + 240
+    watts = BASE + 900 * (not running)
+    tracker.observe(sample(edge, watts, known=(0,)))
+    for offset, load in [(30, 600), (80, 0), (120, 600)]:
+        ev = tracker.observe(sample(edge + offset, watts + load, known=(load,)))
+        assert ev.thermal_compression is None
+        assert not StartCounter().record(ev, None)
+    recovery = edge + 180
+    clean = tracker.observe(sample(recovery, watts + 600, known=(600,)))
+    assert clean.compressing is running and clean.settled_above is None
+    delay = power.START_DEBOUNCE_S if running else power.COMPRESSION_SETTLE_S
+    confirmed = tracker.observe(sample(recovery + delay, watts + 600, known=(600,)))
+    assert confirmed.compressing is not running
+    assert confirmed.run_since == (None if running else recovery)
 
 
 def test_unreadable_battery_or_known_load_disqualifies_but_stale_ones_do_not():

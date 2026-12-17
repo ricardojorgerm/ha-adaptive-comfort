@@ -31,10 +31,130 @@ def test_signed_load_subtracts_known_loads():
 
 def test_baseline_slots_and_fallback():
     model = power.BaselineModel(alpha=0.5)
-    model.update(8.25, 300.0)
+    for ts in (0, 60, 120, 180):
+        model.update(8.25, 300.0, report_ts=ts)
     assert model.value(8.4) == 300.0
     # Unknown slot falls back to the median of known slots.
     assert model.value(20.0) == 300.0
+
+
+def test_baseline_requires_distinct_recent_reports_in_the_same_slot():
+    model = power.BaselineModel()
+    for ts in (0, 0, 0, 60):
+        model.update(8, 900, report_ts=ts)
+    assert model.value(8) is None
+    model.update(8, 900, report_ts=600)
+    model.update(8, 900, report_ts=660)
+    model.update(8.5, 900, report_ts=720)
+    assert model.value(8) is None
+    for ts, watts in [(780, 70), (840, 70), (900, 0), (960, 70), (1020, 1300)]:
+        model.update(8.5, watts, report_ts=ts)
+    assert model.value(8.5) == 70
+
+
+def test_isolated_slot_cannot_mask_compression_and_recovers_from_clean_reports():
+    slots = [60.0] * 48
+    slots[41:44] = [73, 914, 52]
+    model = power.BaselineModel.from_dict({"schema": 2, "slots": slots})
+    assert model.coverage()["quarantined_w"] == {"42": 914}
+    assert model.coverage()["slots_filled"] == 47
+    assert model.value(21, fallback=False) is None
+    assert power.estimate_ac_power(899, model.value(21)) == 839
+    model = power.BaselineModel.from_dict(model.to_dict())
+    for ts, watts in [(0, 62), (60, 1000), (120, 61)]:
+        model.update(21, watts, report_ts=ts)
+    assert model.value(21, fallback=False) == 62
+    assert model.coverage()["quarantined_w"] == {}
+    assert model.coverage()["slots_filled"] == 48
+
+
+def test_baseline_rejects_a_whole_slot_of_appliance_load_until_repeated_another_day():
+    model = power.BaselineModel()
+    model.slots[:] = [60.0] * 48
+    for ts in range(0, 1800, 60):
+        model.update(21, 900, report_ts=ts)
+    assert model.value(21) == 60
+    assert model.coverage()["pending_rise_w"] == {"42": 900}
+    model = power.BaselineModel.from_dict(model.to_dict())
+    for ts in (86400, 86460, 86520):
+        model.update(21, 910, report_ts=ts)
+    assert model.coverage()["pending_rise_w"] == {}
+    assert power.BaselineModel.from_dict(model.to_dict()).value(21) == 910
+    for ts in (86580, 86640, 86700):
+        model.update(21, 69, report_ts=ts)
+    assert model.value(21) == 69
+
+
+def test_unmetered_oven_cannot_seed_empty_slots_even_across_a_half_hour_boundary():
+    model = power.BaselineModel()
+    model.slots[12] = 65  # No adjacent slots learned yet.
+    for minute in range(20, 45):
+        model.update(21 + minute / 60, 2065, report_ts=minute * 60)
+    assert model.value(21, fallback=False) is None
+    assert model.value(21.5, fallback=False) is None
+    assert model.coverage()["pending_rise_w"] == {"42": 2065, "43": 2065}
+    for minute in range(45, 48):
+        model.update(21 + minute / 60, 65, report_ts=minute * 60)
+    assert model.value(21.5, fallback=False) == 65
+    assert model.coverage()["pending_rise_w"] == {"42": 2065}
+
+
+def test_cold_start_waits_for_a_brief_load_to_clear_without_a_fixed_watt_limit():
+    model = power.BaselineModel()
+    for ts in (0, 60, 120):
+        model.update(12, 2550, report_ts=ts)
+    assert model.value(12) is None
+    model.update(12, 550, report_ts=180)
+    assert model.value(12) is None
+    model.update(12, 550, report_ts=240)
+    assert model.value(12, fallback=False) == 550
+    assert model.coverage()["pending_rise_w"] == {}
+
+
+def test_cold_start_waits_three_minutes_and_repairs_a_long_first_load():
+    model = power.BaselineModel()
+    for ts in (0, 60, 120, 179):
+        model.update(12, 2065, report_ts=ts)
+    assert model.value(12) is None
+    model.update(12, 2065, report_ts=180)
+    assert model.value(12, fallback=False) == 2065
+    for ts in (600, 660, 720):
+        model.update(12, 65, report_ts=ts)
+    assert model.value(12, fallback=False) == 65
+
+
+def test_new_slot_respects_a_variable_household_profile():
+    model = power.BaselineModel()
+    model.slots[:6] = [100, 150, 200, 400, 450, 500]
+    for ts in (0, 60, 120):
+        model.update(12, 690, report_ts=ts)
+    assert model.value(12, fallback=False) == 690
+
+
+def test_unmetered_oven_cannot_reinstate_a_quarantined_slot():
+    slots = [65.0] * 48
+    slots[42] = 914
+    model = power.BaselineModel.from_dict({"schema": 2, "slots": slots})
+    for ts in range(0, 1200, 60):
+        model.update(21, 2065, report_ts=ts)
+    assert model.value(21, fallback=False) is None
+    assert model.coverage()["quarantined_w"] == {"42": 914}
+    for ts in (1200, 1260, 1320):
+        model.update(21, 65, report_ts=ts)
+    assert model.value(21, fallback=False) == 65
+    assert model.coverage()["quarantined_w"] == model.coverage()["pending_rise_w"] == {}
+
+
+def test_baseline_isolates_corrupt_slots_and_respects_adjacent_high_loads_at_midnight():
+    slots = [70.0] * 48
+    slots[-1] = slots[0] = 900
+    slots[5:9] = [float("nan"), -1, True, "bad"]
+    model = power.BaselineModel.from_dict({"schema": 2, "slots": slots})
+    assert model.value(23.8) == model.value(0.1) == 900
+    assert model.slots[5:9] == [None] * 4
+    slots[-1] = 60
+    model = power.BaselineModel.from_dict({"schema": 2, "slots": slots})
+    assert model.value(0, fallback=False) is None
 
 
 def test_measure_step():
@@ -112,7 +232,8 @@ def test_contracted_demand_charge_counts_on_grid():
 
 def test_baseline_schema_wipes_charge_inclusive_slots():
     dirty = power.BaselineModel()
-    dirty.update(23.5, 900.0)
+    for ts in (0, 60, 120, 180):
+        dirty.update(23.5, 900.0, report_ts=ts)
     wiped = power.BaselineModel.from_dict({"slots": list(dirty.slots)})
     assert wiped.value(23.5, fallback=False) is None
     kept = power.BaselineModel.from_dict(dirty.to_dict())

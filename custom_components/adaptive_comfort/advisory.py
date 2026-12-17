@@ -187,7 +187,7 @@ class AdvisoryRuntime:
             local_day=local_day(now_ts),
             local_hour=local_hour,
             topology=self._topology,
-            electrical=rt.electrical.latest,
+            electrical=rt.electrical_at(now_ts),
             context=_context(rt),
             zones={zid: _zone(rt, zone, passive.get(zid)) for zid, zone in rt.zones.items()},
             ambient=rt.ambient_estimate,
@@ -279,7 +279,7 @@ def _context(rt: AdaptiveComfortRuntime) -> OperatingContext:
 
 def _facts(rt: AdaptiveComfortRuntime, zone: ZoneRuntime, now_ts: float) -> advice.RuntimeFacts:
     pending = rt.actuator.pending()
-    evidence = rt.electrical.latest
+    evidence = rt.electrical_at(now_ts)
     observed_ts = zone.temp_observed_ts
     return advice.RuntimeFacts(
         sensor_source=zone.temp_source.value,

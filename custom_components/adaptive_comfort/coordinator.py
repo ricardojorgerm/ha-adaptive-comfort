@@ -177,7 +177,7 @@ class ZoneRuntime:
         self.w_series = TimeSeries(horizon_s=4 * 3600.0)
         self.head_state = STATE_STANDBY
         self.head_state_since = 0.0
-        self.all_off_since: float | None = 0.0
+        self.all_off_since: float | None = None
         # Qualifies each tick's synchronized inputs into passive / delivery intervals.
         self.intervals = ZoneIntervalBuilder()
         self.mixing: MixingEstimate | None = None
@@ -352,6 +352,7 @@ class AdaptiveComfortRuntime:
         self._prev_zone_enabled: dict[str, bool] = {}
         # One qualified, debounced electrical record per sample (plant, park, starts).
         self.electrical = power.ElectricalTracker()
+        self._tick_electrical: power.ElectricalEvidence | None = None
         self.starts = power.StartCounter()
         # House COP: aligned ratio-of-sums windows filed into mode-split ledgers.
         self.cop = cop.CopLedgers()
@@ -376,7 +377,7 @@ class AdaptiveComfortRuntime:
         self._pending_events: list[dict] = []
         # (ts, zone_id, event_id) — isolation compares by id, not equal timestamps.
         self._all_events: list[tuple[float, str, int]] = []
-        self._all_off_since: float | None = 0.0
+        self._all_off_since: float | None = None
         self._unsub: list = []
 
     # -- config parsing -------------------------------------------------------
@@ -1044,6 +1045,7 @@ class AdaptiveComfortRuntime:
             with self.operations.measure("sampling"):
                 self._sample_head_states(now_ts)
                 self._sample_power(now_ts, local_hour)
+                self._tick_electrical = self.electrical.latest
                 counter_wh = self._sample_energy()
                 self._sample_house(now_ts, local_hour)
                 self._sample_zone_environment(now_ts, local_hour)
@@ -1128,6 +1130,14 @@ class AdaptiveComfortRuntime:
             self.prediction.status["reason"] = "invalid_inputs"
             _LOGGER.exception("Rejected predictive inputs")
 
+    def electrical_at(self, now_ts: float) -> power.ElectricalEvidence:
+        """Keep learners on the same sample across awaits and meter callbacks."""
+        latest = self.electrical.latest
+        if latest.ts == now_ts:
+            return latest
+        tick = self._tick_electrical
+        return tick if tick and tick.ts == now_ts else power.ElectricalEvidence(now_ts)
+
     def _sample_power(self, now_ts: float, local_hour: float) -> None:
         """Meter acquisition → one qualified, debounced electrical record. React-safe.
 
@@ -1152,6 +1162,11 @@ class AdaptiveComfortRuntime:
             baseline_w=self.baseline.value(local_hour, fallback=False),
             floor_w=self._compression_floor_w(activities),
             conditioning=any(a.conditioning for a in activities),
+            head_modes=tuple(
+                (h.selected_mode, h.reported_action) if h.available else (None, None)
+                for zone in self.zones.values()
+                for h in zone.heads
+            ),
         )
         self._power_sample = sample
         evidence = self.electrical.observe(sample)
@@ -1199,7 +1214,7 @@ class AdaptiveComfortRuntime:
             for zid, band in decision.diag.get("base_bands", {}).items()
             if (zone := self.zones[zid]).temp_trusted and zone.temp is not None
         }
-        watts = None if self.entry.data.get(CONF_CONSUMPTION) else self.electrical.latest.p_ac_w
+        watts = None if self.entry.data.get(CONF_CONSUMPTION) else self.electrical_at(now).p_ac_w
         self.daily.observe(
             daily.Sample(now, rooms, counter_wh),
             dt_util.start_of_local_day(local).timestamp(),
@@ -1297,7 +1312,7 @@ class AdaptiveComfortRuntime:
 
         Each head report also advances its delivery (confirmation, timeout).
         """
-        any_busy = False
+        all_off = bool(self.zones)
         for zone in self.zones.values():
             cfg = zone.config
             zone.heads = tuple(
@@ -1319,14 +1334,17 @@ class AdaptiveComfortRuntime:
                     self._all_events.append((now_ts, cfg.zone_id, eid))
                 zone.head_state = new_state
                 zone.head_state_since = now_ts
-            if zone.head_state == STATE_STANDBY:
-                if zone.all_off_since is None:
-                    zone.all_off_since = now_ts
-            else:
+            # Standby also covers missing heads and idle holds. Neither
+            # establishes the all-off period required for baseline learning.
+            if (
+                zone_activity(zone.heads, at_ts=now_ts, max_age_s=source.POLICY_HEAD.max_stale_s)
+                is not ZoneActivity.OFF
+            ):
                 zone.all_off_since = None
-                # Fan-only draws power — must block house baseline learning.
-                any_busy = True
-        if any_busy:
+                all_off = False
+            elif zone.all_off_since is None:
+                zone.all_off_since = now_ts
+        if not all_off:
             self._all_off_since = None
         elif self._all_off_since is None:
             self._all_off_since = now_ts
@@ -1357,14 +1375,26 @@ class AdaptiveComfortRuntime:
 
         self._sample_aux_boundaries(now_ts)
 
-        # Only accounting-clean load: a stale grid or meter skew is not baseline.
-        load_w = self.electrical.latest.load_w
-        if (
-            load_w is not None
-            and self._all_off_since is not None
-            and now_ts - self._all_off_since >= BASELINE_OFF_S
-        ):
-            self.baseline.update(local_hour, load_w)
+        self._learn_baseline(now_ts, local_hour)
+
+    def _learn_baseline(self, now_ts: float, local_hour: float) -> None:
+        """Learn from the signed meter balance, independently of the old baseline."""
+        sample = self._power_sample
+        if sample is None or sample.ts != now_ts or self._all_off_since is None:
+            return
+        report = sample.grid.observed_ts
+        if report is None or report - self._all_off_since < BASELINE_OFF_S:
+            return
+        # Don't seed a new half hour with the previous slot's reading.
+        slot_age_s = (local_hour % 0.5) * 3600
+        if not 0 <= now_ts - report <= min(power.MAX_SAMPLE_GAP_S, slot_age_s):
+            return
+        evidence = self.electrical_at(now_ts)
+        if evidence.load_w is None or evidence.compressing is True:
+            return
+        # Reject a negative balance instead of teaching the clamped display zero.
+        if (load := sample.load_w) is not None:
+            self.baseline.update(local_hour, load, report_ts=report)
 
     def _sample_zone_temp(self, zone: ZoneRuntime, now_ts: float) -> None:
         """Room temperature with provenance; a source switch flushes derivative history."""
@@ -1468,7 +1498,7 @@ class AdaptiveComfortRuntime:
     def _update_estimators(self, now_ts: float, local_hour: float) -> None:
         """Power allocation, zone fits, park learners, then the aligned house COP."""
         # Evidence and starts were refreshed by _sample_power on this tick.
-        p_ac_w = self.electrical.latest.p_ac_w
+        p_ac_w = self.electrical_at(now_ts).p_ac_w
         self._allocate_power(p_ac_w)
         scales, sinks = self._forecast_q_hours(now_ts)
         solar_scale = scales[0] if scales else 1.0
@@ -1612,9 +1642,8 @@ class AdaptiveComfortRuntime:
         activity = activities.pop(zid)
         non_off = {k: a for k, a in activities.items() if a is not ZoneActivity.OFF}
         sole_active = not non_off
-        evidence = self.electrical.latest
-        p_ac_w = evidence.p_ac_w if evidence.ts == now_ts else None
-        compression_active = evidence.compressing if p_ac_w is not None else None
+        evidence = self.electrical_at(now_ts)
+        compression_active = evidence.thermal_compression
         plant_quiet = sole_active and activity is ZoneActivity.OFF and compression_active is False
         readings = {
             other_id: (other.temp, other.config.total_volume_m3)
@@ -1657,16 +1686,23 @@ class AdaptiveComfortRuntime:
             rain_sink_k_per_h=rain_sink_k_per_h,
             w_in=zone.w_series.value_at(now_ts, max_age_s=source.POLICY_ROOM.max_stale_s),
             w_out=self._outdoor_humidity_ratio(),
-            p_ac_w=p_ac_w,
-            sibling=self._sibling_reading(zone, non_off) if activity is ZoneActivity.OFF else None,
+            p_ac_w=evidence.p_ac_w,
+            phase_held=evidence.phase_held,
+            sibling=self._sibling_reading(zone, non_off, evidence)
+            if activity is ZoneActivity.OFF
+            else None,
         )
 
     def _sibling_reading(
-        self, zone: ZoneRuntime, non_off: dict[str, ZoneActivity]
+        self,
+        zone: ZoneRuntime,
+        non_off: dict[str, ZoneActivity],
+        evidence: power.ElectricalEvidence,
     ) -> SiblingReading | None:
         """Pair one identifiable conditioning zone with a dedicated room sensor."""
-        evidence = self.electrical.latest
-        if len(non_off) != 1 or not evidence.compressing or not evidence.settled_above:
+        if len(non_off) != 1 or not evidence.thermal_compression:
+            return None
+        if not (evidence.settled_above or evidence.phase_held):
             return None
         zid, activity = next(iter(non_off.items()))
         peer = self.zones[zid]
@@ -1697,7 +1733,7 @@ class AdaptiveComfortRuntime:
             for zid, zone in self.zones.items():
                 if zone.parks.select(st.mode):
                     st.zone_park_preferred[zid] = zone.park.preferred_margin_k
-        settled = self.electrical.latest.settled_above
+        settled = self.electrical_at(now_ts).settled_above
         holding = {zid for zid, z in self.zones.items() if z.is_on or zid in st.zone_parked_since}
         for zid, zone in self.zones.items():
             parked_since = st.zone_parked_since.get(zid)

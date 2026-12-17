@@ -38,7 +38,8 @@ def test_quantize_setpoint_honours_device_step():
 
 def test_baseline_learned_slot_no_median_fallback():
     model = power.BaselineModel()
-    model.update(8.0, 300.0)
+    for ts in (0, 60, 120, 180):
+        model.update(8.0, 300.0, report_ts=ts)
     assert model.value(8.0, fallback=False) == 300.0
     assert model.value(20.0, fallback=False) is None
     assert model.value(20.0, fallback=True) == 300.0

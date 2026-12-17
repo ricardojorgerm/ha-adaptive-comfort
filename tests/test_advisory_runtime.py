@@ -58,8 +58,7 @@ def build(hass) -> tuple[AdaptiveComfortRuntime, SimpleNamespace]:
     rt = AdaptiveComfortRuntime(hass, entry)
     rt.settings.hvac_mode = "heat"
     rt.settings.adaptive_blend = 0
-    for slot in range(48):  # the non-AC baseline is known: residuals qualify
-        rt.baseline.update(slot / 2.0, BASELINE_W)
+    rt.baseline.slots[:] = [BASELINE_W] * len(rt.baseline.slots)
     return rt, entry
 
 

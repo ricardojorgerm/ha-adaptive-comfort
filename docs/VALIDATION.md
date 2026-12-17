@@ -88,12 +88,16 @@ Minimums: Python 3.13 (`pyproject.toml`), Home Assistant 2025.4.0 (`hacs.json`).
 
 - `tests/fixtures/store_<rev>.json` is the store written by each released revision whose layout changed. Each one was produced by running that revision's `_persist()` on a synthetic one-head zone, so none of them contains field data. `tests/test_store_migrations.py` restores every fixture and checks the documented migrations, including:
   - legacy COP kept for audit only, with bare keys migrated to `cool|…`;
-  - the signed baseline wipe;
+  - removal of charge-inclusive baselines and isolation of anomalous signed slots;
   - legacy fits used only as prior centres, moved to the open regime when the zone has no door sensor;
   - weak legacy drift;
   - settings and guard clocks preserved.
 
   The same file also tests downgrade from a future checkpoint or section schema.
+  `store_b37ae5c.json` exercises the baseline upgrade from schema 2 to 3 with one
+  isolated high half hour. The other 47 slots survive. On downgrade, the old reader
+  accepts the signed slots and leaves withheld slots empty. Saving in the old version
+  drops the quarantine history and pending rises.
 - Before a change to any persisted format ships, add the outgoing release's fixture plus a migration and downgrade test. Never build fixtures from field exports.
 - Physics and planning tests use synthetic trajectories (`core/simulator.py`, `tests/thermal_fixtures.py`, `tests/planning_oracle.py`).
 

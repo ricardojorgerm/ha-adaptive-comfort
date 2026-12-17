@@ -2369,6 +2369,7 @@ class PlantObservation:
     compressing: bool | None = None
     direction: Direction | None = None
     p_ac_w: float | None = None  # qualified electrical input (None when not qualified)
+    phase_held: bool = False
 
 
 @dataclass(frozen=True, eq=False)
@@ -2836,8 +2837,17 @@ class _Observer:
         plant = self._plant_drive()
         resp_dir = _response_direction(direction, mode, plant, rt.delivery)
         response = self.m.delivery.response(zo.zone_id, resp_dir)
-        target = response.target(mode, depth, zo.compressing, plant)
         changed = new_activity != rt.activity
+        # Preserve the existing drive across meter skew without fabricating a
+        # duty sample, activation latency, or evidence for a new head action.
+        compression = zo.compressing
+        if (
+            self.obs.plant.phase_held
+            and not changed
+            and rt.compressing is self.obs.plant.compressing
+        ):
+            compression = rt.compressing
+        target = response.target(mode, depth, compression, plant)
         evidence = Evidence.COMPRESSION if zo.compressing is not None else Evidence.ACKNOWLEDGED
         delivery = _schedule_activity(
             rt.delivery, response, rt.activity, new_activity, target, ts, evidence
@@ -2857,7 +2867,7 @@ class _Observer:
             mode=mode,
             depth_k=depth,
             direction=direction,
-            compressing=zo.compressing,
+            compressing=compression,
             since_ts=ts if changed else rt.since_ts,
             awaiting_activation_ts=awaiting,
             session_counted=rt.session_counted and not changed,

@@ -2,15 +2,20 @@
 
 import json
 import math
+from dataclasses import replace
 
 import pytest
 
+from custom_components.adaptive_comfort.core import predictor
 from custom_components.adaptive_comfort.core.drift import TempSource
 from custom_components.adaptive_comfort.core.exchange import ExchangeWindow
 from custom_components.adaptive_comfort.core.mixing import STALE_S, MixingStatus
 from custom_components.adaptive_comfort.core.model import PassiveRates
 from custom_components.adaptive_comfort.core.power import ElectricalEvidence
-from custom_components.adaptive_comfort.core.thermal_intervals import ZoneIntervalBuilder
+from custom_components.adaptive_comfort.core.thermal_intervals import (
+    IntervalKind,
+    ZoneIntervalBuilder,
+)
 from custom_components.adaptive_comfort.core.types import HeadObservation
 from custom_components.adaptive_comfort.sensor import ZONE_SENSORS
 from tests.test_electrical_evidence import BASE, sample
@@ -145,7 +150,10 @@ async def test_old_or_unqualified_power_cannot_start_a_sibling_decay_record(hass
 
 
 @pytest.mark.parametrize("mode,sign", [("heat", 1), ("cool", -1)])
-async def test_real_debounce_leaves_time_to_learn_before_a_30_minute_restart(hass, mode, sign):
+@pytest.mark.parametrize("spikes", [(), (12, 22)])
+async def test_real_debounce_leaves_time_to_learn_before_a_30_minute_restart(
+    hass, mode, sign, spikes
+):
     rt = house(hass)
     west, east = rt.zones["west"], rt.zones["east"]
     rt.t_out, rt.ambient_trusted = 22 - sign * 6, True
@@ -154,7 +162,12 @@ async def test_real_debounce_leaves_time_to_learn_before_a_30_minute_restart(has
     for minute in range(-20, 30):
         ts = TS0 + minute * 60
         running = minute < 0
-        rt.electrical.observe(sample(ts, BASE + 900 * running, conditioning=running))
+        # A short plug surge seen on the meter-react path between two
+        # thermal ticks. The grid and plug disagree, then both settle.
+        if minute in spikes:
+            rt.electrical.observe(sample(ts - 25, BASE, known=(750,), conditioning=False))
+            rt.electrical.observe(sample(ts - 23, BASE, known=(0,), conditioning=False))
+        rt.electrical.observe(sample(ts, BASE + 900 * running, known=(0,), conditioning=running))
         elapsed = max(0, minute) * 60
         drift = -0.5 * elapsed / 3600
         tail = 2 * 240 / 3600 * (1 - math.exp(-elapsed / 240))
@@ -170,5 +183,52 @@ async def test_real_debounce_leaves_time_to_learn_before_a_30_minute_restart(has
                 assert not zone.intervals.counts.get("passive")
     for zone in (west, east):
         assert zone.intervals.plant_quiet_since == TS0 + 180
+        assert zone.intervals.counts.get("accounting_step:phase_held", 0) == len(spikes)
         assert zone.intervals.counts.get("passive", 0) > 0, zone.intervals.diagnostics()
         assert zone.model.fits[True].pending.stats.count == zone.intervals.counts["passive"]
+
+
+@pytest.mark.parametrize("mode", ["heat", "cool", "off"])
+async def test_step_keeps_temperature_paths_but_never_supplies_energy(hass, mode):
+    rt = house(hass)
+    rt.t_out, rt.ambient_trusted = 16, True
+    west, east = rt.zones["west"], rt.zones["east"]
+    west.intervals = ZoneIntervalBuilder(settle_s=0)
+    east.intervals = ZoneIntervalBuilder(settle_s=0)
+    running = mode != "off"
+    phase = predictor.Phase.SIBLING_ONLY if running else predictor.Phase.QUIET
+    power = BASE + 900 * running
+    for minute in range(-5, 6):
+        now = TS0 + minute * 60
+        if minute == 2:
+            rt.electrical.observe(sample(now - 5, power, known=(700,), conditioning=running))
+        evidence = rt.electrical.observe(sample(now, power, known=(0,), conditioning=running))
+        room_sample(west, now, 22 + minute * 0.01)
+        room_sample(east, now, 21 + minute * 0.02, mode)
+        east.heads = tuple(replace(h, achieved_depth_k=-0.5) for h in east.heads)
+        rt.prediction.score(rt, now)
+        if minute == 0:
+            rt.prediction.scorer.register(
+                predictor.Forecast(
+                    "west",
+                    now,
+                    22,
+                    ((300, 22.05),),
+                    predictor.ZonePlan.hold(predictor.OFF, plant_on=running),
+                    phase,
+                )
+            )
+        if minute == 2:
+            assert evidence.phase_held and not evidence.qualified
+            # A meter callback during an executor job cannot overwrite this tick.
+            rt._tick_electrical = evidence
+            rt.electrical.latest = ElectricalEvidence(now + 1, p_ac_w=600, compressing=not running)
+        west_result = west.intervals.add(rt._thermal_tick(west, now, 9, 1, 0))
+        east_result = east.intervals.add(rt._thermal_tick(east, now, 9, 1, 0))
+        rt.electrical.latest = evidence
+    expected = IntervalKind.SIBLING if running else IntervalKind.PASSIVE
+    assert west_result.closed.kind is expected
+    assert east_result.closed.kind is (IntervalKind.DELIVERY if running else IntervalKind.PASSIVE)
+    assert west_result.closed.energy_wh is east_result.closed.energy_wh is None
+    key = predictor.StratumKey("west", phase, None, 5)
+    assert rt.prediction.scorer.outcomes(key)[predictor.Outcome.SCORED] == 1

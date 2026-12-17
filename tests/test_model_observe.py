@@ -48,6 +48,21 @@ def test_duplicate_sample_is_ignored():
     assert again.model is model and again.reasons == ("duplicate_sample",)
 
 
+@pytest.mark.parametrize("running", [True, False])
+def test_held_phase_keeps_existing_drive_without_learning_duty(running):
+    model, feed = _model(zones=[heat(compressing=running), off("b")])
+    plant = M.PlantObservation(running, Direction.HEAT, phase_held=True)
+    held = feed.step(
+        model, {"a": 21.0, "b": 20.0}, [heat(compressing=None), off("b")], plant=plant
+    ).model
+    before, during = model.state.zones["a"], held.state.zones["a"]
+    assert during.compressing is running
+    assert before.delivery.final_target == during.delivery.final_target
+    assert not held.delivery.duty
+    resumed = feed.step(held, {"a": 21.0, "b": 20.0}, [heat(compressing=running), off("b")]).model
+    assert next(iter(resumed.delivery.duty.values())).total_h == pytest.approx(1 / 60)
+
+
 def test_nonfinite_and_out_of_range_readings_are_rejected_not_fatal():
     model, feed = _model()
     update = feed.step(model, {"a": math.nan, "b": 1e6})

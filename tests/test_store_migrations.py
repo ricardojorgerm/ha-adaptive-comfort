@@ -15,6 +15,7 @@ last one writing that store layout:
 * ``a75b521`` daily totals before sibling exchange history.
 * ``afc9a65`` paired history before independent mixing proposals.
 * ``4a76476`` predictive control with four cumulative approval levels.
+* ``b37ae5c`` signed EWMA baselines before isolated high-slot screening.
 """
 
 import json
@@ -92,7 +93,7 @@ def assert_user_state(rt) -> None:
 
 def test_every_released_generation_has_a_fixture():
     assert sorted(p.stem.removeprefix("store_") for p in FIXTURES.glob("store_*.json")) == sorted(
-        [*GENERATIONS, "34c2b0e", "a75b521", "afc9a65", "4a76476"]
+        [*GENERATIONS, "34c2b0e", "a75b521", "afc9a65", "4a76476", "b37ae5c"]
     )
 
 
@@ -164,6 +165,26 @@ def populated(hass):
     return rt
 
 
+async def test_isolated_legacy_baseline_is_withheld_across_restart_and_downgrade(hass):
+    original = released("b37ae5c")
+    rt = restored(hass, original)
+    assert_user_state(rt)
+    assert rt.baseline.value(16, fallback=False) is None
+    assert rt.baseline.quarantined == {32: 1200}
+    saved = rt._persist()
+    assert restored(hass, saved)._persist() == saved
+    # b37ae5c accepts schema >= 2 and saves only the signed slots.
+    saved["baseline"] = {"schema": 2, "slots": saved["baseline"]["slots"]}
+    again = restored(hass, saved)
+    assert_user_state(again)
+    assert again.baseline.value(16, fallback=False) is None
+    for ts in (0, 60, 120):
+        again.baseline.update(16, 65, report_ts=ts)
+    expected = original["baseline"]["slots"].copy()
+    expected[32] = 65
+    assert again.baseline.slots == expected
+
+
 async def test_future_checkpoint_falls_back_to_previous_and_keeps_latest_settings(hass):
     store = AdaptiveComfortStore(hass, "house")
     backend = store._store = AsyncMock()
@@ -186,7 +207,7 @@ async def test_future_checkpoint_falls_back_to_previous_and_keeps_latest_setting
 
 @pytest.mark.parametrize(
     "path",
-    [("actuation",), ("qualified_cop",), ("zones", "room", "thermal")],
+    [("actuation",), ("qualified_cop",), ("zones", "room", "thermal"), ("baseline",)],
     ids=lambda path: ".".join(path),
 )
 async def test_future_section_schema_starts_fresh_without_touching_settings(hass, path):

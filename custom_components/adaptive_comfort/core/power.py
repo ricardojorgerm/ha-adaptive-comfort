@@ -146,6 +146,12 @@ ACCOUNTING_ISSUES = frozenset(
     }
 )
 
+# A skewed grid/plug pair can also produce a negative or oversized residual.
+# Unreadable inputs and missing baselines remain independent faults.
+_STEP_ISSUES = frozenset(
+    {EvidenceIssue.ACCOUNTING_STEP, EvidenceIssue.NEGATIVE_RESIDUAL, EvidenceIssue.IMPLAUSIBLE}
+)
+
 
 @dataclass(frozen=True)
 class PowerSample:
@@ -159,6 +165,7 @@ class PowerSample:
     baseline_w: float | None = None  # learned slot only, never a cross-slot median
     floor_w: float = COMPRESSION_FLOOR_W
     conditioning: bool = False  # some head reports heating or cooling
+    head_modes: tuple[tuple[str | None, str | None], ...] = ()  # selection and action per head
 
     @property
     def discharge_w(self) -> float | None:
@@ -198,10 +205,16 @@ class ElectricalEvidence:
     run_since: float | None = None  # first above-floor sample of the current run
     start_observed: bool = False  # the run began after a settled stop we saw
     settled_above: bool | None = None  # this sample's side, held >= COMPRESSION_SETTLE_S
+    phase_held: bool = False  # continuity only, never a wattage or duty observation
 
     @property
     def qualified(self) -> bool:
         return self.p_ac_w is not None
+
+    @property
+    def thermal_compression(self) -> bool | None:
+        """Phase usable for temperature paths, including a bounded accounting interruption."""
+        return self.compressing if self.qualified or self.phase_held else None
 
 
 def _accounting_stepped(before: tuple[float | None, ...], after: tuple[float | None, ...]) -> bool:
@@ -278,6 +291,7 @@ class ElectricalTracker:
             return self.latest
         if previous is not None and sample.ts < previous.ts:
             self._forget()
+            self._accounting_until = 0.0
             previous = None
         self._previous = sample
         last = self._last_qualified_ts
@@ -292,10 +306,28 @@ class ElectricalTracker:
         load = None if ACCOUNTING_ISSUES.intersection(issues) else sample.load_w
         if p_ac is not None:
             above = above_compression_floor(p_ac, sample.floor_w) and sample.conditioning
+            # A tentative edge may itself have been the first meter to move.
+            # Require fresh confirmation after skew, retaining the actual run.
+            if (
+                EvidenceIssue.ACCOUNTING_STEP in self.latest.issues
+                and self._above is not self.latest.compressing
+            ):
+                self._above = None
             self._advance(sample.ts, above)
             self._last_qualified_ts = sample.ts
         held = sample.ts - self._side_since
         running = self._run_since is not None
+        compressing = True if running else (False if self._armed else None)
+        # Only an established phase with unchanged heads may continue.
+        phase_held = (
+            compressing is not None
+            and EvidenceIssue.ACCOUNTING_STEP in issues
+            and _STEP_ISSUES.issuperset(issues)
+            and previous is not None
+            and previous.conditioning == sample.conditioning
+            and previous.head_modes == sample.head_modes
+            and (self.latest.phase_held or self.latest.settled_above is compressing)
+        )
         self.latest = ElectricalEvidence(
             ts=sample.ts,
             floor_w=sample.floor_w,
@@ -303,7 +335,8 @@ class ElectricalTracker:
             residual_w=residual,
             load_w=None if load is None else max(0.0, load),
             issues=issues,
-            compressing=True if running else (False if self._armed else None),
+            compressing=compressing,
+            phase_held=phase_held,
             run_since=self._run_since,
             start_observed=running and self._run_observed,
             settled_above=(
@@ -322,10 +355,9 @@ class ElectricalTracker:
             self._run_since, self._armed = None, True
 
     def _forget(self) -> None:
-        """Phase hidden: neither a run in progress nor a settled stop is known."""
+        """Forget a hidden phase without ending a still-active meter quarantine."""
         self._above, self._run_since, self._run_observed, self._armed = None, None, False, False
         self._last_qualified_ts = None
-        self._accounting_until = 0.0
 
     def to_dict(self) -> dict:
         return {
@@ -370,7 +402,9 @@ class StartCounter:
     def record(self, evidence: ElectricalEvidence, state_key: str | None) -> bool:
         """Count the evidence's run once; replaying the same run is a no-op."""
         run = evidence.run_since
-        if run is None or not (evidence.compressing and evidence.start_observed):
+        if run is None or not (
+            evidence.qualified and evidence.compressing and evidence.start_observed
+        ):
             return False
         if self.events and self.events[-1][0] >= run:
             return False
@@ -484,66 +518,163 @@ class EnergyMerge:
 
 # Slots learned under charge-inclusive p_load (schema < 2) are not reusable:
 # p_ac = clean_load - dirty_baseline -> 0 until EWMA forgets.
-BASELINE_SCHEMA = 2
+BASELINE_SCHEMA = 3
+BASELINE_WARMUP_S = 180.0  # first profile, after the all-off dwell
+BASELINE_CONFIRM_MIN_S = 20 * 3600  # another visit to the slot, including DST
+BASELINE_CONFIRM_MAX_S = 14 * 86400
+BASELINE_OUTLIER_W = 2 * ACCOUNTING_STEP_W
 
 
 class BaselineModel:
-    """EWMA baseline of non-AC load per 30-min time-of-day slot."""
+    """Robust non-AC load per local half hour. Only quiet observations train it.
+
+    A single appliance can add load for an entire slot. Require a second
+    visit before adopting a large rise. Sustained lower readings directly
+    contradict a high background and can repair it on the first visit.
+    """
 
     def __init__(self, alpha: float = 0.1) -> None:
         self.alpha = alpha
         self.slots: list[float | None] = [None] * BASELINE_SLOTS
+        self.quarantined: dict[int, float] = {}
+        self._rises: dict[int, tuple[float, float]] = {}  # slot -> (report time, watts)
+        self._recent: deque[float] = deque(maxlen=3)
+        self._recent_slot: int | None = None
+        self._recent_since = 0.0
+        self._last_report: float | None = None
 
     @staticmethod
     def slot_for(local_hour: float) -> int:
         return int(local_hour * 2.0) % BASELINE_SLOTS
 
-    def update(self, local_hour: float, p_load: float) -> None:
-        """Feed only while all heads have been off >= 10 min (caller gates)."""
+    def _isolated_high(self, idx: int, watts: float) -> bool:
+        """Check both neighbours and typical daily variation, including midnight."""
+        left, right = self.slots[idx - 1], self.slots[(idx + 1) % BASELINE_SLOTS]
+        if left is None or right is None or watts < max(left, right) + BASELINE_OUTLIER_W:
+            return False
+        return self._profile_high(watts)
+
+    def _profile_high(self, watts: float) -> bool:
+        """Screen against this home's normal variation once background data exists."""
+        known = [s for s in self.slots if s is not None]
+        if not known:
+            return False
+        center = median(known)
+        mad = median(abs(s - center) for s in known)
+        return watts >= center + max(BASELINE_OUTLIER_W, 6 * mad)
+
+    def update(self, local_hour: float, p_load: float, *, report_ts: float) -> None:
+        """Feed distinct grid reports while every head is confirmed off."""
+        watts = finite_float(p_load, 0)
+        if watts is None or finite_float(report_ts, 0) is None:
+            return
+        if self._last_report is not None and report_ts <= self._last_report:
+            return
         idx = self.slot_for(local_hour)
+        if (
+            idx != self._recent_slot
+            or self._last_report is None
+            or report_ts - self._last_report > MAX_SAMPLE_GAP_S
+        ):
+            self._recent.clear()
+            self._recent_since = report_ts
+        self._last_report, self._recent_slot = report_ts, idx
+        self._recent.append(watts)
+        if len(self._recent) < self._recent.maxlen:
+            return
+        level = median(self._recent)
         cur = self.slots[idx]
-        self.slots[idx] = p_load if cur is None else cur + self.alpha * (p_load - cur)
+        if cur is None:
+            # A new home has no reference. Wait through brief loads without
+            # assuming any absolute wattage is too high for the household.
+            if not any(s is not None for s in self.slots):
+                if report_ts - self._recent_since < BASELINE_WARMUP_S:
+                    return
+                if abs(watts - level) >= ACCOUNTING_STEP_W:
+                    return  # the load just changed, wait for the median to catch up
+            rise = self._profile_high(level)
+        else:
+            rise = level - cur >= ACCOUNTING_STEP_W
+        if rise:
+            pending = self._rises.get(idx)
+            if (
+                pending is None
+                or report_ts - pending[0] > BASELINE_CONFIRM_MAX_S
+                or report_ts < pending[0]
+                or abs(pending[1] - level) > max(ACCOUNTING_STEP_W, 0.2 * level)
+            ):
+                self._rises[idx] = (report_ts, level)
+                return
+            if report_ts - pending[0] < BASELINE_CONFIRM_MIN_S:
+                return
+        self._rises.pop(idx, None)
+        self.quarantined.pop(idx, None)
+        if cur is None or rise or cur - level >= NEGATIVE_RESIDUAL_TOL_W:
+            self.slots[idx] = level
+        else:
+            self.slots[idx] = cur + self.alpha * (level - cur)
 
     def value(self, local_hour: float, *, fallback: bool = True) -> float | None:
-        """Return the baseline for this half-hour slot.
-
-        When the current slot has never been learned, the median of other
-        slots is diagnostics-grade only: park gating / StartCounter should
-        pass ``fallback=False`` so a hot-afternoon gap does not invent
-        phantom AC from night medians.
-        """
+        """Cross-slot medians are for display and shedding only."""
         idx = self.slot_for(local_hour)
-        if self.slots[idx] is not None:
+        if self.slots[idx] is not None or not fallback:
             return self.slots[idx]
-        if not fallback:
-            return None
         known = [s for s in self.slots if s is not None]
         return median(known) if known else None
 
-    def coverage(self) -> dict[str, float | int]:
-        """How many of the 48 half-hour slots have a learned (non-fallback) value.
-
-        Hot days barely clear the all-heads-off gate, so before/after kWh
-        comparisons need this visible — a sparse baseline invents phantom AC.
-        """
+    def coverage(self) -> dict:
+        """Learned half hours, indexed from local midnight, and withheld values."""
         filled = sum(1 for s in self.slots if s is not None)
         return {
             "slots_filled": filled,
             "slots_total": BASELINE_SLOTS,
-            "fraction": filled / BASELINE_SLOTS if BASELINE_SLOTS else 0.0,
+            "fraction": filled / BASELINE_SLOTS,
+            "quarantined_w": {str(i): w for i, w in self.quarantined.items()},
+            "pending_rise_w": {str(i): w for i, (_, w) in self._rises.items()},
+            "slots_w": list(self.slots),
         }
 
     def to_dict(self) -> dict:
-        return {"slots": list(self.slots), "schema": BASELINE_SCHEMA}
+        return {
+            "slots": list(self.slots),
+            "schema": BASELINE_SCHEMA,
+            "quarantined": {str(i): w for i, w in self.quarantined.items()},
+            "rises": {str(i): list(pair) for i, pair in self._rises.items()},
+        }
 
     @classmethod
     def from_dict(cls, data: dict) -> BaselineModel:
         model = cls()
-        if int(data.get("schema", 0)) < BASELINE_SCHEMA:
+        schema = data.get("schema")
+        if schema not in (2, BASELINE_SCHEMA):
             return model
-        slots = data.get("slots") or []
-        if len(slots) == BASELINE_SLOTS:
-            model.slots = [None if s is None else float(s) for s in slots]
+        slots = data.get("slots")
+        if not isinstance(slots, list) or len(slots) != BASELINE_SLOTS:
+            return model
+        model.slots = [finite_float(s, 0) for s in slots]
+        if schema == 2:
+            # Screen the original profile once. A subsequently confirmed
+            # recurring load must survive future restarts.
+            model.quarantined = {
+                i: w
+                for i, w in enumerate(model.slots)
+                if w is not None and model._isolated_high(i, w)
+            }
+            for idx in model.quarantined:
+                model.slots[idx] = None
+            return model
+        quarantine = data.get("quarantined")
+        rises = data.get("rises")
+        for i, slot in enumerate(model.slots):
+            if slot is None and isinstance(quarantine, dict):
+                old = finite_float(quarantine.get(str(i)), 0)
+                if old is not None:
+                    model.quarantined[i] = old
+            pair = rises.get(str(i)) if isinstance(rises, dict) else None
+            if isinstance(pair, list) and len(pair) == 2:
+                ts, watts = (finite_float(v, 0) for v in pair)
+                if ts is not None and watts is not None:
+                    model._rises[i] = (ts, watts)
         return model
 
 

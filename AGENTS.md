@@ -28,6 +28,17 @@ whole-house meter, and coordinates AC heads for comfort and efficiency.
 
 If you find yourself importing `homeassistant.*` inside `core/`, you are in the wrong layer.
 
+## Resilience to disturbances
+
+Assume **any sensor** can be noisy, biased, delayed, stale, unavailable or wrong.
+Design every feature to degrade gracefully. Isolate unreliable inputs, preserve valid
+history and keep independent work running. A single suspect reading should not restart
+a whole learning window or control cycle. Carry forward established state only while it
+remains credible. Never treat missing data as a measurement or mask a real change.
+When uncertainty grows, fall back conservatively, keep safety protections intact and
+recover automatically when reliable evidence returns. Make degraded behavior visible
+and test both disruption and recovery.
+
 ## Map
 
 | Path | What lives there |
@@ -209,9 +220,9 @@ If you find yourself importing `homeassistant.*` inside `core/`, you are in the 
   model, scorer, assessment, advice and `qualified_cop`. Before changing a stored format, add
   the outgoing release's `tests/fixtures/store_<rev>.json` with a migration + downgrade test
   (`tests/test_store_migrations.py`); `storage.py` keeps a `previous` checkpoint for
-  downgrade, and `docs/VALIDATION.md` holds the release matrix and rollback. Baseline slots carry
-  `schema` (2 = signed `signed_load_w`); older dumps wipe rather than subtract charge from a
-  charge-inflated night median.
+  downgrade, and `docs/VALIDATION.md` holds the release matrix and rollback. Baseline schema 3
+  retains signed slots, quarantined values and pending rises. Screen schema 2 signed slots
+  once for isolated highs on upgrade. Discard earlier charge-inclusive baselines.
 
 - **Head depth is a signed 0.5 K continuum.** Cool device setpoint is
   `internal + head_depth_k` (heat: `internal − depth`). Positive = hysteresis
@@ -257,16 +268,24 @@ If you find yourself importing `homeassistant.*` inside `core/`, you are in the 
   known-load entity (listing it there double-subtracts). Discharge is added so AC-on-battery
   stays in `p_load`; charge is subtracted. Shed demand is
   `max(p_grid, 120s peak, max(0, known + residual_p_ac − discharge))` — not
-  `max(learned, p_ac)`. Restore uses that same `p_demand`. Night baseline slots learned
-  under charge-inclusive `p_load` are wiped on restore (`BaselineModel` schema 2).
+  `max(learned, p_ac)`. Restore uses that same `p_demand`.
   Optional consumption entities are a **Wh ledger** (`EnergyMerge`, max vs sum); 0.25 kWh
   steps are not 60 s watts and never replace `p_ac` / park gating / `StartCounter`.
-  Baseline *learning* stays gated on device quiet
-  (`_all_off_since`, including fan-only as busy). Compression has one definition
+  Baseline learning requires ten minutes with every head confirmed off, followed by
+  at least three distinct clean grid reports in the same local half hour. With no learned
+  slots, collect at least three minutes of reports first. A selected idle mode,
+  fan, missing, stale or conflicting report cannot establish off. Large rises need
+  confirmation on another day. The cross-slot median and median absolute deviation
+  screen a new baseline candidate. The median can support display and shedding,
+  but cannot supply qualified watts.
+  Compression has one definition
   (`power.above_compression_floor`) and one debounce (`ElectricalTracker`, settle
   `COMPRESSION_SETTLE_S`, stop `START_DEBOUNCE_S`); plant, `StartCounter`, park duty, COP and
   the assessment all read its `ElectricalEvidence`, which uses only a *learned* baseline slot
-  (`fallback=False`) so cross-slot medians do not invent phantom AC. Shedding keeps its own
+  (`fallback=False`) so cross-slot medians do not invent phantom AC. During brief meter
+  skew, `phase_held` preserves an established thermal phase with unchanged heads for up to
+  `START_DEBOUNCE_S` since the last qualified sample. Never infer watts, duty or a new
+  compressor edge from that continuity. Shedding keeps its own
   best-effort inputs and never waits on qualification. Parked observations are gated by
   `park.park_observation` (solo: settled electrical side; shared: fresh extraction only);
   extraction uses `sensible_w` only when freshly fitted after park entry (`sensible_ts`).
