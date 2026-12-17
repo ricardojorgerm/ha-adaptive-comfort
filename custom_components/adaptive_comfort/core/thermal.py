@@ -56,7 +56,6 @@ from .passive_fit import (
 )
 from .persisted import decode
 from .rls import RLS
-from .tail_decay import Residual
 from .thermal_intervals import (
     DeliveryPhase,
     IntervalKind,
@@ -551,12 +550,14 @@ class ThermalModel:
     ) -> PassiveUpdate:
         """Learn passive rates from the step response to switching off.
 
-        The run's fitted residual is removed first. A settling interval still
-        carries the run's moisture and transient load, so it trains only the
-        fit; a settled one trains like any passive interval.
+        A corrected interval can only inform a proposal. Once the tail has
+        dissipated use the original measurement, including for moisture and
+        transient loads. Identify all releases from the same shutdown.
         """
         if sample.settled:
-            return self._observe_passive(sample.interval, mixing_prior, sample.residual)
+            return self._observe_passive(
+                sample.interval, mixing_prior, sample.interval.start_ts - sample.residual.age_s
+            )
         learner = self.fits[sample.interval.door_open]
         return learner.observe(sample.interval, mixing_prior=mixing_prior, residual=sample.residual)
 
@@ -564,18 +565,16 @@ class ThermalModel:
         self,
         interval: ZoneInterval,
         mixing_prior: float | None,
-        residual: Residual | None = None,
+        quiet_ts: float | None = None,
     ) -> PassiveUpdate:
         basis = self._fit(interval.door_open)
         prior_solution = basis.solution
         trusted = basis.delivery_basis_problem() is None
         learner = self.fits[interval.door_open]
-        update = learner.observe(interval, mixing_prior=mixing_prior, residual=residual)
+        update = learner.observe(interval, mixing_prior=mixing_prior, quiet_ts=quiet_ts)
         if update.accepted:
             if trusted and basis.delivery_basis_problem() is None:
                 phi, y = passive_sample(interval)
-                if residual is not None:
-                    y -= residual.rate_k_per_h
                 self.update_q_transient(y - prior_solution.predict(phi))
             else:
                 self.forget_q_transient(interval.dt_h)

@@ -371,3 +371,79 @@ def test_settling_samples_offset_from_settled_ones_stop_training():
     assert any(u.reason == "settling_biased" for u in updates)
     restored = PassiveFit.from_dict(fit.to_dict())
     assert restored.settling_check.offset() == pytest.approx(fit.settling_check.offset())
+
+
+def test_one_measured_curve_cannot_validate_its_own_candidate():
+    fit = PassiveFit()
+    rows = passive_intervals(hours=3)
+    for interval in rows:
+        fit.observe(interval, quiet_ts=rows[0].start_ts - 2700)
+    assert fit.candidate is not None
+    assert fit.holdout.samples == fit.samples == fit.reliability.blocks == 0
+    assert fit.pending.stats.count == len(rows) - 12
+    restored = PassiveFit.from_dict(fit.to_dict())
+    assert restored.to_dict() == fit.to_dict()
+
+
+@pytest.mark.parametrize(
+    "cycles,proposal,won", [(1, 0.55, False), (2, 0.55, True), (2, 0.05, False)]
+)
+def test_response_prior_must_win_on_later_raw_cycles(cycles, proposal, won):
+    import json
+
+    from custom_components.adaptive_comfort.core.tail_decay import Residual
+
+    fit = PassiveFit()
+    rows = _mixing_holdout()
+    # Paired warm and cool houses identify mixing in the corrected history.
+    for i in range(24):
+        r = rows[0]
+        contrast = 2 if (i // 6) % 2 else -2
+        age = (i % 6 + 1) * 300
+        start = r.start_ts - 86400 + (i // 6) * 7200 + age
+        interval = replace(
+            r,
+            start_ts=start,
+            end_ts=start + 300,
+            t_house_mean=22 + contrast,
+            t_end=22 + (contrast * proposal + 0.2) / 12,
+        )
+        update = fit.observe(interval, residual=Residual(0.2, 0.01, age))
+        assert update.proposal_only
+    assert fit.pending.stats.count == 0 and fit.last_accepted_ts is None
+    assert fit.response.stats.weight <= 4
+    for row in rows[:12]:
+        fit.observe(row)
+    assert fit.response_candidate is not None
+    assert fit.response_candidate.block is fit.candidate.block
+    for i, row in enumerate(rows[12:]):
+        if i == 6:
+            saved = fit.to_dict()
+            fit = PassiveFit.from_dict(json.loads(json.dumps(saved)))
+            assert fit.to_dict() == saved
+        cycle = i // (12 // cycles)
+        shift = (cycle + 1) * 7200
+        fit.observe(
+            replace(row, start_ts=row.start_ts + shift, end_ts=row.end_ts + shift),
+            quiet_ts=rows[12].start_ts + shift - 3000,
+        )
+    assert (fit.committed_response_prior is not None) is won
+    assert fit.samples == 12
+    assert fit.reliability.blocks == 1
+    assert PassiveFit.from_dict(fit.to_dict()).solution == fit.solution
+
+
+@pytest.mark.parametrize("minutes", [15, 30, 60, 120])
+def test_temporary_window_opening_does_not_redefine_outdoor_coupling(minutes):
+    # A window changes outdoor exchange, not the underlying envelope. Test
+    # across a checkpoint, when the first burst already raised holdout MSE.
+    base = _quiet(TRUTH, 24 * 6)
+    fit = _fit(base)
+    opened = _after(base, replace(TRUTH, k_out=0.65), minutes / 60 + 0.01)
+    assert len(opened) == minutes // 5
+    _fit(opened, fit)
+    _fit(_after(opened, TRUTH, 20.0), fit)
+    assert fit.theta[0] == pytest.approx(TRUTH.k_out, abs=0.01)
+    assert fit.theta[1] == pytest.approx(TRUTH.k_mix, abs=0.01)
+    assert fit.theta[2] == pytest.approx(TRUTH.a0, abs=0.02)
+    assert fit.delivery_basis_problem() is None

@@ -211,3 +211,27 @@ def test_cold_bias_with_jitter_noise_and_gaps_preserves_normalized_dynamics(volu
     assert 0.0 < model.confidence(True) <= 1.0
     assert fit.quarantine is None
     assert model.c_eff_wh_per_k == pytest.approx(model.furniture_factor * 0.34 * volume)
+
+
+def test_only_confirmed_raw_readings_update_moisture_and_transient():
+    from custom_components.adaptive_comfort.core.tail_decay import Residual
+    from custom_components.adaptive_comfort.core.thermal_intervals import SettlingSample
+    from tests.thermal_fixtures import Moisture, passive_intervals
+
+    model = ThermalModel.from_dict(_learned().to_dict(), 27.0)
+    fit = model.fits[True]
+    assert fit.delivery_basis_problem() is None
+    start = fit.last_accepted_ts + 7200
+    early, late = passive_intervals(hours=0.25, start_ts=start, moisture=Moisture())[:2]
+    before = model.q_transient, model.moisture.samples
+    update = model.observe_settling(SettlingSample(early, Residual(0.3, 0.01, 2700)))
+    assert update.proposal_only and (model.q_transient, model.moisture.samples) == before
+    control = ThermalModel.from_dict(model.to_dict(), 27.0)
+    model.observe_settling(
+        SettlingSample(late, Residual(0.05, 0.0001, 3000, raw_safe=True), settled=True)
+    )
+    control.observe(IntervalOutcome(late, IntervalKind.PASSIVE))
+    assert model.moisture.samples == before[1] + 1
+    assert model.moisture == control.moisture
+    assert model.q_transient == control.q_transient
+    assert fit.pending.stats == control.fits[True].pending.stats

@@ -17,6 +17,7 @@ last one writing that store layout:
 * ``4a76476`` predictive control with four cumulative approval levels.
 * ``b37ae5c`` signed EWMA baselines before isolated high-slot screening.
 * ``da07833`` passive fits before the settling-sample bias check.
+* ``46eb4cb`` corrected and settled intervals in the same passive statistics.
 """
 
 import json
@@ -94,7 +95,7 @@ def assert_user_state(rt) -> None:
 
 def test_every_released_generation_has_a_fixture():
     assert sorted(p.stem.removeprefix("store_") for p in FIXTURES.glob("store_*.json")) == sorted(
-        [*GENERATIONS, "34c2b0e", "a75b521", "afc9a65", "4a76476", "b37ae5c", "da07833"]
+        [*GENERATIONS, "34c2b0e", "a75b521", "afc9a65", "4a76476", "b37ae5c", "da07833", "46eb4cb"]
     )
 
 
@@ -158,8 +159,18 @@ async def test_migration_is_a_fixed_point(hass, rev):
     assert restored(hass, json.loads(json.dumps(once)))._persist() == once
 
 
+def drop_response(saved: dict) -> None:
+    """46eb4cb ignores the new proposal and validation metadata on save."""
+    for key in ("fit_open", "fit_closed"):
+        fit = saved["zones"]["room"]["thermal"][key]
+        fit.pop("response")
+        for field in ("response", "samples", "cycle_errors", "last_cycle"):
+            fit["holdout"].pop(field)
+
+
 def drop_settling_check(saved: dict) -> None:
     """What a release before ``SettlingCheck`` writes back: it ignores the key."""
+    drop_response(saved)
     for key in ("fit_open", "fit_closed"):
         saved["zones"]["room"]["thermal"][key].pop("settling_check")
 
@@ -297,3 +308,23 @@ async def test_settling_check_restores_fresh_and_downgrades(hass):
     again = restored(hass, saved)
     assert_user_state(again)
     assert again.zones["room"].model.fits[True].settling_check.offset() is None
+
+
+async def test_mixed_settling_checkpoint_is_provisional_and_downgrades(hass):
+    original = released("46eb4cb")
+    stored = original["zones"]["room"]["thermal"]["fit_open"]
+    assert stored["reliability"]["blocks"] >= 3
+    assert stored["settling_check"]["settling"]["n"] > 0
+    rt = restored(hass, original)
+    assert_user_state(rt)
+    fit = rt.zones["room"].model.fits[True]
+    assert fit.quarantine.reason == "mixed_settling_history"
+    assert 0 < fit.response.stats.weight <= 1.0
+    assert fit.samples == fit.pending.stats.count == fit.reliability.blocks == 0
+    assert fit.confidence() == 0 and fit.delivery_basis_problem() == "passive_unlearned"
+    saved = rt._persist()
+    assert restored(hass, saved)._persist() == saved
+    drop_response(saved)
+    again = restored(hass, saved)
+    assert_user_state(again)
+    assert not again.zones["room"].model.fits[True].samples

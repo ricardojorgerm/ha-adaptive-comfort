@@ -151,7 +151,7 @@ async def test_old_or_unqualified_power_cannot_start_a_sibling_decay_record(hass
 
 @pytest.mark.parametrize("mode,sign", [("heat", 1), ("cool", -1)])
 @pytest.mark.parametrize("spikes", [(), (12, 22)])
-async def test_real_debounce_leaves_time_to_learn_before_a_30_minute_restart(
+async def test_real_debounce_preserves_proposals_before_a_30_minute_restart(
     hass, mode, sign, spikes
 ):
     rt = house(hass)
@@ -194,9 +194,15 @@ async def test_real_debounce_leaves_time_to_learn_before_a_30_minute_restart(
     for zone in (west, east):
         rt._update_zone_estimators(zone, ts, 9.0)
         counts = zone.intervals.counts
-        released = counts.get("settled_released", 0) + counts.get("settling_released", 0)
-        assert counts.get("settled_released", 0) > 0, zone.intervals.diagnostics()
-        assert zone.model.fits[True].pending.stats.count == released
+        assert not counts.get("settled_released")
+        fit = zone.model.fits[True]
+        assert fit.response.stats.count == counts["settling_released"] > 0
+        assert fit.pending.stats.count == 0
+        report = zone.learning.report(fit)
+        assert report["last_result"] == "proposal_only"
+        assert report["response_cycles"] == 1
+        assert report["response_intervals"] == counts["settling_released"]
+        assert report["progress_pct"] == 0
 
 
 @pytest.mark.parametrize("mode", ["heat", "cool", "off"])

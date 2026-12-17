@@ -196,7 +196,9 @@ class LearningMonitor:
             if update.block_closed:
                 self.failed_blocks = self.failed_blocks + 1 if update.fit_rejection else 0
             rejection = update.reason or update.fit_rejection
-            self.last_result = rejection or "accepted"
+            self.last_result = rejection or (
+                "proposal_only" if update.proposal_only else "accepted"
+            )
         return rejection
 
     def _attention(self, now: float, fit: PassiveFit) -> Attention | None:
@@ -222,7 +224,11 @@ class LearningMonitor:
             "attention": self.attention,
             "fault": self.fault if self.attention is Attention.INPUT else None,
             "progress_pct": round(fit.validation_progress * 100.0, 1),
-            "intervals_in_block": fit.pending.stats.count,
+            "intervals_in_block": fit.holdout.samples,
+            "response_intervals": fit.response.stats.count,
+            "response_cycles": fit.response.support.episodes,
+            "response_candidate_pending": fit.response_candidate is not None,
+            "response_prior_active": fit.committed_response_prior is not None,
             "intervals_per_block": BLOCK_SAMPLES,
             "learned_intervals": fit.samples,
             "validation_blocks": fit.reliability.blocks,

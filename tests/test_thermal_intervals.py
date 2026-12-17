@@ -521,3 +521,57 @@ def test_a_fabric_tail_is_corrected_out_of_the_whole_quiet_period(slow_k):
             drift += [s.interval.rate_k_per_h - s.residual.rate_k_per_h for s in result.settling]
     assert len(drift) >= 4 * 20
     assert abs(sum(drift) / len(drift) + 0.3) < 0.06
+
+
+def test_repeated_short_fabric_tails_never_certify_their_own_drift():
+    from custom_components.adaptive_comfort.core.thermal import ThermalModel
+
+    model = ThermalModel(30)
+    for i in range(48):
+        builder = ZoneIntervalBuilder()
+        for t in fabric_quiet_period(i, slow_k=0.5, minutes=45):
+            dt = i * 7200
+            result = builder.add(
+                replace(
+                    t,
+                    ts=t.ts + dt,
+                    temp_observed_ts=t.temp_observed_ts + dt,
+                    local_hour=(t.local_hour + dt / 3600) % 24,
+                )
+            )
+            for s in result.settling:
+                assert model.observe_settling(s).proposal_only
+            if result.closed:
+                model.observe(result.closed)
+    fit = model.fits[True]
+    assert fit.response.stats.count >= 200
+    assert fit.response.support.episodes == 48
+    assert fit.response.stats.weight <= 48
+    assert fit.samples == fit.pending.stats.count == fit.holdout.samples == 0
+    assert fit.reliability.blocks == fit.confidence() == fit.validation_progress == 0
+    assert fit.delivery_basis_problem() == "passive_unlearned"
+
+
+@pytest.mark.parametrize("seed", [0, 1, 8])
+@pytest.mark.parametrize("minutes", [60, 90])
+def test_fast_verdict_cannot_validate_an_unresolved_fabric_mode(minutes, seed):
+    samples = settling_samples(
+        ZoneIntervalBuilder(), fabric_quiet_period(seed, slow_k=0.5, minutes=minutes)
+    )
+    assert samples and not any(s.settled for s in samples)
+
+
+def test_withdrawn_verdict_is_rechecked_before_release():
+    builder = ZoneIntervalBuilder()
+    withdrawn = []
+    late = []
+    for tick_ in fabric_quiet_period(0, slow_k=0.5):
+        result = builder.add(tick_)
+        for sample in result.settling:
+            tail = builder.tail
+            if tail and tail.withdrawn and not tail.settled_at(sample.interval.start_ts):
+                withdrawn.append(sample)
+            if sample.settled:
+                late.append(sample)
+    assert withdrawn and not any(s.settled for s in withdrawn)
+    assert late and all(s.residual.raw_safe for s in late)

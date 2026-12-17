@@ -100,7 +100,15 @@ Minimums: Python 3.13 (`pyproject.toml`), Home Assistant 2025.4.0 (`hacs.json`).
   drops the quarantine history and pending rises.
   `store_da07833.json` holds a passive fit before the settling-sample bias check. It
   restores with an empty check. The old reader ignores `settling_check`, so a downgrade
-  only loses that check, which then needs 12 new settled and 12 new settling samples.
+  loses the check and proposal metadata.
+  `store_46eb4cb.json` contains a previously validated fit with corrected intervals.
+  Where the old bias check recorded early samples, their contribution cannot be
+  separated from the raw statistics. Retain the combined history with at most one
+  provisional observation’s weight, clear dependent delivery, moisture and transient
+  summaries, and rebuild validation from raw data. Fits without recorded early samples
+  retain their statistics. Downgrading drops the separate response proposal, its prior
+  centre and shutdown scores. The previous reader can still solve the raw fit. If
+  it saves new mixed history, upgrading again repeats the provisional migration.
 - Before a change to any persisted format ships, add the outgoing release's fixture plus a migration and downgrade test. Never build fixtures from field exports.
 - Physics and planning tests use synthetic trajectories (`core/simulator.py`, `tests/thermal_fixtures.py`, `tests/planning_oracle.py`).
 

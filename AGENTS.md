@@ -140,17 +140,16 @@ and test both disruption and recovery.
   learned: derived watts are prior-scaled. Only whole-plant quiet intervals train the fit.
   Switching off is a step: a room with a residual record (`TailDecay`, from a measured
   quiet start on an external sensor) fits `drift + B·e^(−t/τ)` over its whole quiet period
-  (≤ `MAX_RECORD_S`), adding a slow fabric mode when the record shows one, and settles
-  when its own reports show the run decayed — no fixed time. Every quiet interval on the
-  record (settling, or settled `PASSIVE` marked `held`) waits `SETTLING_RELEASE_S` or the
-  record's end and trains as a `SettlingSample` with the fitted residual subtracted and its
-  variance down-weighting it (refused above `RESIDUAL_MAX_SD_K_H`). A later slow tail that
-  was still above tolerance at the settle withdraws it. Without a measurable record the
-  fixed settle applies: the room's learned coil discharge (`DeliveryBook.settle_s`, 3×
-  fan-off coil τ at +1σ, 15–90 min, after `SETTLE_MIN_EPISODES`) or `PASSIVE_SETTLE_S`.
-  `SettlingCheck` compares early (< `SETTLING_EARLY_S`) and later intervals under the same
-  fit; an offset above `SETTLING_BIAS_K_H` (a slow tail no record could see) stops early
-  ones until it clears. Unsettled samples never train moisture or `q_transient`.
+  (≤ `MAX_RECORD_S`). A quiet interval on the record waits `SETTLING_RELEASE_S` or the
+  record's end. At release, recheck the original settle verdict and bound residuals
+  under both fast and slow decay. Raw learning requires at least `PASSIVE_SETTLE_S`
+  or the learned coil wait if longer. The same floor applies without a measurable record.
+  Only raw intervals enter passive statistics, validation, moisture and `q_transient`.
+  Corrected intervals inform a separate, time-weighted prior centre only. Its candidate
+  uses the ordinary raw statistics and prior precision, and must win on at least two
+  later measured shutdowns and across the holdout block. Once a block closes, remaining
+  raw intervals on that same curve may train the next candidate but cannot score it.
+  `SettlingCheck` suspends proposals when corrected and raw innovations disagree.
   Idle beside a running sibling cannot qualify.
   `DELIVERY`/`TAIL` become sign-checked `delivery` evidence. `q_transient` is never fit.
 - **Inter-room observations** start after the local heads have been off for `PASSIVE_SETTLE_S`.

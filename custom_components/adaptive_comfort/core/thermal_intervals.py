@@ -17,7 +17,7 @@ Each closed interval is classified:
   quiet start that ends known activity (own heads selected, or qualified
   compression) on an external sensor with real report times; startup, gaps,
   clock steps, sensor dropouts and segment changes keep the full settle.
-  These train the passive model directly. A zone left idle while a
+  Only unheld intervals train the passive model directly. A zone left idle while a
   sibling runs is *not* passive.
 * ``DELIVERY`` - this zone selects a compressor direction, with a phase
   (start-up lag, steady, hold) so a lagging response is not read as the
@@ -28,8 +28,8 @@ Each closed interval is classified:
   settling or settled ``PASSIVE`` marked ``held``) waits ``SETTLING_RELEASE_S``
   or until the record ends, and is then released as a ``SettlingSample``: the
   step response to switching off, with the fitted residual (fast coil, plus
-  slow fabric once the record shows one) subtracted so the passive fit
-  learns the drift underneath.
+  slow fabric once the record shows one). Corrected readings can propose
+  parameters. Only confirmed late intervals train and validate the raw fit.
 * ``SIBLING`` - local heads off and settled, one other zone conditioning.
   Exchange evidence only, never passive training or local AC delivery.
 * ``UNSUPPORTED`` - anything else (fan only, unavailable
@@ -297,8 +297,8 @@ class IntervalOutcome:
 class SettlingSample:
     """A whole-plant quiet interval on a residual record, with the run's fitted residual.
 
-    ``settled``: the record judged the run decayed by then (a passive interval
-    held so a slow tail found later can still correct it).
+    ``settled``: eligible for uncorrected learning at release. The original
+    verdict must still stand after checking for slow decay.
     """
 
     interval: ZoneInterval
@@ -539,7 +539,7 @@ class ZoneIntervalBuilder:
             return False
         if self.tail is not None:
             return self.tail.settled_at(ts)
-        return ts - since >= self.fixed_settle_s
+        return ts - since >= max(self.settle_s, self.fixed_settle_s)
 
     def _end_tail(self, outcome: str | None = None) -> None:
         """Close the residual record, counting how its quiet period ended."""
@@ -564,6 +564,14 @@ class ZoneIntervalBuilder:
             if isinstance(residual, str):
                 bump(self.counts, f"settling_refused:{residual}")
                 continue
+            # The fit can withdraw an early verdict while the interval waits.
+            # Even a fast-looking short record can hide slow fabric decay.
+            settled = (
+                settled
+                and tail.settled_at(interval.start_ts)
+                and residual.age_s >= max(self.settle_s, self.fixed_settle_s)
+                and residual.raw_safe
+            )
             bump(self.counts, "settled_released" if settled else "settling_released")
             self._released.append(SettlingSample(interval, residual, settled))
 
@@ -575,7 +583,7 @@ class ZoneIntervalBuilder:
         if quiet_s >= MAX_RECORD_S:
             self._end_tail("record_full")
             return
-        if quiet_s >= self.fixed_settle_s and not self.tail.settled_at(tick.ts):
+        if quiet_s >= max(self.settle_s, self.fixed_settle_s) and not self.tail.settled_at(tick.ts):
             last = self.tail.last
             if last is None or last.reason not in MEASURED_RESIDUAL:
                 self._end_tail()  # nothing measured: the fixed settle takes over

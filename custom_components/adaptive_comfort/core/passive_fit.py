@@ -22,6 +22,11 @@ candidate on exactly the same quiet statistics. It must outperform both
 the ordinary candidate and the incumbent on the following quiet block.
 No sibling measurement is ever added to those statistics.
 
+Corrected shutdown observations can centre another alternative using
+separate, time-weighted statistics. Its predictions must win on at least
+two later shutdowns and across the validation block. Only uncorrected
+observations contribute to reliability, covariance and maturity.
+
 Estimation is one jointly box-constrained ridge (MAP) problem: the prior
 regularizes weakly excited directions (k_mix in a solo zone, harmonics
 collinear with the outdoor swing) and the bounds act jointly through the
@@ -41,7 +46,7 @@ from .numeric import all_finite, finite_float
 from .persisted import bump, counts, decode
 from .rls import BoxRidgeSolution, NormalEquations, solve_box_ridge
 from .stats import DecayingMoments
-from .tail_decay import Residual
+from .tail_decay import MAX_RECORD_S, Residual
 from .thermal_intervals import ZoneInterval
 
 # -- parameters --------------------------------------------------------------------
@@ -113,11 +118,9 @@ BIAS_REVOKE_K_H = 0.3  # twice the 0.15 K/h shadow-release bias target
 # old regime's statistics; k_out-a0 collinearity still slows it to days.
 GAIN_DRIFT_VAR_PER_H = (0.0, 0.0, 0.2**2 / 24.0, *(0.05**2 / 24.0,) * 4)
 DRIFT_MAX_H = 24.0 * 30.0
-# Early quiet intervals (corrected, within SETTLING_EARLY_S of the stop) are
-# checked against later ones under the same fit: a residual too slow for one
-# quiet period to separate from drift (fabric storage) would offset them.
-# Above this, early intervals stop training until the offset clears.
-SETTLING_EARLY_S = 2700.0
+# Separate shutdowns must support a response proposal and independently
+# confirm it. A systematic offset from raw observations suspends proposals.
+MIN_RESPONSE_CYCLES = 2
 SETTLING_BIAS_K_H = 0.15
 SETTLING_CHECK_MIN = 12  # samples of each kind before the offset is judged
 SETTLING_CHECK_HALF_LIFE_S = 7 * 86400.0
@@ -318,6 +321,7 @@ class _Candidate:
     noise_var: float
     solve_noise_var: float
     mixing_prior: float | None = None
+    response_prior: tuple[float, ...] | None = None
 
     def residual(
         self, phi: Sequence[float], y: float, extra_var: float = 0.0
@@ -337,15 +341,32 @@ class HoldoutSummary:
 
 @dataclass
 class _Holdout:
-    """Prequential scores of the block being collected: committed, ordinary and mixing-informed."""
+    """Prequential scores of the block being collected: committed, ordinary, mixing and response."""
 
     weight: float = 0.0
-    sse: list[float] = field(default_factory=lambda: [0.0, 0.0, 0.0])
-    err: list[float] = field(default_factory=lambda: [0.0, 0.0, 0.0])
-    z2: list[float] = field(default_factory=lambda: [0.0, 0.0, 0.0])
+    sse: list[float] = field(default_factory=lambda: [0.0, 0.0, 0.0, 0.0])
+    err: list[float] = field(default_factory=lambda: [0.0, 0.0, 0.0, 0.0])
+    z2: list[float] = field(default_factory=lambda: [0.0, 0.0, 0.0, 0.0])
     sse_zero: float = 0.0
+    samples: int = 0
+    last_cycle: float | None = None
+    # Weighted squared error per measured shutdown, in the same order as sse.
+    cycle_errors: list[list[float]] = field(default_factory=list)
 
-    def add(self, w: float, y: float, scored: Sequence[tuple[float, float] | None]) -> None:
+    def response_wins(self) -> int:
+        return sum(row[3] < min(row[0], row[1]) for row in self.cycle_errors)
+
+    def add(
+        self,
+        w: float,
+        y: float,
+        scored: Sequence[tuple[float, float] | None],
+        quiet_ts: float | None,
+    ) -> None:
+        self.samples += 1
+        if quiet_ts is not None and (self.last_cycle is None or quiet_ts > self.last_cycle):
+            self.cycle_errors.append([0.0] * 4)
+            self.last_cycle = quiet_ts
         self.weight += w
         self.sse_zero += w * y * y
         for i, pair in enumerate(scored):
@@ -353,6 +374,8 @@ class _Holdout:
                 continue
             e, var = pair
             self.sse[i] += w * e * e
+            if quiet_ts is not None and quiet_ts == self.last_cycle:
+                self.cycle_errors[-1][i] += w * e * e
             self.err[i] += w * e
             self.z2[i] += w * e * e / var
 
@@ -371,6 +394,10 @@ class _Holdout:
             "z2": self.z2[:2],
             "mixing": [self.sse[2], self.err[2], self.z2[2]],
             "sse_zero": self.sse_zero,
+            "response": [self.sse[3], self.err[3], self.z2[3]],
+            "samples": self.samples,
+            "cycle_errors": [row.copy() for row in self.cycle_errors],
+            "last_cycle": self.last_cycle,
         }
 
     @classmethod
@@ -387,7 +414,20 @@ class _Holdout:
         ):
             if len(scores) != 2:
                 raise ValueError("invalid holdout")
-            scores.append(float(extra))
+            scores.extend((float(extra), 0.0))
+        for scores, extra in zip(
+            (out.sse, out.err, out.z2), data.get("response", (0, 0, 0)), strict=True
+        ):
+            scores[3] = float(extra)
+        out.samples = int(data.get("samples", 0))
+        out.cycle_errors = [[float(v) for v in row] for row in data.get("cycle_errors", ())]
+        out.last_cycle = finite_float(data.get("last_cycle"))
+        if (
+            not len(out.cycle_errors) <= out.samples < BLOCK_SAMPLES
+            or bool(out.cycle_errors) != (out.last_cycle is not None)
+            or any(len(row) != 4 or not all_finite(row) or min(row) < 0 for row in out.cycle_errors)
+        ):
+            raise ValueError("invalid holdout support")
         values = [out.weight, out.sse_zero, *out.sse, *out.err, *out.z2]
         if not all_finite(values) or min(out.weight, out.sse_zero, *out.sse, *out.z2) < 0:
             raise ValueError("invalid holdout")
@@ -549,6 +589,14 @@ class PassiveUpdate:
     weight: float = 0.0  # robust (Huber) weight the sample entered with
     block_closed: bool = False
     fit_rejection: str | None = None  # an admitted interval can still end a failed check
+    proposal_only: bool = False
+
+
+def _response_prior(raw: Any) -> tuple[float, ...] | None:
+    if not isinstance(raw, (tuple, list)) or len(raw) != N_PARAMS:
+        return None
+    prior = tuple(finite_float(v) for v in raw)
+    return prior if None not in prior and validate_theta(prior) is None else None
 
 
 class PassiveFit:
@@ -573,6 +621,10 @@ class PassiveFit:
         self.candidate: _Candidate | None = None
         self.mixing_candidate: _Candidate | None = None
         self.committed_mixing_prior: float | None = None
+        self.response = _Block.empty()
+        self.response_cycle: float | None = None
+        self.response_candidate: _Candidate | None = None
+        self.committed_response_prior: tuple[float, ...] | None = None
         self.pending = _Block.empty()
         self.holdout = _Holdout()
         self.reliability = Reliability()
@@ -600,7 +652,7 @@ class PassiveFit:
         says nothing about the result of the assessment.
         """
         initial = int(self.candidate is not None or self.samples > 0)
-        blocks = initial + self.reliability.blocks + self.pending.stats.count / BLOCK_SAMPLES
+        blocks = initial + self.reliability.blocks + self.holdout.samples / BLOCK_SAMPLES
         return min(1.0, blocks / (1 + RELIABILITY_MIN_BLOCKS))
 
     @property
@@ -649,9 +701,13 @@ class PassiveFit:
     # -- learning ------------------------------------------------------------------
 
     def _solve(
-        self, stats: NormalEquations, noise_var: float, mixing_prior: float | None = None
+        self,
+        stats: NormalEquations,
+        noise_var: float,
+        mixing_prior: float | None = None,
+        response_prior: tuple[float, ...] | None = None,
     ) -> BoxRidgeSolution | None:
-        prior = self.prior_mean
+        prior = response_prior or self.prior_mean
         if mixing_prior is not None:
             prior = (prior[0], mixing_prior, *prior[2:])
         return solve_box_ridge(
@@ -669,12 +725,13 @@ class PassiveFit:
         *,
         mixing_prior: float | None = None,
         residual: Residual | None = None,
+        quiet_ts: float | None = None,
     ) -> PassiveUpdate:
         """Admit one qualified passive interval: score it held-out, then stage it.
 
         ``residual``: a settling interval's fitted leftover from the last run.
-        It is subtracted from the target, and its variance both widens the
-        held-out score and lowers the interval's weight by inverse variance.
+        Corrected intervals only inform the prior of an alternative candidate.
+        Raw intervals from a measured shutdown share one ``quiet_ts``.
         """
         problem = interval.measurement_problem()
         if problem is not None:
@@ -683,6 +740,9 @@ class PassiveFit:
         phi, y = passive_sample(interval)
         extra_var = 0.0
         if residual is not None:
+            if not 0 <= residual.age_s <= MAX_RECORD_S:
+                bump(self.rejections, "invalid_age")
+                return PassiveUpdate(False, "invalid_age")
             y -= residual.rate_k_per_h
             extra_var = residual.variance
         problem = admission_problem(phi, y) or (
@@ -695,20 +755,39 @@ class PassiveFit:
         var = self.predictive_variance(phi) + extra_var
         # Huber weight: a burst (shower, open window) is down-weighted, never
         # refused outright - hard rejection could lock out a genuine change.
-        # The scale is the larger of the model's own variance and the error it
-        # actually shows out of sample, so a persistent shift (a new appliance)
-        # is learned at full weight rather than treated as a run of outliers.
-        z = abs(e) / math.sqrt(max(var, self.reliability.mse))
+        # Use the fit's predictive uncertainty. A burst can raise held-out
+        # MSE for hours and would otherwise give itself full weight in the
+        # next block. Persistent shifts still release a0 in _close_block.
+        z = abs(e) / math.sqrt(var)
         w = 1.0 if z <= HUBER_Z else HUBER_Z / z
-        settling = residual is not None and residual.age_s < SETTLING_EARLY_S
+        settling = residual is not None
         self.settling_check.add(settling, interval.end_ts, e, w)
         if settling and self.settling_check.biased():
             bump(self.rejections, "settling_biased")
             return PassiveUpdate(False, "settling_biased", e)
         w *= self.noise_var / (self.noise_var + extra_var)
-        ordinary = self.candidate.residual(phi, y, extra_var) if self.candidate else None
-        mixed = self.mixing_candidate.residual(phi, y, extra_var) if self.mixing_candidate else None
-        self.holdout.add(w, y, ((e, var), ordinary, mixed))
+        if residual is not None:
+            # One fitted curve supplies correlated residuals. Integrate their
+            # weights over time so even a full record has at most one vote.
+            cycle = interval.start_ts - residual.age_s
+            block = self.response
+            w *= interval.dt_h * 3600.0 / MAX_RECORD_S
+            block.stats.add(phi, y, w, PASSIVE_FORGET)
+            block.envelope = block.envelope.including(phi)
+            block.support = block.support.observed(interval, cycle != self.response_cycle)
+            self.response_cycle = cycle
+            return PassiveUpdate(True, None, e, w, proposal_only=True)
+
+        # A block may close part-way through a shutdown. Keep the remaining
+        # raw observations for training, but never score a candidate against
+        # the same curve that trained it, even across a checkpoint.
+        cutoff = self.candidate.block.support.last_ts if self.candidate else None
+        if quiet_ts is None or cutoff is None or quiet_ts > cutoff:
+            scores = tuple(
+                c.residual(phi, y) if c else None
+                for c in (self.candidate, self.mixing_candidate, self.response_candidate)
+            )
+            self.holdout.add(w, y, ((e, var), *scores), quiet_ts)
         new_episode = self._last_end_ts is None or (
             interval.start_ts - self._last_end_ts > EPISODE_GAP_S
         )
@@ -716,7 +795,7 @@ class PassiveFit:
         self.pending.stats.add(phi, y, w, PASSIVE_FORGET)
         self.pending.envelope = self.pending.envelope.including(phi)
         self.pending.support = self.pending.support.observed(interval, new_episode)
-        closed = self.pending.stats.count >= BLOCK_SAMPLES
+        closed = self.holdout.samples >= BLOCK_SAMPLES
         rejection = None
         if closed:
             before = self.rejections.copy()
@@ -725,15 +804,19 @@ class PassiveFit:
         return PassiveUpdate(True, None, e, w, closed, rejection)
 
     def _candidate(
-        self, block: _Block, solve_var: float, mixing_prior: float | None = None
+        self,
+        block: _Block,
+        solve_var: float,
+        mixing_prior: float | None = None,
+        response_prior: tuple[float, ...] | None = None,
     ) -> _Candidate | None:
-        solution = self._solve(block.stats, solve_var, mixing_prior)
+        solution = self._solve(block.stats, solve_var, mixing_prior, response_prior)
         problem = _solution_problem(solution, block.envelope)
         if solution is None or problem is not None:
             bump(self.rejections, problem or "solve_failed")
             return None
         noise = _residual_variance(block.stats, solution.theta)
-        return _Candidate(block, solution, noise, solve_var, mixing_prior)
+        return _Candidate(block, solution, noise, solve_var, mixing_prior, response_prior)
 
     def _stage_mixing(self, prior: float | None) -> None:
         # Change only the prior centre, never its precision or the observations.
@@ -741,6 +824,21 @@ class PassiveFit:
         if self.candidate is not None and prior is not None:
             self.mixing_candidate = self._candidate(
                 self.candidate.block, self.candidate.solve_noise_var, prior
+            )
+
+    def _stage_response(self) -> None:
+        """Freeze a prior centre only. Its precision and all fit statistics stay raw."""
+        self.response_candidate = None
+        if (
+            self.candidate is None
+            or self.response.support.episodes < MIN_RESPONSE_CYCLES
+            or self.settling_check.biased()
+        ):
+            return
+        proposal = self._solve(self.response.stats, FIT_NOISE_K_H**2)
+        if proposal is not None and _solution_problem(proposal, self.response.envelope) is None:
+            self.response_candidate = self._candidate(
+                self.candidate.block, self.candidate.solve_noise_var, response_prior=proposal.theta
             )
 
     def _promote(self, mixing_prior: float | None) -> HoldoutSummary:
@@ -755,11 +853,20 @@ class PassiveFit:
             mixed = self.holdout.summary(2)
             if mixed.mse < min(scored.mse, challenger.mse) * (1.0 - SKILL_TARGET):
                 candidate, challenger = self.mixing_candidate, mixed
+        if (
+            self.response_candidate is not None
+            and self.holdout.response_wins() >= MIN_RESPONSE_CYCLES
+            and not self.settling_check.biased()
+        ):
+            response = self.holdout.summary(3)
+            if response.mse < min(scored.mse, challenger.mse) * (1.0 - SKILL_TARGET):
+                candidate, challenger = self.response_candidate, response
         if challenger.mse > scored.mse * (1.0 + HOLDOUT_REL_TOL) + HOLDOUT_ABS_TOL:
             bump(self.rejections, "holdout_worse")
             return scored
         self.committed = candidate.block
         self.committed_mixing_prior = candidate.mixing_prior
+        self.committed_response_prior = candidate.response_prior
         self.solution = candidate.solution
         self.noise_var = candidate.noise_var
         self.solve_noise_var = candidate.solve_noise_var
@@ -777,6 +884,7 @@ class PassiveFit:
         merged = self._drifted_committed(shift_var).merged(self.pending, PASSIVE_FORGET)
         self.candidate = self._candidate(merged, self.noise_var)
         self._stage_mixing(mixing_prior)
+        self._stage_response()
         self.pending = _Block.empty()
         self.holdout = _Holdout()
 
@@ -823,6 +931,16 @@ class PassiveFit:
             "rejections": dict(self.rejections),
             "quarantine": None if self.quarantine is None else self.quarantine.to_dict(),
             "settling_check": self.settling_check.to_dict(),
+            "response": {
+                "block": self.response.to_dict() if self.response.stats.count else None,
+                "cycle": self.response_cycle,
+                "committed_prior": list(self.committed_response_prior)
+                if self.committed_response_prior
+                else None,
+                "candidate_prior": list(self.response_candidate.response_prior)
+                if self.response_candidate
+                else None,
+            },
         }
 
     @classmethod
@@ -846,6 +964,31 @@ class PassiveFit:
         if committed is None:
             fit.quarantine = Quarantine("corrupt_statistics", "restore")
             return fit
+        check = decode(SettlingCheck.from_dict, data.get("settling_check"))
+        response = data.get("response")
+        if "response" not in data and check is not None and check.settling.count:
+            # 46eb4cb combined corrected and uncorrected observations in
+            # inseparable sums. Keep at most one provisional vote from them.
+            old = data.get("candidate")
+            candidate = (
+                decode(_Block.from_dict, old.get("block")) if isinstance(old, dict) else None
+            )
+            block = candidate or committed
+            pending = decode(_Block.from_dict, data.get("pending"))
+            if pending is not None:
+                block = block.merged(pending, PASSIVE_FORGET)
+            if block.stats.count:
+                fit.response = replace(
+                    block,
+                    stats=block.stats.scaled(1.0 / max(1.0, block.stats.weight)),
+                    support=replace(block.support, episodes=1),
+                )
+            fit.quarantine = Quarantine("mixed_settling_history", "restore")
+            return fit
+        if not isinstance(response, dict):
+            response = {}
+        fit.response = decode(_Block.from_dict, response.get("block")) or _Block.empty()
+        fit.response_cycle = finite_float(response.get("cycle"))
         if committed.stats.count > 0:
             if solve_noise is None or not NOISE_FLOOR_K_H**2 <= solve_noise <= NOISE_CEIL_K_H**2:
                 fit.quarantine = Quarantine("invalid_solve_variance", "restore")
@@ -854,7 +997,13 @@ class PassiveFit:
             if data.get("committed_mixing_prior") is not None and prior is None:
                 fit.quarantine = Quarantine("invalid_mixing_prior", "restore")
                 return fit
-            solution = fit._solve(committed.stats, solve_noise, prior)
+            centre = _response_prior(response.get("committed_prior"))
+            if response.get("committed_prior") is not None and (
+                centre is None or prior is not None
+            ):
+                fit.quarantine = Quarantine("invalid_response_prior", "restore")
+                return fit
+            solution = fit._solve(committed.stats, solve_noise, prior, centre)
             problem = _solution_problem(solution, committed.envelope)
             if problem is not None or solution is None:
                 theta = None if solution is None else solution.theta
@@ -863,19 +1012,27 @@ class PassiveFit:
             fit.committed, fit.solution, fit.noise_var = committed, solution, noise_var
             fit.solve_noise_var = solve_noise
             fit.committed_mixing_prior = prior
+            fit.committed_response_prior = centre
             fit.reliability = decode(Reliability.from_dict, data.get("reliability")) or (
                 Reliability()
             )
         if fit.quarantine is None:
             fit.quarantine = decode(Quarantine.from_dict, data.get("quarantine"))
-        fit.settling_check = decode(SettlingCheck.from_dict, data.get("settling_check")) or (
-            SettlingCheck()
-        )
+        fit.settling_check = check or SettlingCheck()
         fit._restore_candidate(data.get("candidate"))
         pending = decode(_Block.from_dict, data.get("pending"))
         holdout = decode(_Holdout.from_dict, data.get("holdout"))
         if pending is not None and holdout is not None:
+            if "samples" not in data["holdout"]:
+                holdout.samples = pending.stats.count
+            if holdout.samples > pending.stats.count or holdout.samples >= BLOCK_SAMPLES:
+                return fit
             fit.pending, fit.holdout = pending, holdout
+            centre = _response_prior(response.get("candidate_prior"))
+            if fit.candidate and centre and "response" in data["holdout"]:
+                fit.response_candidate = fit._candidate(
+                    fit.candidate.block, fit.candidate.solve_noise_var, response_prior=centre
+                )
             if "mixing" in data["holdout"]:
                 prior = finite_float(data.get("candidate_mixing_prior"), K_MIX_MIN, K_MIX_MAX)
                 fit._stage_mixing(prior)
@@ -971,6 +1128,12 @@ class PassiveFit:
             "mixing_prior_h": self.committed_mixing_prior,
             "mixing_candidate_pending": self.mixing_candidate is not None,
             "pending_samples": self.pending.stats.count,
+            "validation_samples": self.holdout.samples,
+            "validation_cycles": len(self.holdout.cycle_errors),
+            "response_samples": self.response.stats.count,
+            "response_cycles": self.response.support.episodes,
+            "response_candidate_pending": self.response_candidate is not None,
+            "response_prior_active": self.committed_response_prior is not None,
             "rejections": dict(self.rejections),
             "quarantine": None if self.quarantine is None else self.quarantine.to_dict(),
         }

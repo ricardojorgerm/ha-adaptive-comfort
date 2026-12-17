@@ -49,7 +49,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import StrEnum
 from itertools import pairwise
 
@@ -185,6 +185,10 @@ class Residual:
     rate_k_per_h: float
     variance: float
     age_s: float  # interval start, seconds after the plant fell silent
+    raw_safe: bool = False  # independently bounded even with a slow mode
+
+    def within_tolerance(self) -> bool:
+        return abs(self.rate_k_per_h) + Z * math.sqrt(self.variance) <= RATE_TOL_K_H
 
 
 def _fit(times_h: Sequence[float], temps: Sequence[float], *taus_s: float) -> _Fit | None:
@@ -333,7 +337,15 @@ class TailDecay:
             # two grid points still bounds the tail at both of its neighbours.
             bracket = tuple(fits[max(index[0] - 1, 0) : index[-1] + 2])
         else:
-            bracket = tuple(fits[i] for i in index)
+            # At a coarse grid edge a single slow time constant can win
+            # narrowly and suggest unrealistically precise drift. Include
+            # its neighbours at the same fast time constant as in 1-D.
+            neighbours = set()
+            for i in index:
+                fast, slow = fits[i].taus_s
+                j = SLOW_TAU_S.index(slow)
+                neighbours.update((fast, t) for t in SLOW_TAU_S[max(0, j - 1) : j + 2])
+            bracket = tuple(f for f in fits if f.taus_s in neighbours)
         return _Analysis(best, bracket, sigma2, plausible)
 
     def _lingering(self, fast: _Analysis) -> list[_Fit]:
@@ -423,14 +435,34 @@ class TailDecay:
         if at_ts - self.quiet_ts < MIN_DWELL_S:
             return [TailReason.DWELL.value] * len(spans)
         analysis = self._analysis(_FAST_GRID)
-        slow = self.withdrawn or self._late_fits()
-        if not isinstance(analysis, TailReason) and (slow or self._lingering(analysis)):
-            analysis = self._analysis(_TWO_MODE_GRID)
         if isinstance(analysis, TailReason):
             return [analysis.value] * len(spans)
-        return [
-            analysis.residual(start - self.quiet_ts, end - self.quiet_ts) for start, end in spans
-        ]
+        slow = self.withdrawn or self._late_fits() or self._lingering(analysis)
+        # A fast-only correction can be useful for proposals even when a
+        # second mode is indistinguishable from drift. Raw validation needs
+        # a bound under that alternative too, even before a visible bend.
+        check = None
+        if slow or any(self.settled_at(start) for start, _ in spans):
+            check = self._analysis(_TWO_MODE_GRID)
+            if slow:
+                if isinstance(check, TailReason):
+                    return [check.value] * len(spans)
+                analysis = check
+        results = []
+        for start, end in spans:
+            t0, t1 = start - self.quiet_ts, end - self.quiet_ts
+            residual = analysis.residual(t0, t1)
+            if (
+                isinstance(residual, Residual)
+                and self.settled_at(start)
+                and isinstance(check, _Analysis)
+                and residual.within_tolerance()
+            ):
+                bound = check.residual(t0, t1)
+                if isinstance(bound, Residual) and bound.within_tolerance():
+                    residual = replace(residual, raw_safe=True)
+            results.append(residual)
+        return results
 
     def diagnostics(self) -> dict:
         last = self.last

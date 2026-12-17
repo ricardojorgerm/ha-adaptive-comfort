@@ -1582,8 +1582,8 @@ class AdaptiveComfortRuntime:
     ) -> None:
         """One synchronized thermal tick; learn from the interval it closes, if any.
 
-        Passive parameters learn from whole-plant quiet intervals: settled
-        ones directly, settling ones once the run's residual is fitted. Delivery is sign-checked against the selected direction
+        Raw settled intervals validate the fit. Corrected intervals inform
+        proposals only. Delivery is sign-checked against the selected direction
         before any magnitude is published (``zone.delivery``, ``sensible_w``).
         """
         tick = self._thermal_tick(zone, now_ts, local_hour, solar_scale, rain_sink_k_per_h)
