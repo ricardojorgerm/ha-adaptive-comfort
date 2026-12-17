@@ -142,8 +142,10 @@ and test both disruption and recovery.
   quiet start on an external sensor) fits `drift + B·e^(−t/τ)` over its whole quiet period
   (≤ `MAX_RECORD_S`). A quiet interval on the record waits `SETTLING_RELEASE_S` or the
   record's end. At release, recheck the original settle verdict and bound residuals
-  under both fast and slow decay. Raw learning requires at least `PASSIVE_SETTLE_S`
-  or the learned coil wait if longer. The same floor applies without a measurable record.
+  under both fast and slow decay. Measured intervals can qualify before 45 minutes
+  when the residual bound is at most `RATE_TOL_K_H`. Weight them by the remaining
+  uncertainty. Only without a measurable record does raw learning wait for
+  `PASSIVE_SETTLE_S` or the learned coil wait if longer.
   Only raw intervals enter passive statistics, validation, moisture and `q_transient`.
   Corrected intervals inform a separate, time-weighted prior centre only. Its candidate
   uses the ordinary raw statistics and prior precision, and must win on at least two

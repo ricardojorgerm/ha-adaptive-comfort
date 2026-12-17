@@ -443,6 +443,7 @@ class ZoneIntervalBuilder:
         self._tail_key: tuple | None = None
         self._settling: list[tuple[ZoneInterval, bool]] = []  # held, with settled flag
         self._released: list[SettlingSample] = []
+        self._last_release: dict | None = None
         self._activity_seen = False  # a quiet start is timed only after known activity
         self._ticks: list[ThermalTick] = []
         self._last_ts: float | None = None
@@ -564,14 +565,15 @@ class ZoneIntervalBuilder:
             if isinstance(residual, str):
                 bump(self.counts, f"settling_refused:{residual}")
                 continue
-            # The fit can withdraw an early verdict while the interval waits.
-            # Even a fast-looking short record can hide slow fabric decay.
-            settled = (
-                settled
-                and tail.settled_at(interval.start_ts)
-                and residual.age_s >= max(self.settle_s, self.fixed_settle_s)
-                and residual.raw_safe
-            )
+            # The original verdict must still stand. A measured bound
+            # replaces the fallback clock only on this complete record.
+            settled = settled and tail.settled_at(interval.start_ts) and residual.raw_safe
+            self._last_release = {
+                "quiet_ts": tail.quiet_ts,
+                "interval_start_ts": interval.start_ts,
+                "raw_bound_k_per_h": residual.raw_bound_k_per_h,
+                "settled": settled,
+            }
             bump(self.counts, "settled_released" if settled else "settling_released")
             self._released.append(SettlingSample(interval, residual, settled))
 
@@ -748,6 +750,7 @@ class ZoneIntervalBuilder:
             "off_since": self.off_since,
             "tail_decay": None if self.tail is None else self.tail.diagnostics(),
             "settling_held": len(self._settling),
+            "last_release": self._last_release,
             "exchange": self.exchange.summary() | self.exchange.to_dict(),
             "open_start_ts": self.open_start_ts,
             "open_ticks": len(self._ticks),

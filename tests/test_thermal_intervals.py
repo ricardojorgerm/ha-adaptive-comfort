@@ -575,3 +575,85 @@ def test_withdrawn_verdict_is_rechecked_before_release():
                 late.append(sample)
     assert withdrawn and not any(s.settled for s in withdrawn)
     assert late and all(s.residual.raw_safe for s in late)
+
+
+def _measured_shutdowns(sign, *, cycles, minutes=42, quantum=FINE_STEP_K, noise=0.001):
+    """Known 1R1C drift plus a three-minute coil transient, sampled every minute."""
+    rng = random.Random(12)
+    mode = ZoneActivity.HEAT if sign > 0 else ZoneActivity.COOL
+    for i in range(cycles):
+        ts = TS0 + i * 7200
+        outdoor = 22 - sign * (3.25 + 2.25 * math.sin(1.7 * i))
+
+        def report(m, value, running=False, *, ts=ts, outdoor=outdoor):
+            stamp = ts + 60 * m
+            return tick(
+                stamp,
+                value,
+                temp_observed_ts=stamp,
+                activity=mode if running else OFF,
+                compression_active=running,
+                plant_quiet=not running,
+                t_out=outdoor,
+                t_house=None,
+            )
+
+        yield report(-1, 22, True)
+        for m in range(minutes):
+            # Exact solution with k_out = 0.12/h and exponentially fading input.
+            drift = math.exp(-0.12 * m / 60)
+            true = outdoor + (22 - outdoor) * drift + sign * 0.12 * (drift - math.exp(-m / 3))
+            reading = round((true + rng.gauss(0, noise)) / quantum) * quantum
+            yield report(m, reading)
+        yield report(minutes, reading, True)
+
+
+@pytest.mark.parametrize("sign", [1, -1], ids=["heat", "cool"])
+def test_short_shutdowns_validate_raw_drift_across_independent_cycles(sign):
+    from custom_components.adaptive_comfort.core.tail_decay import RATE_TOL_K_H
+    from custom_components.adaptive_comfort.core.thermal import ThermalModel
+
+    builder = ZoneIntervalBuilder()
+    builder.learned_settle_s = 90 * 60  # only relevant if evidence is missing
+    model = ThermalModel(30)
+    stops = set()
+    for item in _measured_shutdowns(sign, cycles=48):
+        result = builder.add(item)
+        for sample in result.settling:
+            update = model.observe_settling(sample)
+            if sample.settled:
+                assert update.accepted and not update.proposal_only
+                assert sample.residual.age_s < PASSIVE_SETTLE_S
+                assert sample.residual.raw_bound_k_per_h <= RATE_TOL_K_H
+                stops.add(sample.interval.start_ts - sample.residual.age_s)
+        if result.closed:
+            assert model.observe(result.closed).passive is None
+        if len(stops) <= 1:
+            assert model.confidence(True) == 0
+    fit = model.fits[True]
+    assert len(stops) >= 12
+    assert fit.reliability.blocks >= 3 and fit.confidence() > 0
+    assert fit.delivery_basis_problem() is None
+    assert fit.theta[0] == pytest.approx(0.12, abs=0.01)
+    assert fit.response.stats.count > 0
+
+
+def test_a_precise_short_stop_can_qualify_while_coarse_readings_cannot():
+    precise = settling_samples(
+        ZoneIntervalBuilder(),
+        _measured_shutdowns(1, cycles=8, minutes=27, quantum=0.001, noise=0.0001),
+    )
+    assert any(s.settled for s in precise)
+    builder = ZoneIntervalBuilder()
+    coarse = settling_samples(builder, _measured_shutdowns(1, cycles=8, quantum=0.1, noise=0.01))
+    assert not any(s.settled for s in coarse)
+    assert not builder.counts.get("settled_released")
+
+
+def test_no_record_keeps_the_fixed_floor_and_longer_learned_wait():
+    for learned, expected in [(15, 45), (75, 75)]:
+        builder = ZoneIntervalBuilder()
+        builder.learned_settle_s = learned * 60
+        outcomes = closed(run(builder, quiet_run(90)))
+        first = next(o for o in outcomes if o.kind is IntervalKind.PASSIVE)
+        assert first.interval.start_ts - TS0 == expected * 60

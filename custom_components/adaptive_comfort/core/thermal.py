@@ -554,9 +554,13 @@ class ThermalModel:
         dissipated use the original measurement, including for moisture and
         transient loads. Identify all releases from the same shutdown.
         """
-        if sample.settled:
+        bound = sample.residual.raw_bound_k_per_h
+        if sample.settled and bound is not None:
             return self._observe_passive(
-                sample.interval, mixing_prior, sample.interval.start_ts - sample.residual.age_s
+                sample.interval,
+                mixing_prior,
+                quiet_ts=sample.interval.start_ts - sample.residual.age_s,
+                raw_bound_k_per_h=bound,
             )
         learner = self.fits[sample.interval.door_open]
         return learner.observe(sample.interval, mixing_prior=mixing_prior, residual=sample.residual)
@@ -565,13 +569,20 @@ class ThermalModel:
         self,
         interval: ZoneInterval,
         mixing_prior: float | None,
+        *,
         quiet_ts: float | None = None,
+        raw_bound_k_per_h: float = 0.0,
     ) -> PassiveUpdate:
         basis = self._fit(interval.door_open)
         prior_solution = basis.solution
         trusted = basis.delivery_basis_problem() is None
         learner = self.fits[interval.door_open]
-        update = learner.observe(interval, mixing_prior=mixing_prior, quiet_ts=quiet_ts)
+        update = learner.observe(
+            interval,
+            mixing_prior=mixing_prior,
+            quiet_ts=quiet_ts,
+            raw_bound_k_per_h=raw_bound_k_per_h,
+        )
         if update.accepted:
             if trusted and basis.delivery_basis_problem() is None:
                 phi, y = passive_sample(interval)

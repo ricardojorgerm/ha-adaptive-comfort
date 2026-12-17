@@ -227,11 +227,13 @@ def test_only_confirmed_raw_readings_update_moisture_and_transient():
     update = model.observe_settling(SettlingSample(early, Residual(0.3, 0.01, 2700)))
     assert update.proposal_only and (model.q_transient, model.moisture.samples) == before
     control = ThermalModel.from_dict(model.to_dict(), 27.0)
-    model.observe_settling(
-        SettlingSample(late, Residual(0.05, 0.0001, 3000, raw_safe=True), settled=True)
+    measured = model.observe_settling(
+        SettlingSample(late, Residual(0.05, 0.0001, 3000, raw_bound_k_per_h=0.07), settled=True)
     )
-    control.observe(IntervalOutcome(late, IntervalKind.PASSIVE))
+    raw = control.observe(IntervalOutcome(late, IntervalKind.PASSIVE)).passive
     assert model.moisture.samples == before[1] + 1
     assert model.moisture == control.moisture
     assert model.q_transient == control.q_transient
-    assert fit.pending.stats == control.fits[True].pending.stats
+    assert measured.innovation_k_per_h == raw.innovation_k_per_h
+    assert 0 < measured.weight < raw.weight
+    assert fit.pending.stats.count == control.fits[True].pending.stats.count

@@ -46,7 +46,7 @@ from .numeric import all_finite, finite_float
 from .persisted import bump, counts, decode
 from .rls import BoxRidgeSolution, NormalEquations, solve_box_ridge
 from .stats import DecayingMoments
-from .tail_decay import MAX_RECORD_S, Residual
+from .tail_decay import MAX_RECORD_S, RATE_TOL_K_H, Residual
 from .thermal_intervals import ZoneInterval
 
 # -- parameters --------------------------------------------------------------------
@@ -726,6 +726,7 @@ class PassiveFit:
         mixing_prior: float | None = None,
         residual: Residual | None = None,
         quiet_ts: float | None = None,
+        raw_bound_k_per_h: float = 0.0,
     ) -> PassiveUpdate:
         """Admit one qualified passive interval: score it held-out, then stage it.
 
@@ -737,6 +738,9 @@ class PassiveFit:
         if problem is not None:
             bump(self.rejections, problem)
             return PassiveUpdate(False, problem)
+        if not 0 <= raw_bound_k_per_h <= RATE_TOL_K_H:
+            bump(self.rejections, "residual_uncertain")
+            return PassiveUpdate(False, "residual_uncertain")
         phi, y = passive_sample(interval)
         extra_var = 0.0
         if residual is not None:
@@ -765,7 +769,10 @@ class PassiveFit:
         if settling and self.settling_check.biased():
             bump(self.rejections, "settling_biased")
             return PassiveUpdate(False, "settling_biased", e)
-        w *= self.noise_var / (self.noise_var + extra_var)
+        # Longer records tend to narrow the bound. Discount uncertain
+        # measurements by their worst-case squared bias, without changing
+        # the raw target or inflating the forecast's calibration variance.
+        w *= self.noise_var / (self.noise_var + extra_var + raw_bound_k_per_h**2)
         if residual is not None:
             # One fitted curve supplies correlated residuals. Integrate their
             # weights over time so even a full record has at most one vote.

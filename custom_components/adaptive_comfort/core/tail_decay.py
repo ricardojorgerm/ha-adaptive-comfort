@@ -43,6 +43,9 @@ this test and the fixed settle's assumption.
 
 A verdict on instant t may use reports after t (an interval is judged at
 its close); the earliest settled instant latches for the quiet period.
+Before raw learning, profile the interval's residual over fast decay
+times for each possible slow time. This guards against a slow component
+that still looks like drift on a short record.
 """
 
 from __future__ import annotations
@@ -78,6 +81,8 @@ RESIDUAL_MAX_SD_K_H = 0.25
 MIN_RESOLUTION_K = 1e-3  # no sensor is trusted finer than this, however it reports
 Z = 2.0  # amplitude confidence
 Z_TAU = 3.3  # roughly 0.1% two-sided per look, since each minute tests again
+Z_RAW = 2.58  # nominal two-sided 99% profile for a single residual rate
+REFINEMENTS = 4  # bisect the fast grid around each slow mode's best fit
 _MAX_RHO = 0.8  # caps the correlation inflation at 9x
 
 _TAU_GRID_S = tuple(
@@ -158,6 +163,7 @@ class _Analysis:
     bracket: tuple[_Fit, ...]  # every τ the data do not reject (widened one grid point in 1-D)
     sigma2: float
     plausible: float  # SSE bound of the τ the data do not reject
+    fits: tuple[_Fit, ...]
 
     def spread(self, fit: _Fit) -> float:
         return Z * math.sqrt(self.sigma2 * fit.tail_var)
@@ -185,10 +191,11 @@ class Residual:
     rate_k_per_h: float
     variance: float
     age_s: float  # interval start, seconds after the plant fell silent
-    raw_safe: bool = False  # independently bounded even with a slow mode
+    raw_bound_k_per_h: float | None = None
 
-    def within_tolerance(self) -> bool:
-        return abs(self.rate_k_per_h) + Z * math.sqrt(self.variance) <= RATE_TOL_K_H
+    @property
+    def raw_safe(self) -> bool:
+        return self.raw_bound_k_per_h is not None and 0 <= self.raw_bound_k_per_h <= RATE_TOL_K_H
 
 
 def _fit(times_h: Sequence[float], temps: Sequence[float], *taus_s: float) -> _Fit | None:
@@ -224,6 +231,20 @@ def _correlation_inflation(residuals: Sequence[float]) -> float:
     rho = math.fsum(a * b for a, b in pairwise(residuals)) / energy
     rho = min(max(rho, 0.0), _MAX_RHO)
     return (1.0 + rho) / (1.0 - rho)
+
+
+def _noise_variance(fit: _Fit, resolution: float) -> float:
+    dof = len(fit.residuals) - 2 - 2 * len(fit.taus_s)
+    return max(resolution**2 / 12.0, fit.sse / dof) * _correlation_inflation(fit.residuals)
+
+
+def _raw_bound(profile: Sequence[tuple[_Fit, float]], t0: float, t1: float) -> float:
+    """Largest absolute interval rate consistent with the residual profile."""
+    dt_h = (t1 - t0) / 3600.0
+    return max(
+        (abs(fit.change(t0, t1)) + math.sqrt(budget * max(0.0, fit.change_var(t0, t1)))) / dt_h
+        for fit, budget in profile
+    )
 
 
 def _resolution_k(temps: Sequence[float]) -> float | None:
@@ -328,8 +349,7 @@ class TailDecay:
         if not fits:
             return TailReason.FEW_REPORTS
         best = min(fits, key=lambda f: f.sse)
-        sigma2 = max(resolution**2 / 12.0, best.sse / (n - 2 - 2 * len(best.taus_s)))
-        sigma2 *= _correlation_inflation(best.residuals)
+        sigma2 = _noise_variance(best, resolution)
         plausible = best.sse + Z_TAU * Z_TAU * sigma2
         index = [i for i, f in enumerate(fits) if f.sse <= plausible]
         if len(best.taus_s) == 1:
@@ -346,7 +366,51 @@ class TailDecay:
                 j = SLOW_TAU_S.index(slow)
                 neighbours.update((fast, t) for t in SLOW_TAU_S[max(0, j - 1) : j + 2])
             bracket = tuple(f for f in fits if f.taus_s in neighbours)
-        return _Analysis(best, bracket, sigma2, plausible)
+        return _Analysis(best, bracket, sigma2, plausible, tuple(fits))
+
+    def _raw_profile(self, analysis: _Analysis) -> list[tuple[_Fit, float]]:
+        """Profile the remaining heat separately under every slow time constant.
+
+        For a fixed pair of decay times the least-squares cost of changing
+        the interval temperature by delta is delta² / change_var. A pair
+        already above the minimum SSE has less of the confidence region
+        left for that change. Keep even the least favourable slow mode.
+        Refine the fast time locally so a coil between grid points cannot
+        masquerade as an opposing fabric contribution.
+        """
+        resolution = _resolution_k(self._temps)
+        if resolution is None:
+            return []
+        profile = []
+        for slow in SLOW_TAU_S:
+            fits = [f for f in analysis.fits if f.tau_s == slow]
+            if not fits:
+                return []
+            i = min(range(len(fits)), key=lambda j: fits[j].sse)
+            best = fits[i]
+            lo = fits[max(0, i - 1)].taus_s[0]
+            hi = fits[min(len(fits) - 1, i + 1)].taus_s[0]
+            for _ in range(REFINEMENTS):
+                centre = best.taus_s[0]
+                left, right = (lo + centre) / 2, (centre + hi) / 2
+                for fast in (left, right):
+                    if fast == centre:
+                        continue
+                    trial = _fit(self._times_h, self._temps, fast, slow)
+                    if trial is None:
+                        return []
+                    fits.append(trial)
+                    if trial.sse < best.sse:
+                        best = trial
+                if best.taus_s[0] < centre:
+                    hi = centre
+                elif best.taus_s[0] > centre:
+                    lo = centre
+                else:
+                    lo, hi = left, right
+            limit = best.sse + Z_RAW**2 * _noise_variance(best, resolution)
+            profile.extend((f, limit - f.sse) for f in fits if f.sse <= limit)
+        return profile
 
     def _lingering(self, fast: _Analysis) -> list[_Fit]:
         """Slow exponentials the data do not reject whose amplitude is significant."""
@@ -441,9 +505,12 @@ class TailDecay:
         # A fast-only correction can be useful for proposals even when a
         # second mode is indistinguishable from drift. Raw validation needs
         # a bound under that alternative too, even before a visible bend.
-        check = None
-        if slow or any(self.settled_at(start) for start, _ in spans):
+        profile = []
+        validate = any(self.settled_at(start) for start, _ in spans)
+        if slow or validate:
             check = self._analysis(_TWO_MODE_GRID)
+            if validate and isinstance(check, _Analysis):
+                profile = self._raw_profile(check)
             if slow:
                 if isinstance(check, TailReason):
                     return [check.value] * len(spans)
@@ -452,15 +519,12 @@ class TailDecay:
         for start, end in spans:
             t0, t1 = start - self.quiet_ts, end - self.quiet_ts
             residual = analysis.residual(t0, t1)
-            if (
-                isinstance(residual, Residual)
-                and self.settled_at(start)
-                and isinstance(check, _Analysis)
-                and residual.within_tolerance()
-            ):
-                bound = check.residual(t0, t1)
-                if isinstance(bound, Residual) and bound.within_tolerance():
-                    residual = replace(residual, raw_safe=True)
+            if isinstance(residual, Residual) and self.settled_at(start) and profile:
+                bound = max(
+                    abs(residual.rate_k_per_h) + Z * math.sqrt(residual.variance),
+                    _raw_bound(profile, t0 - FIT_SKIP_S, t1 - FIT_SKIP_S),
+                )
+                residual = replace(residual, raw_bound_k_per_h=bound)
             results.append(residual)
         return results
 
