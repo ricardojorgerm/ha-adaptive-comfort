@@ -205,7 +205,8 @@ async def test_real_debounce_preserves_proposals_before_a_30_minute_restart(
         assert report["last_result"] == "proposal_only"
         assert report["response_cycles"] == 1
         assert report["response_intervals"] == counts["settling_released"]
-        assert report["progress_pct"] == 0
+        assert report["raw_progress_pct"] == 0
+        assert report["progress_pct"] == 8.3
         review = report["last_shutdown"]
         assert review["validation_blocker"] == "residual_bound_too_high"
         assert review["settled_intervals"] == 0
@@ -261,3 +262,60 @@ async def test_step_keeps_temperature_paths_but_never_supplies_energy(hass, mode
     assert west_result.closed.energy_wh is east_result.closed.energy_wh is None
     key = predictor.StratumKey("west", phase, None, 5)
     assert rt.prediction.scorer.outcomes(key)[predictor.Outcome.SCORED] == 1
+
+
+async def test_joint_shutdowns_reach_prediction_after_validation_and_expire(hass):
+    from tests.test_shutdown_fit import shutdown
+
+    rt = house(hass)
+    west = rt.zones["west"]
+    rt.ambient_trusted = True
+    for i in range(24):
+        for item in shutdown(i):
+            ts = item.ts
+            rt.t_out = item.t_out
+            rt.electrical.latest = ElectricalEvidence(
+                ts, p_ac_w=0 if item.plant_quiet else 900, compressing=item.compression_active
+            )
+            room_sample(west, ts, item.t_in, "off" if item.plant_quiet else "heat")
+            room_sample(rt.zones["east"], ts, item.t_house)
+            rt._update_zone_estimators(west, ts, item.local_hour, solar_scale=item.solar_scale)
+        if i == 3:
+            await rt._async_refresh_shutdowns(ts)
+            assert west.learning.attention is None
+            assert west.model.confidence(True) == 0
+            assert west.learning.report(west.model.fits[True])["progress_pct"] == 33.3
+    rt._interrupt.set()
+    await rt._async_refresh_shutdowns(ts)
+    assert west.model.fit_stage(True) == "prior"
+    rt._interrupt.clear()
+    await rt._async_refresh_shutdowns(ts)
+    model = west.model
+    history = model.shutdowns[True]
+    assert history.validated, history.diagnostics()
+    assert model.fit_stage(True) == "joint"
+    assert not model.shutdowns[False].curves
+    assert model.fit_is_fallback(False)
+    assert 0 < model.confidence(False) < model.confidence(True)
+    assert west.learning.attention is None
+    assert model.fits[True].delivery_basis_problem() == "passive_unlearned"
+    assert model.moisture.samples == 0 and model.q_transient == 0
+    assert model.cop is None
+    rates = PassiveRates.from_thermal(model)
+    assert rates.quarantine is None
+    assert rates.k_out(True) == pytest.approx(0.115, abs=0.015)
+    assert rates.relative_sigma(True) == pytest.approx(0.75)
+    assert rates.gain_sigma_k_h(True) == pytest.approx(0.4)
+    assert rates.gain_k_h(12, True, 0, 0) == pytest.approx(history.result.theta[2])
+    saved = json.loads(json.dumps(rt._persist(), allow_nan=False))
+    again = house(hass)
+    again._restore(saved)
+    await again._async_refresh_shutdowns(ts)
+    assert again.zones["west"].model.k(True) == model.k(True)
+    saved["fingerprints"]["ambient"] = "changed"
+    moved = house(hass)
+    moved._restore(saved)
+    assert not moved.zones["west"].model.shutdowns[True].curves
+    await rt._async_refresh_shutdowns(ts + 15 * 86400)
+    assert model.k(True) == 0.2 and model.confidence(True) == 0
+    assert rates.k_out(True) == pytest.approx(0.115, abs=0.015)  # frozen forecast snapshot

@@ -95,7 +95,13 @@ class LearningAttentionSensor(AdaptiveComfortEntity, BinarySensorEntity):
     @property
     def extra_state_attributes(self) -> dict:
         return {
-            z.config.name: {"attention": z.learning.attention, "fault": z.learning.fault}
+            z.config.name: {
+                "attention": z.learning.attention,
+                "fault": z.learning.fault,
+                "confidence_withheld": z.learning.report(z.model.fits[z.door_open])[
+                    "confidence_withheld"
+                ],
+            }
             for z in self.runtime.zones.values()
             if z.learning.attention
         }

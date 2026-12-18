@@ -94,6 +94,8 @@ from .core.power import BaselineModel, DrawEstimator, EnergyMerge
 from .core.predictor import PredictorScorer
 from .core.presence import OccupancyDebounce, house_presence
 from .core.series import TimeSeries
+from .core.shutdown_fit import ShutdownFit
+from .core.shutdown_fit import estimate as estimate_shutdowns
 from .core.thermal import (
     DiurnalModel,
     MixingSpace,
@@ -679,8 +681,14 @@ class AdaptiveComfortRuntime:
         for zone_id, zone_data in checkpoint.mapping(data.get("zones")).items():
             if zone_id in self.zones and isinstance(zone_data, dict):
                 self.zones[zone_id].restore(zone_data)
+        shutdowns = checkpoint.mapping(data.get("shutdowns"))
         exchange = checkpoint.mapping(data.get("exchange"))
         for zid, zone in self.zones.items():
+            histories = checkpoint.mapping(shutdowns.get(zid))
+            for door, name in ((True, "open"), (False, "closed")):
+                zone.model.shutdowns[door] = checkpoint.section(
+                    histories, name, ShutdownFit.from_dict, zone.model.shutdowns[door]
+                )
             zone.intervals.exchange = checkpoint.section(
                 exchange,
                 zid,
@@ -715,7 +723,17 @@ class AdaptiveComfortRuntime:
         checkpoint.section(data, "actuation", self.actuator.restore, self.actuator)
 
     def _persist(self) -> dict:
+        shutdowns = {
+            zid: {
+                name: zone.model.shutdowns[door].to_dict()
+                for door, name in ((True, "open"), (False, "closed"))
+                if zone.model.shutdowns[door].curves
+            }
+            for zid, zone in self.zones.items()
+            if any(h.curves for h in zone.model.shutdowns.values())
+        }
         return {
+            **({"shutdowns": shutdowns} if shutdowns else {}),
             "settings": checkpoint.settings_dict(self.settings),
             "fingerprints": checkpoint.fingerprints(self.entry, self.zones, self.rooms),
             "preset_before_manual": self._preset_before_manual,
@@ -1056,6 +1074,7 @@ class AdaptiveComfortRuntime:
                 self.prediction.score(self, now_ts)
                 await self._async_refresh_mixing(now_ts)
                 self._update_estimators(now_ts, local_hour)
+                await self._async_refresh_shutdowns(now_ts)
                 self._finalize_demand(now_ts)
             await self.advisory.observe(self, now_ts, local_hour)
             await self._async_infer(now_ts, local_hour)
@@ -1116,6 +1135,20 @@ class AdaptiveComfortRuntime:
             estimate = await self._bounded_job("mixing", job)
             if estimate is not None:
                 zone.mixing, zone.mixing_key = estimate, key
+
+    async def _async_refresh_shutdowns(self, now_ts: float) -> None:
+        """Only immutable inputs reach the executor. Retry interrupted fits next tick."""
+        for zone in self.zones.values():
+            for door, history in zone.model.shutdowns.items():
+                if history.refresh(now_ts) and not self._interrupt.is_set():
+                    history.result = await self._bounded_job(
+                        "shutdown_fit",
+                        estimate_shutdowns,
+                        history.curves,
+                        zone.model.fits[door].prior_mean,
+                    )
+            door = zone.door_open
+            zone.learning.review(now_ts, zone.model.fits[door], zone.model.shutdowns[door])
 
     async def _async_infer(self, now_ts, local_hour):
         for zone in self.zones.values():
@@ -1589,6 +1622,8 @@ class AdaptiveComfortRuntime:
         tick = self._thermal_tick(zone, now_ts, local_hour, solar_scale, rain_sink_k_per_h)
         zone.intervals.learned_settle_s = self.prediction.settle_s(zone.config.zone_id)
         result = zone.intervals.add(tick)
+        if result.trajectory:
+            zone.model.shutdowns[result.trajectory[0].door_open].observe(result.trajectory)
         if not result.passive_observable:
             zone.model.forget_q_transient(result.elapsed_h)
         if result.discarded is not None:
@@ -1612,7 +1647,12 @@ class AdaptiveComfortRuntime:
             if observation.passive is not None:
                 updates.append(observation.passive)
         zone.learning.observe(
-            tick, result, self.electrical_at(now_ts), zone.model.fits[tick.door_open], updates
+            tick,
+            result,
+            self.electrical_at(now_ts),
+            zone.model.fits[tick.door_open],
+            updates,
+            joint=zone.model.shutdowns[tick.door_open],
         )
         if observation is None:
             return

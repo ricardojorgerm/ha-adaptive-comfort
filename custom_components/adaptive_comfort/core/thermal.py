@@ -7,10 +7,9 @@ Rate model (one sensed room; effective air + furnishing node):
 
 T_house is the volume-weighted mean of the other conditioned zones and any
 unconditioned-room sensors; s(t) is sky clearness. ``free_float_rate``
-evaluates exactly this rate with the committed parameters of
-``passive_fit.PassiveFit`` (one per door regime); forecasting belongs to
-``model.forecast``. Learning enters only through ``ThermalModel.observe`` with
-intervals qualified by ``thermal_intervals.ZoneIntervalBuilder``.
+uses the active door-specific fit. Forecasting belongs to ``model.forecast``.
+``ZoneIntervalBuilder`` supplies qualified intervals to ``ThermalModel.observe``
+and complete quiet trajectories to the separate ``ShutdownFit``.
 
 Scale: C_eff = furniture * 0.34 * V is a volume prior. Without an
 independent heat measurement no electrical reading can anchor it - the old
@@ -56,6 +55,7 @@ from .passive_fit import (
 )
 from .persisted import decode
 from .rls import RLS
+from .shutdown_fit import ShutdownFit
 from .thermal_intervals import (
     DeliveryPhase,
     IntervalKind,
@@ -213,6 +213,7 @@ class ThermalModel:
         """``prior``: a configured passive parameter centre (validated, else ValueError)."""
         self.volume_m3 = volume_m3
         self.fits = {door: self._new_fit(prior) for door in (False, True)}
+        self.shutdowns = {door: ShutdownFit() for door in (False, True)}
         self.furniture_factor = FURNITURE_PRIOR
         # Fast residual on q (K/h) from qualified passive intervals; not part of the fit.
         self.q_transient = 0.0
@@ -230,9 +231,19 @@ class ThermalModel:
             return self.fits[not door_open]
         return self.fits[door_open]
 
+    def _active_door(self, door: bool) -> bool:
+        return not door if self.fit_is_fallback(door) else door
+
+    def uses_shutdowns(self, door: bool) -> bool:
+        """Use joint rates while ordinary validation is incomplete."""
+        return self.shutdowns[door].active_for(self.fits[door])
+
     def passive_parameters(self, door_open: bool) -> tuple[float, ...]:
         """Current coefficients, including the fallback used for predictions."""
-        return self._fit(door_open).theta
+        door = self._active_door(door_open)
+        if self.uses_shutdowns(door):
+            return self.shutdowns[door].result.theta
+        return self.fits[door].theta
 
     def _scaled_k(
         self,
@@ -260,10 +271,10 @@ class ThermalModel:
 
     def q_mean(self, door_open: bool = False) -> float:
         """Steady (a0) part of q_hat — people / appliances, not the solar bulge."""
-        return self._fit(door_open).theta[2]
+        return self.passive_parameters(door_open)[2]
 
     def q_harmonic(self, local_hour: float, door_open: bool = False) -> float:
-        return harmonic(self._fit(door_open).theta, local_hour)
+        return harmonic(self.passive_parameters(door_open), local_hour)
 
     def q_eff(
         self,
@@ -310,9 +321,9 @@ class ThermalModel:
         committed passive evidence.
         """
         fit = self.fits[door_open]
-        if fit.samples == 0:
+        if fit.samples == 0 and not self.uses_shutdowns(door_open):
             return None
-        th = fit.theta
+        th = self.passive_parameters(door_open)
         return {
             "a0": round(th[2], 5),
             "a1": round(th[3], 5),
@@ -422,7 +433,12 @@ class ThermalModel:
 
     def confidence(self, door_open: bool = False) -> float:
         """Maturity x held-out reliability; halved for a borrowed door regime."""
-        confidence = self._fit(door_open).confidence()
+        door = self._active_door(door_open)
+        confidence = (
+            self.shutdowns[door].confidence
+            if self.uses_shutdowns(door)
+            else self.fits[door].confidence()
+        )
         if self.fit_is_fallback(door_open):
             confidence *= BORROWED_CONFIDENCE
         return confidence
@@ -434,7 +450,11 @@ class ThermalModel:
         """True when this regime has no samples of its own and reports the
         other regime's fit (diagnostics would otherwise show two identical
         regimes and imply both were learned independently)."""
-        return self.fits[door_open].samples == 0 and self.fits[not door_open].samples > 0
+        return (
+            not self.fits[door_open].samples
+            and not self.uses_shutdowns(door_open)
+            and (self.fits[not door_open].samples > 0 or self.uses_shutdowns(not door_open))
+        )
 
     def migrate_default_closed_to_open(self) -> bool:
         """Move closed-regime learning into open when open is still empty.
@@ -452,7 +472,9 @@ class ThermalModel:
         return True
 
     def fit_stage(self, door_open: bool = False) -> str:
-        """prior | blending | fitted | quarantined (prior in use, fit withheld)."""
+        """Joint trajectory estimate, ordinary fit stage or quarantine."""
+        if self.uses_shutdowns(self._active_door(door_open)):
+            return "joint"
         return self._fit(door_open).stage
 
     # -- rates -------------------------------------------------------------------------
@@ -677,6 +699,8 @@ class ThermalModel:
             "active_regime": "door_open" if door_open else "door_closed",
             "fallback": self.fit_is_fallback(door_open),
             "confidence": round(self.confidence(door_open), 3),
+            "fit_stage": self.fit_stage(door_open),
+            "active_theta": self.passive_parameters(door_open),
             "passive": {
                 "door_closed": self.fits[False].diagnostics(),
                 "door_open": self.fits[True].diagnostics(),

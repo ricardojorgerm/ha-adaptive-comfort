@@ -476,7 +476,9 @@ class PassiveRates:
         return self._source.furniture_factor
 
     def confidence(self, door_open: bool) -> float:
-        if self.quarantine is not None:
+        # Conditional shutdown validation does not narrow forecast scenarios
+        # or increase this room's weight in the coupling reconciliation.
+        if self.quarantine is not None or self._source.fit_stage(door_open) == "joint":
             return 0.0
         return self._source.confidence(door_open)
 

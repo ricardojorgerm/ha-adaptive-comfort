@@ -358,6 +358,8 @@ class TickResult:
     settling: tuple[SettlingSample, ...] = ()
     checking_decay: bool = False
     shutdown: ShutdownReview | None = None
+    # Distinct reports on the finished record, before any residual correction.
+    trajectory: tuple[ThermalTick, ...] = ()
 
 
 @dataclass
@@ -420,7 +422,7 @@ def _trapezoid_mean(
     return total / (ticks[-1].ts - ticks[0].ts)
 
 
-def _integrate(ticks: Sequence[ThermalTick]) -> ZoneInterval:
+def integrate_ticks(ticks: Sequence[ThermalTick]) -> ZoneInterval:
     first, last = ticks[0], ticks[-1]
     span_h = (last.ts - first.ts) / 3600.0
     w_in_mean = _trapezoid_mean(ticks, lambda t: t.w_in)
@@ -489,6 +491,8 @@ class ZoneIntervalBuilder:
         self._last_release: dict | None = None
         self._review: ShutdownReview | None = None
         self._completed: ShutdownReview | None = None
+        self._reports: list[ThermalTick] = []
+        self._trajectory: tuple[ThermalTick, ...] = ()
         self._activity_seen = False  # a quiet start is timed only after known activity
         self._ticks: list[ThermalTick] = []
         self._last_ts: float | None = None
@@ -505,6 +509,7 @@ class ZoneIntervalBuilder:
 
     def add(self, tick: ThermalTick) -> TickResult:
         self._completed = None
+        self._trajectory = ()
         previous = self._last_ts
         if not math.isfinite(tick.ts):
             self._reset()
@@ -578,6 +583,7 @@ class ZoneIntervalBuilder:
             released,
             checking_decay=self.tail is not None,
             shutdown=self._completed,
+            trajectory=self._trajectory,
         )
 
     def _reset(self) -> None:
@@ -602,6 +608,14 @@ class ZoneIntervalBuilder:
             return
         if outcome is None:
             outcome = "none" if tail.last is None else tail.last.reason.value
+        if outcome in (
+            TailReason.DECAYED,
+            TailReason.SLOW_TAIL,
+            TailReason.RESIDUAL,
+            "record_full",
+        ):
+            self._trajectory = tuple(self._reports)
+        self._reports.clear()
         bump(self.counts, f"tail_decay:{outcome}")
         self._release(self._last_ts)
         if self._review is not None:
@@ -661,7 +675,17 @@ class ZoneIntervalBuilder:
         if _segment_key(tick) != self._tail_key:
             self._end_tail("segment_change")
         elif tick.temp_observed_ts is not None:  # a re-polled value is not a report
+            before = self.tail.reports
             self.tail.observe(tick.temp_observed_ts, tick.t_in)
+            if self.tail.reports > before and tick.ts - tick.temp_observed_ts <= MAX_TICK_GAP_S:
+                self._reports.append(
+                    replace(
+                        tick,
+                        ts=tick.temp_observed_ts,
+                        local_hour=(tick.local_hour + (tick.temp_observed_ts - tick.ts) / 3600)
+                        % 24,
+                    )
+                )
 
     def _track(self, tick: ThermalTick) -> None:
         if tick.activity is not ZoneActivity.OFF:
@@ -693,7 +717,7 @@ class ZoneIntervalBuilder:
 
     def _close(self) -> IntervalOutcome:
         ticks = self._ticks
-        interval = _integrate(ticks)
+        interval = integrate_ticks(ticks)
         if self.tail is not None:
             self.tail.evaluate(ticks[0].ts)  # judged with the interval's own reports
             self._release(ticks[-1].ts, ticks[-1].ts - SETTLING_RELEASE_S)

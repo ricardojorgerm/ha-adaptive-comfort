@@ -50,6 +50,8 @@ Use this after installing via HACS or manual copy on your Home Assistant instanc
 - [ ] With two independent room sensors, leave one zone off for 45 minutes. While only the other zone heats or cools with steady compression, check that **House mixing constant k** gains an `exchange_evidence` sample after a full interval with fresh readings. Verify the sign of `last_sibling_minus_room_k` against the room temperatures.
 - [ ] Verify that `thermal_intervals.counts.sibling_only` grows independently of the passive count. After restart the closed exchange windows survive and the local off timer begins again.
 - [ ] Check the `exchange_estimate` attribute on **House mixing constant k**. Sparse or confounded observations must leave the published rate alone. A validated proposal still needs a later block of quiet readings.
+- [ ] After a short, measured whole-house stop, check `learning.joint.cycles` separately from `raw_progress_pct`. A usable trajectory can advance the first counter with no settled intervals. Check retention across restart, door separation and expiration at 14 days.
+- [ ] After 12 qualifying shutdowns check `learning.joint.status`, the four later shutdown scores summarized by `wins` and `holdout_skill`, and `confidence_withheld`. Verify that ambiguous decay stays provisional. A validated joint fit may supply passive rates while settled validation is pending. It cannot alone enable COP, moisture learning or predictive actions.
 - [ ] After a normal heating or cooling stop, check the per-room decay diagnostics and passive count. A fast decay may allow learning within a 30-minute off cycle. Check `thermal_intervals.last_release` for a settled interval with a residual bound at or below 0.1 K/h. Confirm `settled_released` increases and a later independent shutdown can advance validation. A running compressor, ambiguous head state or a gap in the readings must never qualify a partial interval.
 - [ ] In **Automatic**, check that **Predictive readiness** enables only capabilities supported by the current evidence. Switch to **Shadow only** and verify that the next sample shows no enabled capabilities even when some are ready.
 - [ ] Reload and confirm the selected mode survives. On upgrade, the former **Efficiency timing** becomes **Automatic**. Partial approvals and **Shadow only** restore to **Shadow only**.
@@ -109,6 +111,11 @@ Minimums: Python 3.13 (`pyproject.toml`), Home Assistant 2025.4.0 (`hacs.json`).
   retain their statistics. Downgrading drops the separate response proposal, its prior
   centre and shutdown scores. The previous reader can still solve the raw fit. If
   it saves new mixed history, upgrading again repeats the provisional migration.
+  `store_8660015.json` predates the optional `shutdowns` history. Its settled fits and
+  proposals survive unchanged. Older aggregate counts cannot reconstruct trajectories.
+  The older reader ignores this section and drops it on save. A damaged history resets
+  only the affected room and door history. Recompute the estimate from measurements
+  on the next sample after restore.
 - Before a change to any persisted format ships, add the outgoing release's fixture plus a migration and downgrade test. Never build fixtures from field exports.
 - Physics and planning tests use synthetic trajectories (`core/simulator.py`, `tests/thermal_fixtures.py`, `tests/planning_oracle.py`).
 

@@ -48,11 +48,12 @@ and test both disruption and recovery.
 | `core/rc_network.py` | Exact propagator for a symmetric thermal RC network. |
 | `core/linalg.py` | Small dense kernels (eigh, phi-functions, Cholesky, bounded LM MAP). |
 | `core/stats.py` | Bounded, exponentially forgotten sufficient statistics. |
-| `core/thermal.py` | Per-zone `ThermalModel`: a `PassiveFit` per door regime, `free_float_rate`, `sensible_power_w`, `q_transient`, solar/rain `q_eff`, `outdoor_airflow_m3h`, prior `c_eff_wh_per_k`, delivery evidence, zone COP. Learns only via `observe`. |
+| `core/thermal.py` | Per-zone `ThermalModel`: a `PassiveFit` per door regime, `free_float_rate`, `sensible_power_w`, `q_transient`, solar/rain `q_eff`, `outdoor_airflow_m3h`, prior `c_eff_wh_per_k`, delivery evidence, zone COP. Qualified intervals enter `observe`. Whole quiet curves enter `ShutdownFit.observe`. |
 | `core/passive_fit.py` | Passive 1R1C parameters: regularized fit, held-out promotion, validation, quarantine; `confidence()` / `stage` = fit maturity. |
 | `core/learning.py` | Owner-facing `LearningMonitor`: why passive learning is waiting (`LearningState`), validation progress, and `Attention` only for persistent actionable faults (15 min input dwell, repeated rejections, 24 h without quiet periods). Read-only; never feeds control or learning. |
 | `core/thermal_intervals.py` | `ZoneIntervalBuilder` classifies ~5 min intervals as `PASSIVE`, `SIBLING`, `DELIVERY`, `TAIL` or `UNSUPPORTED`. |
 | `core/tail_decay.py` | Per-room step response after verified compressor shutdown: fast coil + slow fabric residual, settle verdict (withdrawn by a later slow tail), `residuals()` corrections for passive training. |
+| `core/shutdown_fit.py` | Per-door passive and two-mode decay estimation across whole quiet curves, tested on later shutdowns. |
 | `core/exchange.py` | `ExchangeHistory` keeps up to 288 paired observations per off zone while one other zone conditions. |
 | `core/mixing.py` | Per-door mixing estimates from paired histories, checked on later runs before quiet validation. |
 | `core/delivery.py` | Sign-checked AC response per interval, mode-split episode ledgers, prior-scaled `CopEstimate`. |
@@ -153,6 +154,18 @@ and test both disruption and recovery.
   raw intervals on that same curve may train the next candidate but cannot score it.
   `SettlingCheck` suspends proposals when corrected and raw innovations disagree.
   Idle beside a running sibling cannot qualify.
+- **Joint shutdown learning** keeps up to 36 independent whole quiet curves per door
+  regime for 14 days. The optional `shutdowns` checkpoint stores compressed observations.
+  Recompute fits in the bounded executor after restore or a history change. Train on
+  at least eight curves, projecting out each stop’s offset and two signed amplitudes for
+  every shared decay-time pair. Keep the four latest curves out of fitting. Estimate
+  local residuals from each test prefix and score its remainder against the prior and
+  persistence with observed boundary conditions. Unidentified or failed estimates cannot
+  supply rates. A validated joint fit supplies passive parameters until the ordinary
+  raw fit completes its reliability assessment. Keep raw statistics, delivery and COP
+  gates, moisture, transient gains and forecast skill independent. Joint maturity cannot
+  narrow forecast scenarios. The two decay times describe the whole room response and
+  never set compressor timers or replace delivery-path constants.
   `DELIVERY`/`TAIL` become sign-checked `delivery` evidence. `q_transient` is never fit.
 - **Inter-room observations** start after the local heads have been off for `PASSIVE_SETTLE_S`.
   `SIBLING` needs distinct external room sensors, stable paired observations and qualified
@@ -180,8 +193,8 @@ and test both disruption and recovery.
 - **Multi-split constraint**: all heads share one compressor mode. Opposite-demand zones can
   only get `fan_only` (fan assist), and only after `COIL_DRY_S` — running a fan over a wet
   coil re-evaporates condensate and undoes latent work already paid for.
-- **Door regimes**: `ThermalModel.fits[door_open]` holds separate `PassiveFit`s. A regime with no
-  samples *reports the other regime's fit* (`_fit` fallback); `fit_is_fallback()` tells you
+- **Door regimes**: `ThermalModel.fits[door_open]` holds separate `PassiveFit`s. A regime without
+  raw samples or an active joint estimate *reports the other regime's fit* (`_fit` fallback); `fit_is_fallback()` tells you
   whether you're looking at learned or borrowed numbers. Diagnostics expose this flag —
   keep it honest. **No door sensor → assume open** (inter-room mixing by default); on
   restore, closed-fit history migrates into open when open is still empty.

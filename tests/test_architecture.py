@@ -37,6 +37,7 @@ LAYERS = {
         "response",
         "rls",
         "series",
+        "shutdown_fit",
         "source",
         "stats",
         "tail_decay",

@@ -203,6 +203,7 @@ def compatible(data: dict, current: dict[str, str]) -> dict:
     zones = dict(mapping(data.get("zones")))
     for key in changed:
         zones.pop(key, None)
+    clean.pop("shutdowns", None)
     clean["zones"] = zones
     if "ambient" in changed:
         for key in ("outdoor_diurnal", "t_rm", "ambient"):

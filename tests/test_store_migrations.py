@@ -18,6 +18,7 @@ last one writing that store layout:
 * ``b37ae5c`` signed EWMA baselines before isolated high-slot screening.
 * ``da07833`` passive fits before the settling-sample bias check.
 * ``46eb4cb`` corrected and settled intervals in the same passive statistics.
+* ``8660015`` individual shutdown checks before retaining whole trajectories.
 """
 
 import json
@@ -95,7 +96,17 @@ def assert_user_state(rt) -> None:
 
 def test_every_released_generation_has_a_fixture():
     assert sorted(p.stem.removeprefix("store_") for p in FIXTURES.glob("store_*.json")) == sorted(
-        [*GENERATIONS, "34c2b0e", "a75b521", "afc9a65", "4a76476", "b37ae5c", "da07833", "46eb4cb"]
+        [
+            *GENERATIONS,
+            "34c2b0e",
+            "a75b521",
+            "afc9a65",
+            "4a76476",
+            "b37ae5c",
+            "da07833",
+            "46eb4cb",
+            "8660015",
+        ]
     )
 
 
@@ -328,3 +339,25 @@ async def test_mixed_settling_checkpoint_is_provisional_and_downgrades(hass):
     again = restored(hass, saved)
     assert_user_state(again)
     assert not again.zones["room"].model.fits[True].samples
+
+
+async def test_joint_trajectory_upgrade_downgrade_and_isolated_corruption(hass):
+    from tests.test_shutdown_fit import collect
+
+    original = released("8660015")
+    rt = restored(hass, original)
+    assert_user_state(rt)
+    assert rt._persist() == original
+    tm = rt.zones["room"].model
+    assert not tm.shutdowns[True].curves
+    tm.shutdowns[True] = collect(2)
+    saved = json.loads(json.dumps(rt._persist(), allow_nan=False))
+    again = restored(hass, saved)
+    assert again._persist() == saved
+    assert again.zones["room"].model.shutdowns[True].result is None
+    # The outgoing reader ignores the optional key when saving again.
+    curves = saved.pop("shutdowns")
+    assert restored(hass, saved)._persist() == original
+    curves["room"]["open"]["curves"][0][1][0][0] = float("nan")
+    saved["shutdowns"] = curves
+    assert restored(hass, saved)._persist() == original

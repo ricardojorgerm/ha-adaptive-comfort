@@ -16,6 +16,7 @@ from enum import StrEnum
 from .drift import TempSource
 from .passive_fit import BLOCK_SAMPLES, RELIABILITY_MIN_BLOCKS, PassiveFit, PassiveUpdate
 from .power import ElectricalEvidence, EvidenceIssue
+from .shutdown_fit import ShutdownFit
 from .tail_decay import TailReason
 from .thermal_intervals import MAX_TICK_GAP_S, ShutdownReview, ThermalTick, TickResult, ZoneActivity
 
@@ -62,6 +63,7 @@ class Attention(StrEnum):
     FITS_REJECTED = "fits_rejected"
     NO_QUIET_PERIODS = "no_quiet_periods"
     DECAY_UNCERTAIN = "decay_uncertain"
+    JOINT_UNCERTAIN = "joint_uncertain"
 
 
 INPUT_FAULTS = frozenset(
@@ -157,6 +159,7 @@ class LearningMonitor:
     unconfirmed_stops: int = 0
     shutdowns: deque[ShutdownReview] = field(default_factory=lambda: deque(maxlen=8))
     attention: Attention | None = None
+    joint: ShutdownFit | None = None
 
     def observe(
         self,
@@ -165,6 +168,8 @@ class LearningMonitor:
         evidence: ElectricalEvidence,
         fit: PassiveFit,
         updates: Sequence[PassiveUpdate] = (),
+        *,
+        joint: ShutdownFit | None = None,
     ) -> None:
         now = tick.ts
         if self.last_tick is None or not 0.0 <= now - self.last_tick <= MAX_TICK_GAP_S:
@@ -174,13 +179,27 @@ class LearningMonitor:
         if rejection and rejection != self.last_rejection:
             self.last_rejection, self.rejected_at = rejection, now
         state = learning_state(tick, result, evidence, fit, rejection)
+        if joint and state in (LearningState.COLLECTING, LearningState.VALIDATING):
+            if joint.active_for(fit):
+                state = LearningState.LEARNED
+            elif joint.result and joint.result.status == "validating":
+                state = LearningState.VALIDATING
         if state != self.state:
             self.state, self.since = state, now
         if state not in INPUT_FAULTS:
             self.fault = self.fault_since = None
         elif state != self.fault:
             self.fault, self.fault_since = state, now
+        self.review(now, fit, joint)
+
+    def review(self, now: float, fit: PassiveFit, joint: ShutdownFit | None) -> None:
+        self.joint = joint
         self.attention = self._attention(now, fit)
+
+    def progress(self, fit: PassiveFit) -> float:
+        if self.joint is None or fit.reliability.blocks >= RELIABILITY_MIN_BLOCKS:
+            return fit.validation_progress
+        return max(fit.validation_progress, self.joint.progress)
 
     def _restart(self, now: float) -> None:
         """A gap breaks continuity: counts and dwell clocks start again."""
@@ -239,10 +258,22 @@ class LearningMonitor:
         if self.failed_blocks >= REPEATED_FAILURES:
             return Attention.FITS_REJECTED
         validated = fit.reliability.assess()[1] is None
-        if not validated and self.unconfirmed_stops >= REPEATED_FAILURES:
-            return Attention.DECAY_UNCERTAIN
+        if validated or (self.joint and self.joint.active_for(fit)):
+            return None
         last_progress = fit.last_accepted_ts or self.started
-        if not validated and last_progress is not None and now - last_progress >= NO_PROGRESS_S:
+        if self.joint and self.joint.curves and fit.reliability.blocks < RELIABILITY_MIN_BLOCKS:
+            last_progress = max(last_progress or 0, self.joint.curves[-1].end)
+            # A pending executor job is not a failed review. Settled readings
+            # can still advance validation independently of a failed joint fit.
+            if (
+                self.joint.progress >= 1
+                and self.joint.result
+                and self.unconfirmed_stops >= REPEATED_FAILURES
+            ):
+                return Attention.JOINT_UNCERTAIN
+        elif self.unconfirmed_stops >= REPEATED_FAILURES:
+            return Attention.DECAY_UNCERTAIN
+        if last_progress is not None and now - last_progress >= NO_PROGRESS_S:
             return Attention.NO_QUIET_PERIODS
         return None
 
@@ -255,12 +286,25 @@ class LearningMonitor:
 
     def report(self, fit: PassiveFit) -> dict:
         _, withheld = fit.reliability.assess()
+        reason = withheld.value if withheld else None
+        active = bool(self.joint and self.joint.active_for(fit))
+        if active:
+            reason = None
+        elif (
+            self.joint
+            and self.joint.progress >= 1
+            and fit.reliability.blocks < RELIABILITY_MIN_BLOCKS
+        ):
+            reason = self.joint.result.status if self.joint.result else "pending"
         quarantine = fit.quarantine
         return {
             "since": self.since,
             "attention": self.attention,
             "fault": self.fault if self.attention is Attention.INPUT else None,
-            "progress_pct": round(fit.validation_progress * 100.0, 1),
+            "progress_pct": round(self.progress(fit) * 100.0, 1),
+            "raw_progress_pct": round(fit.validation_progress * 100.0, 1),
+            "joint": self.joint.diagnostics() if self.joint else None,
+            "joint_active": active,
             "intervals_in_block": fit.holdout.samples,
             "response_intervals": fit.response.stats.count,
             "response_cycles": fit.response.support.episodes,
@@ -270,7 +314,7 @@ class LearningMonitor:
             "learned_intervals": fit.samples,
             "validation_blocks": fit.reliability.blocks,
             "required_validation_blocks": RELIABILITY_MIN_BLOCKS,
-            "confidence_withheld": withheld.value if withheld else None,
+            "confidence_withheld": reason,
             "last_accepted": fit.last_accepted_ts,
             "last_result": self.last_result,
             "last_shutdown": self.shutdowns[-1].diagnostics() if self.shutdowns else None,

@@ -505,7 +505,7 @@ ZONE_SENSORS: tuple[ZoneSensorDescription, ...] = (
         native_unit_of_measurement=PERCENTAGE,
         state_class=SensorStateClass.MEASUREMENT,
         entity_category=EntityCategory.DIAGNOSTIC,
-        value_fn=lambda z, r: _round(z.model.fits[z.door_open].validation_progress * 100.0, 1),
+        value_fn=lambda z, r: _round(z.learning.progress(z.model.fits[z.door_open]) * 100.0, 1),
     ),
     ZoneSensorDescription(
         key="allocated_power",
