@@ -17,6 +17,7 @@ from custom_components.adaptive_comfort.core.power import ElectricalEvidence, Ev
 from custom_components.adaptive_comfort.core.thermal_intervals import (
     IntervalKind,
     IntervalOutcome,
+    ShutdownReview,
     ThermalTick,
     TickResult,
     ZoneActivity,
@@ -77,6 +78,25 @@ def test_residual_heat_is_settling_not_collecting():
     monitor, fit = LearningMonitor(), PassiveFit()
     run(monitor, fit, 5, result=TickResult(60 / 3600, passive_observable=False))
     assert monitor.state is LearningState.SETTLING
+
+
+def test_repeated_uncertain_stops_raise_attention_until_raw_data_arrives():
+    monitor, fit = LearningMonitor(), PassiveFit()
+    now = T0
+    for reason in ("decayed", "dwell", "residual", "segment_change"):
+        review = ShutdownReview(now - 1800, reason, refused={"residual_uncertain": 6})
+        now = run(monitor, fit, 1, start=now, result=replace(QUIET, shutdown=review))
+        assert monitor.attention is None
+    assert monitor.unconfirmed_stops == 2
+    review = ShutdownReview(now - 1800, "decayed", corrected=4, best_bound=0.3)
+    now = run(monitor, fit, 1, start=now, result=replace(QUIET, shutdown=review))
+    run(monitor, fit, 2, start=now, activity=ZoneActivity.HEAT, plant_quiet=False)
+    assert monitor.attention is Attention.DECAY_UNCERTAIN
+    assert monitor.report(fit)["last_shutdown"]["corrected_intervals"] == 4
+    assert monitor.report(fit)["progress_pct"] == 0
+    update = fit.observe(passive_intervals(hours=0.5)[0])
+    monitor.observe(tick(now + 120), QUIET, ElectricalEvidence(now + 120), fit, [update])
+    assert monitor.unconfirmed_stops == 0 and monitor.attention is None
 
 
 @pytest.mark.parametrize(

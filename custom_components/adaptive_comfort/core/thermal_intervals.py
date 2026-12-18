@@ -40,7 +40,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from typing import Protocol
 
@@ -48,7 +48,7 @@ from .drift import TempSource
 from .exchange import ExchangeHistory, ExchangeWindow, SiblingReading
 from .numeric import all_finite
 from .persisted import bump
-from .tail_decay import MAX_RECORD_S, Residual, TailDecay, TailReason
+from .tail_decay import MAX_RECORD_S, RATE_TOL_K_H, Residual, TailDecay, TailReason
 from .types import MODE_COOL, MODE_FAN, MODE_HEAT
 from .types import THERMAL_INTERVAL_S as INTERVAL_S
 
@@ -306,6 +306,47 @@ class SettlingSample:
     settled: bool = False
 
 
+@dataclass(slots=True)
+class ShutdownReview:
+    """One decay record across all release batches, including refused intervals."""
+
+    quiet_ts: float
+    end_reason: str = ""
+    reports: int = 0
+    settled: int = 0
+    corrected: int = 0
+    refused: dict[str, int] = field(default_factory=dict)
+    best_bound: float | None = None
+
+    @property
+    def blocker(self) -> str | None:
+        """Explain the final check even when the provisional verdict was decayed."""
+        if self.settled:
+            return None
+        if self.best_bound is not None and self.best_bound > RATE_TOL_K_H:
+            return "residual_bound_too_high"
+        if self.end_reason == TailReason.DECAYED:
+            return (
+                "residual_uncertain"
+                if "residual_uncertain" in self.refused
+                else "no_settled_interval"
+            )
+        return self.end_reason
+
+    def diagnostics(self) -> dict:
+        return {
+            "quiet_ts": self.quiet_ts,
+            "end_reason": self.end_reason,
+            "validation_blocker": self.blocker,
+            "reports": self.reports,
+            "settled_intervals": self.settled,
+            "corrected_intervals": self.corrected,
+            "refused_intervals": dict(self.refused),
+            "lowest_raw_bound_k_per_h": self.best_bound,
+            "required_bound_k_per_h": RATE_TOL_K_H,
+        }
+
+
 @dataclass(frozen=True, slots=True)
 class TickResult:
     elapsed_h: float
@@ -315,6 +356,8 @@ class TickResult:
     input_problem: str | None = None  # also reported when no interval could start
     # Settling intervals released this tick, oldest first, before ``closed``.
     settling: tuple[SettlingSample, ...] = ()
+    checking_decay: bool = False
+    shutdown: ShutdownReview | None = None
 
 
 @dataclass
@@ -444,6 +487,8 @@ class ZoneIntervalBuilder:
         self._settling: list[tuple[ZoneInterval, bool]] = []  # held, with settled flag
         self._released: list[SettlingSample] = []
         self._last_release: dict | None = None
+        self._review: ShutdownReview | None = None
+        self._completed: ShutdownReview | None = None
         self._activity_seen = False  # a quiet start is timed only after known activity
         self._ticks: list[ThermalTick] = []
         self._last_ts: float | None = None
@@ -459,13 +504,14 @@ class ZoneIntervalBuilder:
         return self._ticks[0].ts if self._ticks else None
 
     def add(self, tick: ThermalTick) -> TickResult:
+        self._completed = None
         previous = self._last_ts
         if not math.isfinite(tick.ts):
             self._reset()
             bump(self.counts, "discarded:clock_nonfinite")
             return TickResult(0.0, False, discarded="clock_nonfinite")
         if tick.ts == previous:
-            return TickResult(0.0, self._settled(tick.ts))
+            return TickResult(0.0, self._settled(tick.ts), checking_decay=self.tail is not None)
         self._last_ts = tick.ts
         if previous is not None and tick.ts < previous:
             # Adopt the new timeline (no lockout after a clock step) but trust
@@ -524,7 +570,14 @@ class ZoneIntervalBuilder:
             self.tail.evaluate(tick.ts)
         released, self._released = tuple(self._released), []
         return TickResult(
-            elapsed_s / 3600.0, self._settled(tick.ts), closed, discarded, problem, released
+            elapsed_s / 3600.0,
+            self._settled(tick.ts),
+            closed,
+            discarded,
+            problem,
+            released,
+            checking_decay=self.tail is not None,
+            shutdown=self._completed,
         )
 
     def _reset(self) -> None:
@@ -551,6 +604,10 @@ class ZoneIntervalBuilder:
             outcome = "none" if tail.last is None else tail.last.reason.value
         bump(self.counts, f"tail_decay:{outcome}")
         self._release(self._last_ts)
+        if self._review is not None:
+            self._review.end_reason = outcome
+            self._review.reports = tail.reports
+            self._completed, self._review = self._review, None
         self.tail = self._tail_key = None
 
     def _release(self, at_ts: float | None, before_ts: float = math.inf) -> None:
@@ -560,14 +617,25 @@ class ZoneIntervalBuilder:
         self._settling = [h for h in self._settling if h[0].end_ts > before_ts]
         if tail is None or at_ts is None or not held:
             return
+        if self._review is None:
+            self._review = ShutdownReview(tail.quiet_ts)
+        review = self._review
         spans = [(i.start_ts, i.end_ts) for i, _ in held]
         for (interval, settled), residual in zip(held, tail.residuals(spans, at_ts), strict=True):
             if isinstance(residual, str):
                 bump(self.counts, f"settling_refused:{residual}")
+                bump(review.refused, residual)
                 continue
             # The original verdict must still stand. A measured bound
             # replaces the fallback clock only on this complete record.
             settled = settled and tail.settled_at(interval.start_ts) and residual.raw_safe
+            if settled:
+                review.settled += 1
+            else:
+                review.corrected += 1
+            bound = residual.raw_bound_k_per_h
+            if bound is not None and (review.best_bound is None or bound < review.best_bound):
+                review.best_bound = bound
             self._last_release = {
                 "quiet_ts": tail.quiet_ts,
                 "interval_start_ts": interval.start_ts,

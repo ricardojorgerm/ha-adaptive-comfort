@@ -2358,6 +2358,7 @@ class AdaptiveComfortRuntime:
                     "cop": z.model.cop,
                     "thermal": z.model.diagnostics(z.door_open),
                     "thermal_intervals": z.intervals.diagnostics(),
+                    "learning": z.learning.diagnostics(z.model.fits[z.door_open]),
                     "delivery": None if z.delivery is None else z.delivery.diagnostics(),
                     "park": z.park.to_dict()
                     | {

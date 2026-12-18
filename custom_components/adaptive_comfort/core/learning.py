@@ -8,14 +8,16 @@ never feeds control, learning or forecast skill.
 
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
 
 from .drift import TempSource
 from .passive_fit import BLOCK_SAMPLES, RELIABILITY_MIN_BLOCKS, PassiveFit, PassiveUpdate
 from .power import ElectricalEvidence, EvidenceIssue
-from .thermal_intervals import MAX_TICK_GAP_S, ThermalTick, TickResult, ZoneActivity
+from .tail_decay import TailReason
+from .thermal_intervals import MAX_TICK_GAP_S, ShutdownReview, ThermalTick, TickResult, ZoneActivity
 
 # A broken input must persist this long before it asks for attention.
 FAULT_DWELL_S = 15 * 60
@@ -43,6 +45,7 @@ class LearningState(StrEnum):
     AC_RUNNING = "ac_running"
     OTHER_ROOM_RUNNING = "other_room_running"  # inter-room exchange still recorded
     SETTLING = "settling"  # step response after a run; learned when its residual is fitted
+    CHECKING_DECAY = "checking_decay"
     COLLECTING = "collecting"
     VALIDATING = "validating"
     LEARNED = "learned"
@@ -58,6 +61,7 @@ class Attention(StrEnum):
     INTERVALS_REJECTED = "intervals_rejected"
     FITS_REJECTED = "fits_rejected"
     NO_QUIET_PERIODS = "no_quiet_periods"
+    DECAY_UNCERTAIN = "decay_uncertain"
 
 
 INPUT_FAULTS = frozenset(
@@ -124,6 +128,8 @@ def learning_state(
         return LearningState.SETTLING
     if rejection:
         return LearningState.REJECTED
+    if result.checking_decay:
+        return LearningState.CHECKING_DECAY
     if not fit.samples and fit.candidate is None:
         return LearningState.COLLECTING
     if fit.reliability.blocks < RELIABILITY_MIN_BLOCKS:
@@ -148,6 +154,8 @@ class LearningMonitor:
     repeated_reports: int = 0
     failed_intervals: int = 0
     failed_blocks: int = 0
+    unconfirmed_stops: int = 0
+    shutdowns: deque[ShutdownReview] = field(default_factory=lambda: deque(maxlen=8))
     attention: Attention | None = None
 
     def observe(
@@ -179,19 +187,39 @@ class LearningMonitor:
         self.started = now
         self.fault = self.fault_since = None
         self.repeated_reports = self.failed_intervals = self.failed_blocks = 0
+        self.unconfirmed_stops = 0
 
     def _record(self, result: TickResult, updates: Sequence[PassiveUpdate]) -> str | None:
         """Update the failure counters; return this sample's rejection, if any."""
         rejection = result.input_problem
         closed = result.closed
         if closed is not None:
-            self.last_result = closed.reason or closed.kind.value
+            self.last_result = (
+                "pending_decay_check" if closed.held else closed.reason or closed.kind.value
+            )
             repeated = closed.reason == REPEATED_REPORT
             self.repeated_reports = self.repeated_reports + 1 if repeated else 0
             rejection = closed.reason if repeated else rejection
         elif result.discarded:
             self.last_result = result.discarded
+        review = result.shutdown
+        if review is not None:
+            self.shutdowns.append(review)
+            if not review.settled and not review.corrected:
+                self.last_result = review.blocker
+            # Count once per measured stop. Short runs, gaps and changes of
+            # sensor or door regime do not establish persistent decay.
+            if review.settled:
+                self.unconfirmed_stops = 0
+            elif review.end_reason in (
+                TailReason.DECAYED,
+                TailReason.SLOW_TAIL,
+                TailReason.RESIDUAL,
+            ):
+                self.unconfirmed_stops += 1
         for update in updates:
+            if update.accepted and not update.proposal_only:
+                self.unconfirmed_stops = 0
             self.failed_intervals = 0 if update.accepted else self.failed_intervals + 1
             if update.block_closed:
                 self.failed_blocks = self.failed_blocks + 1 if update.fit_rejection else 0
@@ -211,10 +239,19 @@ class LearningMonitor:
         if self.failed_blocks >= REPEATED_FAILURES:
             return Attention.FITS_REJECTED
         validated = fit.reliability.assess()[1] is None
+        if not validated and self.unconfirmed_stops >= REPEATED_FAILURES:
+            return Attention.DECAY_UNCERTAIN
         last_progress = fit.last_accepted_ts or self.started
         if not validated and last_progress is not None and now - last_progress >= NO_PROGRESS_S:
             return Attention.NO_QUIET_PERIODS
         return None
+
+    def diagnostics(self, fit: PassiveFit) -> dict:
+        return {
+            "state": self.state,
+            **self.report(fit),
+            "recent_shutdowns": [s.diagnostics() for s in self.shutdowns],
+        }
 
     def report(self, fit: PassiveFit) -> dict:
         _, withheld = fit.reliability.assess()
@@ -236,6 +273,8 @@ class LearningMonitor:
             "confidence_withheld": withheld.value if withheld else None,
             "last_accepted": fit.last_accepted_ts,
             "last_result": self.last_result,
+            "last_shutdown": self.shutdowns[-1].diagnostics() if self.shutdowns else None,
+            "unconfirmed_stops": self.unconfirmed_stops,
             "last_rejection": self.last_rejection,
             "last_rejection_at": self.rejected_at,
             "previous_fit_quarantined": quarantine.reason if quarantine else None,

@@ -89,7 +89,7 @@ Add bathrooms and hallways as unconditioned rooms. Optional temperature sensors 
 | Equipment assessment | Current assessment, affected rooms and supporting evidence |
 | Equipment alert | Binary problem sensor for notification automations |
 | Predictive readiness | Forecast evidence, enabled capabilities and blockers by zone |
-| Learning needs attention | Problem sensor: a room's learning has been blocked for a while by something you can fix (see its attributes) |
+| Learning needs attention | A persistent input problem or repeated checks have blocked learning. The attributes identify the affected rooms and cause. |
 | Daily comfort score | Percentage of observed zone-minutes inside the comfort band today |
 | Timer advice | Findings about minimum run and restart times |
 | Predictive control | Automatic or Shadow only |
@@ -116,7 +116,9 @@ The controller watches each room after all heads switch off and the power meter 
 
 Fit confidence stays at 0 % until a fit has been checked against later data, which can take days. Each zone's **Learning status** says what is happening now: waiting for the AC or another room to stop, settling after a run, collecting, validating, learned, or blocked by an input such as a stale room sensor, an unavailable meter or a head that does not report. **Learning progress** tracks the raw observations used for validation. Check the **Learning status** attributes for the current block, completed validation blocks and latest rejection. The separate `response_intervals` and `response_cycles` counts show how much provisional evidence the room has collected. A `last_result` of `proposal_only` means a reading contributed to a candidate while validation progress stayed unchanged.
 
-Short disturbances are normal and do not raise an alert. **Learning needs attention** turns on only when an input fault lasts 15 minutes, a room sensor repeats the same report, intervals or fits are rejected three times in a row, or an unvalidated room has had no usable quiet period for 24 hours. Its attributes name the affected zones and the cause.
+**Checking whether the room has settled** means the first check passed and readings still await confirmation. The `last_shutdown` attribute keeps the outcome visible after the AC restarts. It shows how many intervals passed the decay check, needed correction or were refused, and why. For example, `residual_bound_too_high` means even the lowest measured bound exceeded the limit. The diagnostics export includes the last eight reviews for each room under `learning.recent_shutdowns` for the current session.
+
+**Learning needs attention** flags `decay_uncertain` when three measured shutdowns in an unvalidated room yield no confirmed interval. A stop too short to evaluate does not count. A confirmed interval clears this warning. Other causes include a 15-minute input fault, repeated sensor reports, three consecutive interval or fit rejections, or 24 hours without a usable quiet period. The attributes name the affected zones and the cause.
 
 ### Inter-room exchange
 

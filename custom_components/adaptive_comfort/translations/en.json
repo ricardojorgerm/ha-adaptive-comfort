@@ -299,6 +299,7 @@
           "ac_running": "Waiting: AC running",
           "other_room_running": "Waiting: another room's AC running",
           "settling": "Measuring the response after the AC stopped",
+          "checking_decay": "Checking whether the room has settled",
           "collecting": "Collecting quiet data",
           "validating": "Validating fit",
           "learned": "Learned",

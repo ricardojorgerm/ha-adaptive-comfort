@@ -299,6 +299,7 @@
           "ac_running": "À espera: AC ligado",
           "other_room_running": "À espera: AC de outra divisão ligado",
           "settling": "A medir a resposta após o AC desligar",
+          "checking_decay": "A confirmar se a divisão estabilizou",
           "collecting": "A recolher dados em repouso",
           "validating": "A validar o modelo",
           "learned": "Aprendido",

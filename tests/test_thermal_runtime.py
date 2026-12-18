@@ -9,6 +9,7 @@ import pytest
 from custom_components.adaptive_comfort.core import predictor
 from custom_components.adaptive_comfort.core.drift import TempSource
 from custom_components.adaptive_comfort.core.exchange import ExchangeWindow
+from custom_components.adaptive_comfort.core.learning import LearningState
 from custom_components.adaptive_comfort.core.mixing import STALE_S, MixingStatus
 from custom_components.adaptive_comfort.core.model import PassiveRates
 from custom_components.adaptive_comfort.core.power import ElectricalEvidence
@@ -185,6 +186,8 @@ async def test_real_debounce_preserves_proposals_before_a_30_minute_restart(
         assert zone.intervals.plant_quiet_since == TS0 + 180
         assert zone.intervals.counts.get("accounting_step:phase_held", 0) == len(spikes)
         assert zone.intervals.counts.get("passive", 0) > 0, zone.intervals.diagnostics()
+        assert zone.learning.state is LearningState.CHECKING_DECAY
+        assert zone.learning.last_result == "pending_decay_check"
     # The restart ends the quiet period: every held interval trains, corrected
     # for whatever the run left behind.
     ts = TS0 + 30 * 60
@@ -203,6 +206,15 @@ async def test_real_debounce_preserves_proposals_before_a_30_minute_restart(
         assert report["response_cycles"] == 1
         assert report["response_intervals"] == counts["settling_released"]
         assert report["progress_pct"] == 0
+        review = report["last_shutdown"]
+        assert review["validation_blocker"] == "residual_bound_too_high"
+        assert review["settled_intervals"] == 0
+        assert review["corrected_intervals"] == report["response_intervals"]
+        assert review["lowest_raw_bound_k_per_h"] > review["required_bound_k_per_h"]
+        assert report["unconfirmed_stops"] == 1
+        assert zone.learning.attention is None
+        exported = rt.diagnostics()["zones"][zone.config.zone_id]["learning"]
+        assert exported["recent_shutdowns"] == [review]
 
 
 @pytest.mark.parametrize("mode", ["heat", "cool", "off"])

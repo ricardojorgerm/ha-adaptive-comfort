@@ -650,6 +650,27 @@ def test_a_precise_short_stop_can_qualify_while_coarse_readings_cannot():
     assert not builder.counts.get("settled_released")
 
 
+@pytest.mark.parametrize("minutes", [10, 45, 150])
+def test_shutdown_review_combines_all_batches_and_counts_refusals(minutes):
+    builder = ZoneIntervalBuilder()
+    results = run(builder, fabric_quiet_period(0, slow_k=0.5, minutes=minutes))
+    assert all(r.shutdown is None for r in results[:-1])
+    review = results[-1].shutdown
+    assert review is not None
+    released = [s for r in results for s in r.settling]
+    assert review.settled == sum(s.settled for s in released)
+    assert review.corrected == sum(not s.settled for s in released)
+    assert review.refused == {
+        key.split(":")[1]: n
+        for key, n in builder.counts.items()
+        if key.startswith("settling_refused:")
+    }
+    if minutes == 10:
+        assert not released and review.refused == {"dwell": 1}
+    if minutes == 150:
+        assert len([r for r in results if r.settling]) > 1
+
+
 def test_no_record_keeps_the_fixed_floor_and_longer_learned_wait():
     for learned, expected in [(15, 45), (75, 75)]:
         builder = ZoneIntervalBuilder()
