@@ -287,7 +287,8 @@ class ThermalModel:
     ) -> float:
         """q used by prediction / standing load: a0 + scaled harmonics + overlays."""
         scale = min(max(float(solar_scale), 0.0), 1.0)
-        q = self.q_mean(door_open) + scale * self.q_harmonic(local_hour, door_open)
+        theta = self.passive_parameters(door_open)
+        q = theta[2] + scale * harmonic(theta, local_hour)
         if include_transient:
             q += self.q_transient
         return q + float(rain_sink_k_per_h)

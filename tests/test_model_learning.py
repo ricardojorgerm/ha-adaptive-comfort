@@ -382,6 +382,7 @@ def test_numeric_helpers_depend_on_the_standard_library_only(module):
         "__future__",
         "math",
         "dataclasses",
+        "functools",
         "collections",
         "typing",
         "linalg",

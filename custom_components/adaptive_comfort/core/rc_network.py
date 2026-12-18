@@ -26,6 +26,7 @@ from __future__ import annotations
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass
+from functools import lru_cache
 
 from .linalg import Vector, jacobi_eigh, mat_vec, phi1, phi2, phi3
 
@@ -37,6 +38,13 @@ STORAGE_TAU_MIN_H, STORAGE_TAU_MAX_H = 0.05, 12.0
 class IntervalResult:
     x_end: tuple[float, ...]
     x_mean: tuple[float, ...]  # ∫x dt / h over the interval
+
+
+@lru_cache(maxsize=256)
+def _step_factors(a: float) -> tuple[float, float, float, float]:
+    # The same modal rate and time step recur across forecast alternatives.
+    # Cache only the scalar functions of their exact product.
+    return math.exp(a), phi1(a), phi2(a), phi3(a)
 
 
 class RCNetwork:
@@ -102,9 +110,9 @@ class RCNetwork:
         for k, mu in enumerate(self.rates):
             a = -mu * h
             dr = r1[k] - r0[k]
-            p1, p2 = phi1(a), phi2(a)
-            z_end.append(math.exp(a) * z0[k] + h * p1 * r0[k] + h * p2 * dr)
-            z_mean.append(p1 * z0[k] + h * p2 * r0[k] + h * phi3(a) * dr)
+            decay, p1, p2, p3 = _step_factors(a)
+            z_end.append(decay * z0[k] + h * p1 * r0[k] + h * p2 * dr)
+            z_mean.append(p1 * z0[k] + h * p2 * r0[k] + h * p3 * dr)
         return IntervalResult(
             tuple(mat_vec(self._z_to_x, z_end)),
             tuple(mat_vec(self._z_to_x, z_mean)),

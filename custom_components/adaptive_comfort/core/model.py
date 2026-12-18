@@ -1729,6 +1729,11 @@ class _Rollout:
         for aux in topo.aux:
             boundary = snapshot.state.aux.get(aux.aux_id, AuxBoundary())
             self.aux_base.append(boundary.estimate(snapshot.ts, house_mean))
+        # Door regime and passive fit are frozen across all forecast boundaries.
+        self.gain_sigma = [
+            snapshot.passive[node.zone_id].gain_sigma_k_h(self.regimes[node.zone_id].door_open)
+            for node in topo.nodes
+        ]
         self.gain_cache: dict[float, list[float]] = {}
         for t in self.times:
             hour = inputs.local_hour_at(t)
@@ -1768,11 +1773,8 @@ class _Rollout:
         aux = self._aux_at(t, scenario)
         q = [0.0] * (2 * self.n)
         for i in range(self.n):
-            zone = self.topo.nodes[i].zone_id
             gain = self.gain_cache[t][i] + gains[i]
-            gain += scenario.gain_sigma * self.s.passive[zone].gain_sigma_k_h(
-                self.regimes[zone].door_open
-            )
+            gain += scenario.gain_sigma * self.gain_sigma[i]
             q[i] = (
                 spec.outdoor_w_k[i] * outdoor
                 + math.fsum(g * a for g, a in zip(spec.aux_w_k[i], aux, strict=True))
