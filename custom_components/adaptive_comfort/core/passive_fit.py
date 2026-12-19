@@ -589,7 +589,7 @@ class PassiveUpdate:
     weight: float = 0.0  # robust (Huber) weight the sample entered with
     block_closed: bool = False
     fit_rejection: str | None = None  # an admitted interval can still end a failed check
-    proposal_only: bool = False
+    proposal_only: bool = False  # a corrected interval: informs only a proposal
 
 
 def _response_prior(raw: Any) -> tuple[float, ...] | None:
@@ -768,7 +768,8 @@ class PassiveFit:
         self.settling_check.add(settling, interval.end_ts, e, w)
         if settling and self.settling_check.biased():
             bump(self.rejections, "settling_biased")
-            return PassiveUpdate(False, "settling_biased", e)
+            # Only a proposal is withheld; raw learning is unaffected.
+            return PassiveUpdate(False, "settling_biased", e, proposal_only=True)
         # Longer records tend to narrow the bound. Discount uncertain
         # measurements by their worst-case squared bias, without changing
         # the raw target or inflating the forecast's calibration variance.

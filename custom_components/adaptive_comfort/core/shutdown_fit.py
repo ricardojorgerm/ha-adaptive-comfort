@@ -27,7 +27,6 @@ from .passive_fit import (
     PRIOR_PRECISION,
     PRIOR_STD,
     RATE_ADMIT_MAX_K_H,
-    RELIABILITY_MIN_BLOCKS,
     SKILL_TARGET,
     THETA_LOWER,
     THETA_UPPER,
@@ -345,9 +344,10 @@ class ShutdownFit:
         return self.result is not None and self.result.validated
 
     def active_for(self, raw: PassiveFit) -> bool:
-        # Keep a validated joint estimate through the first tentative raw
-        # blocks. A completed raw assessment always has the final say.
-        return self.validated and raw.reliability.blocks < RELIABILITY_MIN_BLOCKS
+        # A validated joint estimate stands in until the raw fit validates:
+        # through its first tentative blocks, and also when its assessment
+        # found no skill or revoked it. A validated raw fit has the final say.
+        return self.validated and raw.reliability.assess()[1] is not None
 
     @property
     def progress(self) -> float:

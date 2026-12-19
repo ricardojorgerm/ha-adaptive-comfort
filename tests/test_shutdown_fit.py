@@ -248,3 +248,27 @@ def test_progress_is_distinct_from_validation_and_raw_assessment_takes_precedenc
     assert tentative and raw.delivery_basis_problem() is None
     assert not model.uses_shutdowns(True)
     assert model.passive_parameters(True) == raw.theta
+
+
+def test_validated_joint_fit_stands_in_for_a_raw_fit_without_skill():
+    from custom_components.adaptive_comfort.core.learning import LearningMonitor
+    from custom_components.adaptive_comfort.core.thermal import ThermalModel
+
+    model = ThermalModel(40)
+    raw = model.fits[True]
+    history = model.shutdowns[True] = collect()
+    history.result = estimate(history.curves, DEFAULT_PRIOR)
+    assert history.validated
+    # Assessed on enough blocks, but no better than "no change".
+    raw.reliability.blocks, raw.reliability.mse, raw.reliability.mse_zero = 5, 1.1, 1.0
+    assert raw.reliability.assess()[1] is not None
+    assert model.uses_shutdowns(True)
+    assert model.passive_parameters(True) == history.result.theta
+    monitor = LearningMonitor(unconfirmed_stops=5)
+    monitor.review(history.curves[-1].end, raw, history)
+    assert monitor.attention is None
+    assert monitor.report(raw)["joint_active"]
+    # A validated raw fit has the final say.
+    raw.reliability.mse = 0.5
+    assert raw.reliability.assess()[1] is None
+    assert not model.uses_shutdowns(True)

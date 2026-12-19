@@ -162,7 +162,7 @@ and test both disruption and recovery.
   local residuals from each test prefix and score its remainder against the prior and
   persistence with observed boundary conditions. Unidentified or failed estimates cannot
   supply rates. A validated joint fit supplies passive parameters until the ordinary
-  raw fit completes its reliability assessment. Keep raw statistics, delivery and COP
+  raw fit validates (including after a `no_skill` or revoked assessment). Keep raw statistics, delivery and COP
   gates, moisture, transient gains and forecast skill independent. Joint maturity cannot
   narrow forecast scenarios. The two decay times describe the whole room response and
   never set compressor timers or replace delivery-path constants.

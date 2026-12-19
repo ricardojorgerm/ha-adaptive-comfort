@@ -12,7 +12,11 @@ from custom_components.adaptive_comfort.core.learning import (
     LearningState,
     power_state,
 )
-from custom_components.adaptive_comfort.core.passive_fit import BLOCK_SAMPLES, PassiveFit
+from custom_components.adaptive_comfort.core.passive_fit import (
+    BLOCK_SAMPLES,
+    PassiveFit,
+    PassiveUpdate,
+)
 from custom_components.adaptive_comfort.core.power import ElectricalEvidence, EvidenceIssue
 from custom_components.adaptive_comfort.core.thermal_intervals import (
     IntervalKind,
@@ -228,3 +232,25 @@ def test_untrusted_head_fallback_is_a_sensor_problem():
     monitor, fit = LearningMonitor(), PassiveFit()
     run(monitor, fit, 1, result=SETTLING, temp_source="heads", sole_active=False)
     assert monitor.state is LearningState.ROOM_SENSOR
+
+
+def test_expected_decay_refusals_do_not_ask_for_attention():
+    """Withheld corrections and unsettled raw readings are not owner faults."""
+    monitor, fit = LearningMonitor(), PassiveFit()
+    expected = (
+        PassiveUpdate(False, "settling_biased", 0.3, proposal_only=True),
+        PassiveUpdate(False, "residual_uncertain"),
+    )
+    now = T0
+    for update in expected * 4:
+        monitor.observe(tick(now), QUIET, ElectricalEvidence(now), fit, [update])
+        now += 60.0
+    assert monitor.failed_intervals == 0
+    assert monitor.attention is not Attention.INTERVALS_REJECTED
+    assert monitor.report(fit)["last_result"] == "residual_uncertain"
+    for _ in range(3):
+        monitor.observe(
+            tick(now), QUIET, ElectricalEvidence(now), fit, [PassiveUpdate(False, "nonfinite")]
+        )
+        now += 60.0
+    assert monitor.attention is Attention.INTERVALS_REJECTED

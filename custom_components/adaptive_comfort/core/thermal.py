@@ -235,7 +235,7 @@ class ThermalModel:
         return not door if self.fit_is_fallback(door) else door
 
     def uses_shutdowns(self, door: bool) -> bool:
-        """Use joint rates while ordinary validation is incomplete."""
+        """Use joint rates until the ordinary fit validates."""
         return self.shutdowns[door].active_for(self.fits[door])
 
     def passive_parameters(self, door_open: bool) -> tuple[float, ...]:

@@ -26,6 +26,9 @@ FAULT_DWELL_S = 15 * 60
 NO_PROGRESS_S = 24 * 3600
 # Consecutive failures before the owner is told.
 REPEATED_FAILURES = 3
+# Outcomes of the decay check, not faults: a raw interval whose leftover
+# decay is still too uncertain waits for joint learning instead.
+DECAY_REFUSALS = frozenset({"residual_uncertain"})
 
 
 class LearningState(StrEnum):
@@ -239,7 +242,12 @@ class LearningMonitor:
         for update in updates:
             if update.accepted and not update.proposal_only:
                 self.unconfirmed_stops = 0
-            self.failed_intervals = 0 if update.accepted else self.failed_intervals + 1
+            if update.accepted:
+                self.failed_intervals = 0
+            elif not update.proposal_only and update.reason not in DECAY_REFUSALS:
+                # A withheld correction or an unsettled raw interval is expected
+                # after short shutdowns; only measurement or fit failures count.
+                self.failed_intervals += 1
             if update.block_closed:
                 self.failed_blocks = self.failed_blocks + 1 if update.fit_rejection else 0
             rejection = update.reason or update.fit_rejection
@@ -261,7 +269,9 @@ class LearningMonitor:
         if validated or (self.joint and self.joint.active_for(fit)):
             return None
         last_progress = fit.last_accepted_ts or self.started
-        if self.joint and self.joint.curves and fit.reliability.blocks < RELIABILITY_MIN_BLOCKS:
+        # Joint learning is the path past unsettled stops, including for a raw
+        # fit that was assessed and found no better than "no change".
+        if self.joint and self.joint.curves:
             last_progress = max(last_progress or 0, self.joint.curves[-1].end)
             # A pending executor job is not a failed review. Settled readings
             # can still advance validation independently of a failed joint fit.
@@ -290,11 +300,7 @@ class LearningMonitor:
         active = bool(self.joint and self.joint.active_for(fit))
         if active:
             reason = None
-        elif (
-            self.joint
-            and self.joint.progress >= 1
-            and fit.reliability.blocks < RELIABILITY_MIN_BLOCKS
-        ):
+        elif self.joint and self.joint.progress >= 1 and withheld is not None:
             reason = self.joint.result.status if self.joint.result else "pending"
         quarantine = fit.quarantine
         return {
