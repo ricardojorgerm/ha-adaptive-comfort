@@ -55,6 +55,14 @@ def test_depth_step_moves_each_frozen_reference_by_delta(mode, step):
     assert [t.device_sp_c for t in back] == [21.0 - step, 25.0 - step]
 
 
+def test_extra_heating_step_uses_the_frozen_reference():
+    ref = HeadTarget(MODE_HEAT, 26.0, 3.0)
+    moved = translate(hold(MODE_HEAT, 3.5), obs(28.0, MODE_HEAT), ref, LIMITS, 23.0)
+    assert moved.device_sp_c == 25.5
+    back = translate(hold(MODE_HEAT, 3.0), obs(27.5, MODE_HEAT), moved, LIMITS, 23.0)
+    assert back.device_sp_c == 26.0
+
+
 def test_opposite_mode_reference_is_not_reused():
     cool_ref = HeadTarget(MODE_COOL, 21.0, 1.0)
     target = translate(hold(MODE_HEAT, 1.0), obs(20.0, "heat"), cool_ref, LIMITS, 23.0)

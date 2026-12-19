@@ -993,7 +993,7 @@ def test_compressing_hold_stays_below_fan_type_shelf():
     mapped = make_zone("ok", 22.6, park_residual_max_margin_k=2.0, park_residual_edge_k=2.5)
     assert controller._compressing_hold_k(mapped) == 2.0
     unmapped = make_zone("ok", 22.6)
-    assert controller._compressing_hold_k(unmapped) == controller.DEPTH_MAX_K
+    assert controller._compressing_hold_k(unmapped) == controller.PARK_MARGIN_MAX_K
 
 
 def test_helper_walks_into_shallow_park_not_covering_bin():

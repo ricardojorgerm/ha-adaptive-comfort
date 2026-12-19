@@ -468,12 +468,12 @@ def _depth_chase_cap_k(snap: HouseSnapshot, n_heads: int, in_band: bool) -> floa
 def _compressing_hold_k(zone: ZoneSnapshot) -> float:
     """Slow-walk ceiling: deepest still-compressing depth, not residual-edge.
 
-    Unmapped heads may walk toward DEPTH_MAX; a live fan-type read steps back.
+    Unmapped heads may walk toward the ordinary hold limit; a live fan-type read steps back.
     """
     if zone.park_residual_max_margin_k is not None:
-        cap = max(0.0, float(zone.park_residual_max_margin_k))
+        cap = min(PARK_MARGIN_MAX_K, max(0.0, float(zone.park_residual_max_margin_k)))
     else:
-        cap = DEPTH_MAX_K
+        cap = PARK_MARGIN_MAX_K
     fan = zone.park_fan_type_min_margin_k
     if fan is not None and fan > 0.0:
         cap = min(cap, float(fan) - DEPTH_STEP_K)
@@ -568,12 +568,13 @@ def _helper_walk_depth(
         and slack is not None
         and slack < toward * HOLD_HORIZON_H
     )
+    cap = _warming_ceiling_k(zone, mode, current, cap, hi, resp)
     nxt = min(current + DEPTH_STEP_K, cap)
     if not _helper_still_compressing(zone, current) and current > 0.0:
         return max(current - DEPTH_STEP_K, 0.0)
     if current < DEPTH_STEP_K - 1e-9 and _helper_still_compressing(zone, DEPTH_STEP_K):
         return min(DEPTH_STEP_K, cap)
-    if (heading or too_fast) and _helper_still_compressing(zone, nxt):
+    if (heading or too_fast) and nxt > current and _helper_still_compressing(zone, nxt):
         return nxt
     return current
 
@@ -900,16 +901,16 @@ def _hysteresis_ceiling_k(zone: ZoneSnapshot) -> float:
 
     When the residual map has a proven max (or edge), that caps escalation —
     deeper is COP-useless fan-type hold. While unclassified / unmapped,
-    allow full ``DEPTH_MAX_K`` so a session can still learn by probing up.
+    allow full ``PARK_MARGIN_MAX_K`` so a session can still learn by probing up.
     Preferred is an *entry* hint, not this ceiling.
     """
     if zone.park_residual_max_margin_k is not None:
-        return min(quantize_depth(zone.park_residual_max_margin_k), DEPTH_MAX_K)
+        return min(quantize_depth(zone.park_residual_max_margin_k), PARK_MARGIN_MAX_K)
     if _mapped_without_residual(zone):
         return PARK_MARGIN_K
     if zone.park_residual_edge_k is not None:
-        return min(quantize_depth(zone.park_residual_edge_k), DEPTH_MAX_K)
-    return DEPTH_MAX_K
+        return min(quantize_depth(zone.park_residual_edge_k), PARK_MARGIN_MAX_K)
+    return PARK_MARGIN_MAX_K
 
 
 def _unintentional_overshoot(
@@ -950,7 +951,7 @@ def _overshoot_ceiling_k(zone: ZoneSnapshot, depth_k: float, *, walk: bool) -> f
     # compressed as SP followed a falling internal.
     if zone.park_current_is_fan_type is True:
         return max(mapped, quantize_depth(depth_k))
-    return DEPTH_MAX_K
+    return PARK_MARGIN_MAX_K
 
 
 def _extraction_none_at_depth(zone: ZoneSnapshot, depth_k: float) -> bool:
@@ -1162,6 +1163,46 @@ def _demand_step(
     return _Step(depth, "steady", "at_goal")
 
 
+def _excessive_output(u: float, far: float, resp: _Response) -> bool:
+    """Measured movement toward the far edge, in need-positive coordinates."""
+    rate = resp.rate_k_h
+    if rate is None:
+        return False
+    credible = rate + resp.sigma_k_h < -DRIFT_TOL_K_H or (rate < -DRIFT_TOL_K_H and resp.persistent)
+    return (credible and u + rate * HOLD_HORIZON_H < far) or (
+        u < far and rate + resp.sigma_k_h < 0.0
+    )
+
+
+def _warming_ceiling_k(
+    zone: ZoneSnapshot,
+    mode: str,
+    depth: float,
+    ceiling: float,
+    hi: float,
+    resp: _Response,
+    *,
+    solo_idle: bool = False,
+) -> float:
+    """Allow one extra heating step only from a useful hold at the ordinary limit."""
+    fan = zone.park_fan_type_min_margin_k
+    if (
+        mode == MODE_HEAT
+        and depth == PARK_MARGIN_MAX_K
+        and ceiling >= PARK_MARGIN_MAX_K
+        and not solo_idle
+        and resp.paced
+        and zone.temp is not None
+        and _excessive_output(-zone.temp, -hi + HOLD_EDGE_MARGIN_K, resp)
+        and (fan is None or fan > DEPTH_MAX_K)
+        and not _depth_saturated(zone)
+        and not _extraction_none_at_depth(zone, depth)
+        and not _extraction_none_at_depth(zone, DEPTH_MAX_K)
+    ):
+        return DEPTH_MAX_K
+    return ceiling
+
+
 def _hold_step(
     zone: ZoneSnapshot,
     mode: str,
@@ -1202,12 +1243,10 @@ def _hold_step(
     need_credible = rate - resp.sigma_k_h > DRIFT_TOL_K_H or (
         rate > DRIFT_TOL_K_H and (solo_idle or resp.persistent)
     )
-    far_credible = rate + resp.sigma_k_h < -DRIFT_TOL_K_H or (
-        rate < -DRIFT_TOL_K_H and resp.persistent
-    )
     if (need_credible and proj > need) or (u > need and rate - resp.sigma_k_h > 0.0):
         return _more(depth, floor, "no_delivery" if solo_idle else "output_insufficient")
-    if (far_credible and proj < far) or (u < far and rate + resp.sigma_k_h < 0.0):
+    if _excessive_output(u, far, resp):
+        ceiling = _warming_ceiling_k(zone, mode, depth, ceiling, hi, resp, solo_idle=solo_idle)
         return _less(depth, ceiling, "output_excessive")
     return _Step(depth, "steady", "equilibrium")
 
@@ -1273,7 +1312,7 @@ def _park_preferred(zone: ZoneSnapshot, state: ControllerState) -> float:
         pref = min(pref, max(float(cap), HOLD_MIN_K))
     elif _mapped_without_residual(zone):
         pref = min(pref, PARK_MARGIN_K)
-    return pref
+    return min(pref, PARK_MARGIN_MAX_K)
 
 
 def _park_entry_margin(zone: ZoneSnapshot, state: ControllerState) -> float:
@@ -3411,6 +3450,15 @@ def _walk_overshoot(
     elif resp.rate_k_h is not None and resp.rate_k_h - resp.sigma_k_h > DRIFT_TOL_K_H:
         step = _Step(depth, "steady", "returning")
     else:
+        ceiling = _warming_ceiling_k(
+            zone,
+            ctx.mode,
+            depth,
+            ceiling,
+            ctx.bands.base[zid][1],
+            resp,
+            solo_idle=_solo_idle(plan, state, zid),
+        )
         step = _less(depth, ceiling, "overshoot")
     changed = _apply_step(state, zone, step, ctx.now, out.diag, role="overshoot", resp=resp)
     _hold_residual(out, zone, ctx.mode, HeadDepth(state, zid).current, force=changed)
@@ -3610,6 +3658,9 @@ def _conditioning_depth(
         if zid in plan.selection.tevap_ids:
             cap = min(cap, TEVAP_HOLD_MAX_K)
         ceiling = min(_overshoot_ceiling_k(zone, walked, walk=ctx.overshoot[zid]), cap)
+        # A heating helper may have taken (or be holding) the extra paced step.
+        if mode == MODE_HEAT and walked == DEPTH_MAX_K and ceiling == PARK_MARGIN_MAX_K:
+            ceiling = walked
         depth = clamp_depth(walked, 0.0, max(ceiling, 0.0))
         before = target.helper_walk[0]
         action = (
@@ -3666,6 +3717,15 @@ def _conditioning_depth(
         elif prompt is not None:
             step = prompt
         else:
+            ceiling = _warming_ceiling_k(
+                zone,
+                mode,
+                current,
+                ceiling,
+                target.hi,
+                resp,
+                solo_idle=_solo_idle(plan, state, zid),
+            )
             step = _demand_step(zone, mode, current, goal, floor=floor, ceiling=ceiling, resp=resp)
         changed = _apply_step(state, zone, step, now, out.diag, role="demand", resp=resp)
     depth = HeadDepth(state, zid).current

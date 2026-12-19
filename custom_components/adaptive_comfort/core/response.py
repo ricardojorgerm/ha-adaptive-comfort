@@ -33,7 +33,7 @@ from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from typing import ClassVar
 
-from .head_depth import DEPTH_MAX_K, DEPTH_MIN_K, DEPTH_STEP_K
+from .head_depth import DEPTH_MAX_K, DEPTH_MIN_K, DEPTH_STEP_K, PARK_MARGIN_MAX_K
 from .linalg import exp_convolution, phi1
 from .numeric import finite_or
 from .power import DEFAULT_AC_DRAW_W
@@ -826,6 +826,8 @@ class DeliveryBook:
         fan = self.fan_w(heads)
         comp = self.compress_w(direction, heads, lift_k).mean
         for requested in DEPTH_BINS:
+            if direction == Direction.COOL and requested > PARK_MARGIN_MAX_K:
+                continue
             depth, saturated = lim.clip(requested)
             duty = self.duty_estimate(zone_id, direction, depth)
             rate = self.rate(zone_id, direction, depth)

@@ -292,6 +292,7 @@ def test_equilibrium_ties_prefer_the_gentler_depth_in_both_directions():
         (HEAT_OPTIONS, 1.5, MODE_COOL),  # load points the other way
         (HEAT_OPTIONS, 0.4, MODE_HEAT),  # gentlest option still too strong
         ((option(0.5, 1.5, saturated=True),), 1.5, MODE_HEAT),  # clipped
+        ((option(3.5, 1.5),), 1.5, MODE_HEAT),  # reserved for observed excess
         ((), 1.5, MODE_HEAT),
     ],
 )

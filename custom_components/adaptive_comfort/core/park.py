@@ -177,11 +177,12 @@ def pick_depth_k(
     else:
         required = LOAD_COVER_FRACTION * standing_load_w / max(1, int(n_rooms))
     covering = shallowest_covering_margin_k(bins, required)
-    if covering is None:
+    # The extra heating step is reserved for observed excess. Evidence there
+    # cannot establish that the ordinary maximum covers the load at startup.
+    if covering is None or covering > MARGIN_MAX_K:
         return chase, "depth_track"
     # A covering +0.5 K bin is a supported shallow hold: keep it.
-    covering = min(max(covering, MARGIN_BIN_K), MARGIN_MAX_K)
-    return covering, "depth_residual"
+    return max(covering, MARGIN_BIN_K), "depth_residual"
 
 
 def extraction_w(sensible_w: float, mode: str) -> float:

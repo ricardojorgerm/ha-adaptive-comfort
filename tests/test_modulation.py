@@ -119,6 +119,77 @@ def _drive(loop: Loop, start: float, rate_k_h: float, minutes: int) -> float:
     return value
 
 
+@pytest.mark.parametrize("mapped", [False, True])
+def test_extra_heat_step_is_paced_capped_and_reversible(mapped):
+    kw = dict(park_residual_max_margin_k=3.0, park_residuals=True) if mapped else {}
+    loop = heat_anchor(depth=3.0, **kw)
+    loop.seed("z", [22.55 + 0.02 * i for i in range(12)], start=NOW - 12 * MINUTE)
+    loop.state.zone_depth_changed_ts["z"] = NOW - WAIT + MINUTE
+    loop.tick({"z": 22.79})
+    assert loop.depth("z") == 3.0
+    value = _drive(loop, 22.79, 1.2, 12)
+    assert [d for _, d in loop.depth_changes("z")] == [3.5]
+    assert loop.state.zone_park_preferred["z"] == 3.0
+    restored = ControllerState.from_dict(loop.state.to_dict())
+    assert restored.zone_head_depth_k["z"] == restored.zone_park_margin["z"] == 3.5
+    _drive(loop, value, -1.8, 24)
+    changes = loop.depth_changes("z")
+    assert [d for _, d in changes][:2] == [3.5, 3.0]
+    assert_paced(changes)
+    assert not loop.offs("z")
+
+
+@pytest.mark.parametrize("depth", [2.0, 3.0, 3.5])
+def test_stable_heating_does_not_probe_extra_depth(depth):
+    loop = heat_anchor(depth=depth)
+    loop.seed("z", [22.7] * 12, start=NOW - 12 * MINUTE)
+    for i in range(30):
+        loop.tick({"z": 23.7 if i == 7 else 22.7})
+    assert not loop.depth_changes("z")
+    assert loop.depth("z") == depth
+
+
+@pytest.mark.parametrize(
+    "kw",
+    [
+        {"park_fan_type_min_margin_k": 3.5},
+        {"park_margin_bins": {"3.5": [0.0, 0.0, 12.0]}},
+        {"park_current_is_fan_type": True},
+        {"park_residual_max_margin_k": 2.5},
+    ],
+)
+def test_heating_does_not_extend_past_an_ineffective_hold(kw):
+    loop = heat_anchor(depth=3.0, **kw)
+    loop.seed("z", [22.55 + 0.02 * i for i in range(12)], start=NOW - 12 * MINUTE)
+    loop.tick({"z": 22.79})
+    assert loop.depth("z") == 3.0
+
+
+def test_solo_idle_heating_does_not_step_deeper_on_lingering_warmth():
+    loop = heat_anchor(depth=3.0)
+    loop.seed("z", [22.55 + 0.02 * i for i in range(12)], start=NOW - 12 * MINUTE)
+    loop.tick({"z": 22.79}, electrical=_quiet(loop.now))
+    assert loop.depth("z") == 3.0
+
+
+def test_helper_can_ease_one_extra_step_only_on_excess_warming():
+    loop = heat_anchor(depth=3.0)
+    loop.seed("z", [22.55 + 0.02 * i for i in range(12)], start=NOW - 12 * MINUTE)
+    loop.report("z", 22.79)
+    room = loop.snapshot().zones[0]
+    args = (loop.state, room, 21.8, 23.2, MODE_HEAT, NOW)
+    assert controller._helper_walk_depth(*args, adapt=False) == 3.0
+    assert controller._helper_walk_depth(*args) == 3.5
+    assert controller._helper_walk_depth(*args, max_depth_k=0.5) == 0.5
+
+
+def test_excess_cooling_still_stops_at_three():
+    loop = cool_anchor(depth=3.0)
+    loop.seed("z", [22.45 - 0.02 * i for i in range(12)], start=NOW - 12 * MINUTE)
+    loop.tick({"z": 22.21})
+    assert loop.depth("z") == 3.0
+
+
 def test_anchor_eases_through_zero_into_gentle_chase_and_back_heat():
     loop = heat_anchor(**RESIDUAL_1K)
     loop.seed("z", [22.9] * 15, start=NOW - 15 * MINUTE)

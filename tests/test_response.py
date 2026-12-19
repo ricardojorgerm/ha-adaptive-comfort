@@ -62,8 +62,14 @@ def test_transitions_and_depth_grid():
     assert transition_between(ZoneMode.CONDITION, -1, ZoneMode.CONDITION, 0) is Transition.MODULATE
     assert transition_between(ZoneMode.CONDITION, -1, ZoneMode.FAN, 0) is Transition.STOP
     assert transition_between(ZoneMode.OFF, 0, ZoneMode.OFF, 0) is None
-    assert depth_bin(-0.74) == -0.5 and depth_bin(9.0) == 3.0 and depth_bin(-9.0) == -2.5
-    assert DEPTH_BINS[0] == -2.5 and DEPTH_BINS[-1] == 3.0
+    assert depth_bin(-0.74) == -0.5 and depth_bin(9.0) == 3.5 and depth_bin(-9.0) == -2.5
+    assert DEPTH_BINS[0] == -2.5 and DEPTH_BINS[-2:] == (3.0, 3.5)
+    assert (
+        transition_between(ZoneMode.CONDITION, 3.0, ZoneMode.CONDITION, 3.5) is Transition.MODULATE
+    )
+    book = DeliveryBook()
+    assert book.options("z", Direction.HEAT, 1)[-1].depth_k == 3.5
+    assert book.options("z", Direction.COOL, 1)[-1].depth_k == 3.0
     with pytest.raises(ValueError):
         depth_bin(math.nan)
     clipped, saturated = ZoneLimits(max_chase_k=1.0, max_hold_k=1.0).clip(-2.0)

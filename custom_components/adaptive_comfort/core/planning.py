@@ -29,7 +29,7 @@ from itertools import pairwise
 from typing import Protocol
 
 from . import comfort, model, plant
-from .head_depth import DEPTH_MAX_K, DEPTH_MIN_K, DEPTH_STEP_K
+from .head_depth import DEPTH_MIN_K, DEPTH_STEP_K, PARK_MARGIN_MAX_K
 from .model import ZoneAction
 from .predictor import Phase as EvidencePhase
 from .predictor import StratumKey
@@ -861,9 +861,9 @@ MAX_CANDIDATES = 120
 _MAX_GUARD_STEPS = 8
 
 
-def _on_depth_grid(depth_k: float) -> bool:
+def _on_equilibrium_grid(depth_k: float) -> bool:
     steps = depth_k / DEPTH_STEP_K
-    return DEPTH_MIN_K <= depth_k <= DEPTH_MAX_K and abs(steps - round(steps)) < 1e-9
+    return DEPTH_MIN_K <= depth_k <= PARK_MARGIN_MAX_K and abs(steps - round(steps)) < 1e-9
 
 
 @dataclass(frozen=True)
@@ -896,8 +896,10 @@ class ZoneContext:
             raise ValueError(f"{self.zone_id}: chase floor must be a chase depth")
         if any(d <= 0.0 for d in self.hold_depths_k):
             raise ValueError(f"{self.zone_id}: hold depths must be positive")
-        if self.equilibrium_depth_k is not None and not _on_depth_grid(self.equilibrium_depth_k):
-            raise ValueError(f"{self.zone_id}: equilibrium depth must be on the depth grid")
+        if self.equilibrium_depth_k is not None and not _on_equilibrium_grid(
+            self.equilibrium_depth_k
+        ):
+            raise ValueError(f"{self.zone_id}: equilibrium depth must be on the equilibrium grid")
         if not math.isfinite(self.coil_wet_until_s) or self.coil_wet_until_s < 0.0:
             raise ValueError(f"{self.zone_id}: coil wet time must be finite and >= 0")
 
@@ -2588,7 +2590,8 @@ def equilibrium_depth_k(
     """
     if required_k_h * Direction(direction).sign <= 0.0:
         return None
-    usable = [o for o in options if not o.saturated]
+    # The final heating step requires observed excess, even if its predicted load fits.
+    usable = [o for o in options if not o.saturated and o.depth_k <= PARK_MARGIN_MAX_K]
     if not usable:
         return None
     best = min(usable, key=lambda o: (abs(o.expected_k_h - required_k_h), -o.depth_k))

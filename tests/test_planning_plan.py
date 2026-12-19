@@ -356,6 +356,8 @@ def test_equilibrium_depth_is_enumerated_and_verified():
     assert Family.EQUILIBRIUM not in {o.family for o in planning.zone_options(ctx, saturated)}
     with pytest.raises(ValueError):
         replace(z, equilibrium_depth_k=0.3)
+    with pytest.raises(ValueError):
+        replace(z, equilibrium_depth_k=3.5)
 
 
 def test_schedule_costs_count_starts_noise_and_wet_coil():

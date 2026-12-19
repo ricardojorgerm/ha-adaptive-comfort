@@ -34,7 +34,9 @@ TRACK_DELTA_STEP_K = 0.5
 TRACK_DELTA_DEFAULT_K = 0.5
 
 DEPTH_STEP_K = PARK_MARGIN_STEP_K
-DEPTH_MAX_K = PARK_MARGIN_MAX_K
+# One additional heating step is reserved for observed excessive warming.
+# Preserve it in live depth, saved state and response bins, never as an entry hint.
+DEPTH_MAX_K = PARK_MARGIN_MAX_K + DEPTH_STEP_K
 DEPTH_MIN_K = -TRACK_DELTA_MAX_K
 # Shallowest positive hold: one grid step. Learned or supported +0.5 K holds
 # are kept; PARK_MARGIN_K (1 K) is only the unlearned initial estimate.

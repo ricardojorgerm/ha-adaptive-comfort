@@ -146,6 +146,8 @@ With **Tracking** on, the controller adjusts each head's setpoint relative to it
 
 Ordinary starts request a gentle 0.5 K chase. The controller normally waits 8 minutes for a response, or 5–14 minutes once it has learned the equipment timing, before adjusting by 0.5 K. A steady room can keep its current setting. An ordinary predictive start needs a trusted forecast of an imminent breach. Deliberate efficiency timing and validated planner decisions can start earlier.
 
+In heating, a running head already at +3 K can ease off by a final 0.5 K if the room is warming too quickly toward its upper comfort limit. The 3.5 K offset is measured from the head’s frozen reference when the hold began. A steady room keeps its setting. Starts and cooling stay capped at +3 K.
+
 The configured comfort band stays the same. A marginal crossing usually needs 3–5 minutes of evidence. Two readings well past the edge can confirm a larger change sooner. Check the zone's **Control state** attributes for the raw and filtered readings, pending crossings, depth changes and command confirmation. This protects against isolated spikes. A persistent sensor offset still requires calibration.
 
 ### Manual preset

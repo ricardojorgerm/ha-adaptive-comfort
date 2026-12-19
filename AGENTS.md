@@ -285,8 +285,11 @@ and test both disruption and recovery.
   −0.5 chase; a discretionary hold stops at zero and is released
   (`hold_exhausted`). Demand floors at the live chase cap on the 0.5 grid;
   ceilings are the deepest COP/residual-useful depth
-  (`park_residual_max_margin_k` / edge; `DEPTH_MAX_K` while unmapped; `0` for
-  out-of-band or non-residual demand). Two prompt paths skip the wait: a
+  (`park_residual_max_margin_k` / edge, `PARK_MARGIN_MAX_K` = 3 K while unmapped, `0` for
+  out-of-band or non-residual demand). Reserve the last grid step (`DEPTH_MAX_K` =
+  3.5 K) for running heat at +3 K with measured excessive warming. Preserve
+  that step across restart and in the response model. Exclude it from starts,
+  cooling, preferred margins and planner equilibrium choices. Two prompt paths skip the wait: a
   positive depth the map shows moves no heat drops to the demand ceiling, and a
   confirmed excursion past the edge by `large_k` goes straight to the gentle
   chase (never deeper). Same-sample callbacks (`snap.adapt` False) never step.

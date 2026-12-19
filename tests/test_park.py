@@ -216,6 +216,24 @@ def test_pick_depth_shallowest_when_edge_does_not_cover():
     assert depth == 1.5 and tag == "depth_residual"
 
 
+def test_extra_heat_bin_is_not_a_start_or_a_preferred_margin():
+    bins = _residual_bins(**{"3.5": 150.0})
+    assert pick_depth_k(
+        mode=MODE_HEAT,
+        temp=21.0,
+        lo=20.0,
+        hi=22.0,
+        standing_load_w=80.0,
+        n_rooms=1,
+        park_residuals=True,
+        margin_bins=bins,
+        track_delta=0.5,
+    ) == (-0.5, "depth_track")
+    zone = make_zone("z", 21.0, park_residual_edge_k=3.5, park_residual_max_margin_k=3.5)
+    assert controller._park_entry_margin(zone, ControllerState()) == 3.0
+    assert controller._park_preferred(zone, ControllerState()) == 3.0
+
+
 def test_pick_depth_heat_symmetry():
     bins = _residual_bins(**{"2.0": 150.0})
     depth, tag = pick_depth_k(
@@ -441,7 +459,7 @@ def test_overcond_ceiling_is_residual_max_not_depth_max():
         settings=settings,
     )
     assert state.zone_head_depth_k["z1"] == 2.0
-    assert state.zone_head_depth_k["z1"] < controller.DEPTH_MAX_K
+    assert state.zone_head_depth_k["z1"] < controller.PARK_MARGIN_MAX_K
 
 
 def test_demand_pull_down_stays_on_track_delta():
@@ -795,8 +813,8 @@ def test_margin_exhaustion_holds_at_ceiling():
         park_residuals=True, park_extraction_w=200.0, standing_load_w=100.0
     )
     tick([satisfied, hot], state)
-    state.zone_park_margin["sat"] = controller.DEPTH_MAX_K
-    state.zone_head_depth_k["sat"] = controller.DEPTH_MAX_K
+    state.zone_park_margin["sat"] = controller.PARK_MARGIN_MAX_K
+    state.zone_head_depth_k["sat"] = controller.PARK_MARGIN_MAX_K
     state.zone_park_ref["sat"] = 23.0
     cooler = make_zone(
         "sat",
@@ -808,7 +826,7 @@ def test_margin_exhaustion_holds_at_ceiling():
     )
     tick([cooler, hot], state, now=NOW + 60.0)
     assert "sat" in state.zone_parked_since
-    assert state.zone_head_depth_k["sat"] == controller.DEPTH_MAX_K
+    assert state.zone_head_depth_k["sat"] == controller.PARK_MARGIN_MAX_K
 
 
 def test_margin_relaxes_when_room_drifts_back():
@@ -1547,7 +1565,7 @@ def test_overshoot_walk_lifts_ceiling_without_walk_stays_mapped():
         park_residual_max_margin_k=0.5,
         park_margin_bins=_residual_bins(**{"0.5": 20.0}),
     )
-    assert controller._overshoot_ceiling_k(zone, 0.5, walk=True) == controller.DEPTH_MAX_K
+    assert controller._overshoot_ceiling_k(zone, 0.5, walk=True) == controller.PARK_MARGIN_MAX_K
     assert controller._overshoot_ceiling_k(zone, 0.5, walk=False) == 0.5
 
 
