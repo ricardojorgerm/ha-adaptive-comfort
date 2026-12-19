@@ -65,11 +65,15 @@ def test_demand_command_carries_track_delta():
     assert controller.TRACK_DELTA_MIN_K <= cmd.track_delta <= controller.TRACK_DELTA_MAX_K
 
 
-def test_delta_deepens_out_of_band_and_relaxes_past_target():
+def test_delta_starts_gentle_and_relaxes_past_target():
+    """A start opens at the gentle default chase (it used to deepen to 1.0 on
+    the first tick and stick there); past the target the depth eases."""
     zone = make_zone("z1", 26.0)
     state = warmed_state([zone])
     tick([zone], state)
-    deepened = state.zone_track_delta["z1"]
+    assert state.zone_track_delta["z1"] == controller.TRACK_DELTA_DEFAULT_K
+    started = state.zone_head_depth_k["z1"]
+    assert started == -controller.TRACK_DELTA_DEFAULT_K
 
     # Same zone now cooled past the room-frame setpoint: delta must shrink.
     # Keep zone chatter blocking the off so the head stays in the tracking loop
@@ -80,9 +84,8 @@ def test_delta_deepens_out_of_band_and_relaxes_past_target():
     state.zone_since["z1"] = later - 60.0
     state.zone_last_cmd["z1"] = later - 3600.0  # spacing satisfied
     tick([cold], state, now=later)
-    relaxed = state.zone_track_delta["z1"]
-    assert relaxed < deepened
-    assert relaxed >= controller.TRACK_DELTA_MIN_K
+    assert state.zone_head_depth_k["z1"] > started  # eased toward neutral
+    assert state.zone_track_delta["z1"] >= controller.TRACK_DELTA_MIN_K
 
 
 def test_delta_clamped_to_bounds():

@@ -167,14 +167,19 @@ def _parked(zid: str, *, sensible_w: float, fresh: bool) -> ZoneRuntime:
     parked = zone(zid, state=STATE_COOLING)
     parked.sensible_w = sensible_w
     parked.sensible_ts = NOW - 60.0 if fresh else NOW - FIT_STEP_S - 10.0
+    parked.sensible_start_ts = parked.sensible_ts - FIT_STEP_S
     return parked
 
 
 def _park_rt(*zones: ZoneRuntime, margin: float = 1.0) -> AdaptiveComfortRuntime:
     rt = runtime({}, {}, list(zones))
     rt.controller_state.mode = MODE_COOL
-    rt.controller_state.zone_parked_since["p"] = NOW - PARK_OBS_DELAY_S - 10.0
+    # Held long enough that a fresh fit's whole interval (ending NOW - 60 s)
+    # ran at this depth and the settle delay has passed.
+    since = NOW - max(PARK_OBS_DELAY_S, FIT_STEP_S + 60.0) - 10.0
+    rt.controller_state.zone_parked_since["p"] = since
     rt.controller_state.zone_park_margin["p"] = margin
+    rt.controller_state.zone_head_depth_k["p"] = margin
     return rt
 
 
@@ -205,6 +210,7 @@ def test_shared_park_skips_a_stale_fit_and_uses_a_fresh_one():
     rt._update_park_learners(NOW)
     assert parked.park.samples == 0
     parked.sensible_ts = NOW - 60.0
+    parked.sensible_start_ts = parked.sensible_ts - FIT_STEP_S
     rt._update_park_learners(NOW)
     assert parked.park.samples == 1 and parked.park.extraction_w == 500.0
 
@@ -234,6 +240,73 @@ def test_park_evidence_follows_the_house_direction():
     parked.head_state = STATE_COOLING
     rt._update_park_learners(NOW + 60.0)
     assert parked.parks.by_mode[MODE_HEAT].samples == 1
+
+
+def test_one_fit_is_attributed_once_and_never_across_a_depth_change():
+    """Repro: a shared hold reused one 5-min fit for five ticks, two filed at
+    +1 K and three at +1.5 K. Each interval is consumed once, and an interval
+    that began before the last depth change belongs to no depth."""
+    parked = _parked("p", sensible_w=-500.0, fresh=True)
+    rt = _park_rt(parked, zone("sib", state=STATE_COOLING))
+    _settle(rt, 900.0)
+    for i in range(2):
+        rt._update_park_learners(NOW + 60.0 * i)
+    assert parked.park.samples == 1
+    assert parked.park.margin_bins["1.0"][2] == 1
+    assert parked.park_sample == "no_attributable_evidence"
+    # Step to +1.5 K: the same (and any older) interval is not its evidence.
+    st = rt.controller_state
+    st.zone_park_margin["p"] = st.zone_head_depth_k["p"] = 1.5
+    st.zone_depth_changed_ts["p"] = NOW + 60.0
+    for i in range(2, 5):
+        rt._update_park_learners(NOW + 60.0 * i)
+    assert parked.park.samples == 1
+    assert "1.5" not in parked.park.margin_bins
+    # A fit whose whole interval ran at +1.5 K (after the settle) counts once.
+    parked.sensible_ts = NOW + 60.0 + FIT_STEP_S
+    # A late sample closed a six-minute interval straddling the change.
+    parked.sensible_start_ts = NOW
+    rt._update_park_learners(parked.sensible_ts)
+    assert parked.park.samples == 1
+    parked.sensible_start_ts = NOW + 60.0
+    parked.sensible_ts += 60.0
+    for i in range(3):
+        rt._update_park_learners(parked.sensible_ts + 60.0 * i)
+    assert parked.park.samples == 2
+    assert parked.park.margin_bins["1.5"][2] == 1
+
+
+def test_unconfirmed_hold_teaches_nothing():
+    """A depth the heads have not acknowledged (pending / rejected) is no evidence."""
+    parked = _parked("p", sensible_w=-500.0, fresh=True)
+    rt = _park_rt(parked, zone("sib", state=STATE_COOLING))
+    _settle(rt, 900.0)
+    confirmed: dict[str, float | None] = {"ts": None}
+    rt.actuator = SimpleNamespace(confirmed_since=lambda zid, depth: confirmed["ts"])
+    rt._update_park_learners(NOW)
+    assert parked.park.samples == 0
+    assert parked.park_sample == "no_confirmed_hold"
+    # Confirmed only 60 s ago: the interval predates the applied hold.
+    confirmed["ts"] = NOW - 60.0
+    rt._update_park_learners(NOW)
+    assert parked.park.samples == 0
+    assert parked.park_sample == "settling"
+    confirmed["ts"] = NOW - FIT_STEP_S - 120.0
+    rt._update_park_learners(NOW)
+    assert parked.park.samples == 1 and parked.park_sample == "accepted"
+
+
+def test_zero_or_chase_depth_is_not_park_evidence():
+    """A head eased through zero (no positive mirror) files nothing: a satisfied
+    idle head at neutral is not an equilibrium sample for any hold bin."""
+    parked = _parked("p", sensible_w=-50.0, fresh=True)
+    rt = _park_rt(parked)
+    st = rt.controller_state
+    st.zone_park_margin.pop("p")
+    st.zone_head_depth_k["p"] = 0.0
+    _settle(rt, 10.0)
+    rt._update_park_learners(NOW)
+    assert parked.park.samples == 0 and parked.park_sample == "none"
 
 
 def test_manual_suspends_park_learning():

@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Protocol
 
 if TYPE_CHECKING:
     from .power import ElectricalEvidence
+    from .room_evidence import EvidenceView
 
 # Head operating-state categories used for drift learning and gating.
 STATE_STANDBY = "standby"
@@ -351,6 +352,13 @@ class ZoneSnapshot:
     # instantaneous ΔT - a "how thermally central is this room to the rest
     # of the house" proxy (used as an anchor-selection tie-break).
     mixing_coupling_w_per_k: float | None = None
+    # Distinct-report room evidence (spike screening, crossing confirmation,
+    # trend). ``temp`` is its spike-free level; None means no history (tests,
+    # restarts): readings then count as confirmed and trends are unknown.
+    evidence: EvidenceView | None = None
+    # Measured plant-output-to-room delay (s) when the delivery path has
+    # learned it; None uses the bounded conservative fallback.
+    response_delay_s: float | None = None
 
 
 @dataclass(frozen=True)
@@ -369,6 +377,7 @@ class ModeInputs:
     cop_by_band: Mapping[str, float] = field(default_factory=dict)
     # Zone id → zone-total standing load (W) in this direction.
     standing_load_w: Mapping[str, float] = field(default_factory=dict)
+    response_delay_s: Mapping[str, float] = field(default_factory=dict)
 
 
 @dataclass
@@ -564,6 +573,11 @@ class ControllerState:
     # and hub-Off reconciliation re-assert on intent change, not on a stale
     # pre-restart assumption about what the heads are doing.
     zone_last_cmd_mode: dict[str, str] = field(default_factory=dict)
+    # Transient (never persisted): when each zone's signed depth last changed
+    # by an issued command. Modulation waits a response time after it and
+    # judges only evidence that arrived since; after a restart the clock is
+    # adopted at the first tick (re-observe before stepping).
+    zone_depth_changed_ts: dict[str, float] = field(default_factory=dict)
 
     # Timestamp fields guarded against clock discontinuities (see clamp_future).
     _TS_MAPS = (
@@ -578,6 +592,7 @@ class ControllerState:
         "window_suggest_since",
         "window_suggest_out_since",
         "shed",
+        "zone_depth_changed_ts",
     )
     _TS_SCALARS = (
         "mode_since",

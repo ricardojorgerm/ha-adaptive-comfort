@@ -246,13 +246,17 @@ def test_pick_depth_heat_symmetry():
 
 
 def test_demand_uses_residual_depth_without_want_off():
-    """In-band demand with covering bins → positive head depth (not off-path park)."""
+    """In-band demand start with covering bins → positive head depth.
+
+    The sign is not a session: a wanted zone at positive depth is demand,
+    not a kept-loaded hold (``zone_parked_since`` stays empty).
+    """
     bins = _residual_bins(**{"2.0": 200.0})
     zone = replace(
         make_zone(
             "z1",
             23.5,
-            is_on=True,
+            is_on=False,
             park_residuals=True,
             park_extraction_w=200.0,
             park_residual_edge_k=2.0,
@@ -271,7 +275,6 @@ def test_demand_uses_residual_depth_without_want_off():
         multisplit=True,
     )
     state = warmed_state([zone])
-    state.zone_on["z1"] = True
     d = tick([zone], state, settings=settings)
     assert "z1" in (d.diag.get("demand") or [])
     cmd = find_cmd(d, "z1")
@@ -279,7 +282,7 @@ def test_demand_uses_residual_depth_without_want_off():
     assert holding(cmd)
     assert cmd.head_depth_k == 2.0
     assert cmd.reason == "depth_residual"
-    assert "z1" in state.zone_parked_since
+    assert "z1" not in state.zone_parked_since
 
 
 def test_undercond_steps_down_toward_park_margin_floor():
@@ -312,11 +315,16 @@ def test_undercond_steps_down_toward_park_margin_floor():
     tick([zone], state, settings=settings)
     state.zone_park_margin["z1"] = 2.5
     state.zone_head_depth_k["z1"] = 2.5
-    state.zone_park_ref["z1"] = 23.3
+    state.zone_park_ref["z1"] = 23.7
     state.zone_parked_since["z1"] = NOW
+    state.zone_depth_changed_ts["z1"] = NOW
     state.zone_last_cmd["z1"] = NOW
-    warmer = replace(zone, temp=23.3 + 0.2)  # load-side move
-    later = NOW + 60.0
+    # Load-side move past the demand goal (the reactive hold edge, 23.7).
+    warmer = replace(zone, temp=23.7 + 0.2)
+    # Within the response wait the head is given time: no step on 0.2 K.
+    tick([warmer], state, now=NOW + 60.0, settings=settings)
+    assert state.zone_head_depth_k["z1"] == 2.5
+    later = NOW + controller.RESPONSE_WAIT_DEFAULT_S
     tick([warmer], state, now=later, settings=settings)
     assert state.zone_head_depth_k["z1"] == 2.0  # stepped down past residual_edge floor
     assert state.zone_park_margin["z1"] == 2.0
@@ -356,20 +364,24 @@ def test_undercond_steps_through_zero_into_chase_floor():
     state.zone_parked_since["z1"] = NOW
     state.zone_last_cmd["z1"] = NOW
     state.zone_track_delta["z1"] = controller.TRACK_DELTA_DEFAULT_K
-    t = 23.3
+    state.zone_depth_changed_ts["z1"] = NOW
+    state.zone_park_ref["z1"] = 23.7
+    t = 23.7  # at the demand goal (reactive hold edge); the load keeps winning
     depth = controller.PARK_MARGIN_K
     for i in range(4):
         t += 0.2
-        later = NOW + (i + 1) * (controller.HEAD_REANCHOR_MIN_S + 1.0)
+        later = NOW + (i + 1) * controller.RESPONSE_WAIT_DEFAULT_S
         warmer = replace(zone, temp=t)
-        state.zone_park_ref["z1"] = t - 0.2
+        before = depth
         d = tick([warmer], state, now=later, settings=settings)
         depth = state.zone_head_depth_k.get("z1", depth)
+        assert depth == before - 0.5  # one paced step per response wait
+        cmd = find_cmd(d, "z1")
+        assert cmd is not None and cmd.head_depth_k == depth  # issued when decided
         if depth > 0.0:
-            assert "z1" in state.zone_parked_since
-            cmd = find_cmd(d, "z1")
-            assert cmd is not None
-            assert cmd.head_depth_k == depth
+            # Wanted again: demand modulates on from the live depth; the
+            # sign is not a session.
+            assert "z1" not in state.zone_parked_since
         else:
             # Reached 0 or chase floor (-0.5 default track).
             assert depth <= 0.0
@@ -413,19 +425,19 @@ def test_overcond_ceiling_is_residual_max_not_depth_max():
     state.zone_head_depth_k["z1"] = 1.5
     state.zone_park_ref["z1"] = 23.5
     state.zone_parked_since["z1"] = NOW
+    state.zone_depth_changed_ts["z1"] = NOW
     state.zone_last_cmd["z1"] = NOW
     # Room falling (over-hold for cool).
     cooler = replace(zone, temp=23.5 - 0.2)
-    later = NOW + controller.HEAD_REANCHOR_MIN_S + 1.0
+    later = NOW + controller.RESPONSE_WAIT_DEFAULT_S
     tick([cooler], state, now=later, settings=settings)
     assert state.zone_head_depth_k["z1"] == 2.0
     # Another over-hold must not climb past residual_max to DEPTH_MAX.
-    state.zone_park_ref["z1"] = 23.3
     cooler2 = replace(zone, temp=23.3 - 0.2)
     tick(
         [cooler2],
         state,
-        now=later + controller.HEAD_REANCHOR_MIN_S + 1.0,
+        now=later + controller.RESPONSE_WAIT_DEFAULT_S,
         settings=settings,
     )
     assert state.zone_head_depth_k["z1"] == 2.0
@@ -582,6 +594,9 @@ def test_parked_zone_reenters_demand_when_out_of_band():
     assert "sat" not in state.zone_parked_since
     cmd = find_cmd(decision, "sat")
     assert cmd is not None and not holding(cmd) and cmd.track_delta is not None
+    # A credible large excursion goes straight to the gentle chase, no deeper.
+    assert cmd.head_depth_k == -controller.TRACK_DELTA_DEFAULT_K
+    assert decision.diag["modulation"]["sat"]["reason"] == "large_excursion"
 
 
 def test_parked_zone_does_not_refresh_from_live_internal_on_spacing():
@@ -676,7 +691,10 @@ def test_margin_escalates_while_room_keeps_cooling():
         park_extraction_w=200.0,
         standing_load_w=100.0,
     )
-    later = NOW + controller.COMMAND_SPACING_S + 10.0
+    # Not on 0.2 K within the response wait (it used to step every minute).
+    tick([cooler, hot], state, now=NOW + controller.COMMAND_SPACING_S + 10.0)
+    assert state.zone_park_margin["sat"] == controller.PARK_MARGIN_K
+    later = NOW + controller.RESPONSE_WAIT_DEFAULT_S
     decision = tick([cooler, hot], state, now=later)
     assert state.zone_park_margin["sat"] == controller.PARK_MARGIN_K + controller.PARK_MARGIN_STEP_K
     assert state.zone_park_preferred["sat"] == state.zone_park_margin["sat"]
@@ -715,12 +733,13 @@ def test_entry_undershoot_floors_at_park_minimum():
 
 
 def test_margin_change_refreshes_immediately():
-    """Escalation must not wait for COMMAND_SPACING_S to re-command the head."""
+    """A decided step is issued the same tick, never held for COMMAND_SPACING_S."""
     satisfied, hot, state = _two_zone_setup(
         park_residuals=True, park_extraction_w=200.0, standing_load_w=100.0
     )
     tick([satisfied, hot], state)
-    state.zone_last_cmd["sat"] = NOW  # spacing not yet elapsed
+    later = NOW + controller.RESPONSE_WAIT_DEFAULT_S
+    state.zone_last_cmd["sat"] = later - 60.0  # spacing not yet elapsed
     cooler = make_zone(
         "sat",
         23.0 - 0.2,
@@ -729,7 +748,7 @@ def test_margin_change_refreshes_immediately():
         park_extraction_w=200.0,
         standing_load_w=100.0,
     )
-    decision = tick([cooler, hot], state, now=NOW + 60.0)
+    decision = tick([cooler, hot], state, now=later)
     cmd = find_cmd(decision, "sat")
     assert holding(cmd)
     assert cmd.head_depth_k == controller.PARK_MARGIN_K + controller.PARK_MARGIN_STEP_K
@@ -808,7 +827,7 @@ def test_margin_relaxes_when_room_drifts_back():
         park_extraction_w=200.0,
         standing_load_w=100.0,
     )
-    tick([warmer, hot], state, now=NOW + 60.0)
+    tick([warmer, hot], state, now=NOW + controller.RESPONSE_WAIT_DEFAULT_S)
     assert state.zone_park_margin["sat"] == 1.5
     assert state.zone_head_depth_k["sat"] == 1.5
 
@@ -870,7 +889,10 @@ def test_heating_margin_escalates_while_room_keeps_warming():
         park_extraction_w=200.0,
         standing_load_w=100.0,
     )
-    decision = tick([warmer, cold], state, settings=settings, now=NOW + 60.0)
+    tick([warmer, cold], state, settings=settings, now=NOW + 60.0)
+    assert state.zone_park_margin["sat"] == entry  # paced: not within the wait
+    later = NOW + controller.RESPONSE_WAIT_DEFAULT_S
+    decision = tick([warmer, cold], state, settings=settings, now=later)
     assert state.zone_park_margin["sat"] == entry + controller.PARK_MARGIN_STEP_K
     cmd = find_cmd(decision, "sat")
     assert holding(cmd)
@@ -1413,7 +1435,7 @@ def test_want_off_undercond_steps_down_past_residual_edge():
         standing_load_w=100.0,
         park_residual_edge_k=2.0,
     )
-    tick([warmer, hot], state, now=NOW + 60.0)
+    tick([warmer, hot], state, now=NOW + controller.RESPONSE_WAIT_DEFAULT_S)
     assert state.zone_park_margin["sat"] == 2.0 - controller.PARK_MARGIN_STEP_K
 
 
@@ -1451,6 +1473,7 @@ def test_unintentional_overshoot_walks_past_idle_shelf():
     state.zone_head_depth_k["west"] = 0.5
     state.zone_park_preferred["west"] = 0.5
     state.zone_park_ref["west"] = 21.0
+    state.zone_depth_changed_ts["west"] = NOW - 600.0  # one response wait ago
     state.zone_last_cmd["west"] = NOW
     later = NOW + controller.HEAD_REANCHOR_MIN_S + 1.0
     # Still inside zone chatter: off is forbidden, so below-lo walks instead of
@@ -1515,7 +1538,7 @@ def test_advance_bank_is_not_unintentional_overshoot():
     )
 
 
-def test_adapt_walk_lifts_ceiling_without_walk_stays_mapped():
+def test_overshoot_walk_lifts_ceiling_without_walk_stays_mapped():
     zone = make_zone(
         "z1",
         20.7,
@@ -1524,30 +1547,8 @@ def test_adapt_walk_lifts_ceiling_without_walk_stays_mapped():
         park_residual_max_margin_k=0.5,
         park_margin_bins=_residual_bins(**{"0.5": 20.0}),
     )
-    state = ControllerState()
-    state.zone_park_ref["z1"] = 21.0
-    walked, changed, should_off = controller._adapt_head_depth_k(
-        state,
-        "z1",
-        zone,
-        MODE_COOL,
-        0.5,
-        want_conditioning=False,
-        overshoot_walk=True,
-    )
-    assert changed and walked == 1.0 and not should_off
-    state.zone_park_ref["z1"] = 21.0
-    held, changed, _ = controller._adapt_head_depth_k(
-        state,
-        "z1",
-        zone,
-        MODE_COOL,
-        0.5,
-        want_conditioning=False,
-        overshoot_walk=False,
-    )
-    assert held == 0.5
-    assert not changed
+    assert controller._overshoot_ceiling_k(zone, 0.5, walk=True) == controller.DEPTH_MAX_K
+    assert controller._overshoot_ceiling_k(zone, 0.5, walk=False) == 0.5
 
 
 # --- B1-B5: leftover depth, frozen hold emit, duty-only bins -------------------
@@ -1575,7 +1576,7 @@ def test_head_depth_keeps_chase_floor_distinct_from_hold():
     synced = hd.sync(1.5, NOW)
     assert synced == 1.5
     assert hd.current == 1.5
-    assert hd.hold_since == NOW
+    assert hd.hold_since is None  # a positive sign is not a kept-loaded session
     assert state.zone_park_margin["z1"] == 1.5
     assert state.zone_track_delta["z1"] >= controller.TRACK_DELTA_MIN_K
     hd.clear_hold()
@@ -1583,36 +1584,45 @@ def test_head_depth_keeps_chase_floor_distinct_from_hold():
     assert hd.hold_since is None
 
 
-def test_sync_to_chase_charges_observed_probe_and_clears_ref():
-    """Leaving hold via sync must use clear_hold (probe budget + park_ref)."""
+def test_sync_across_zero_keeps_session_and_end_charges_observed_probe():
+    """Crossing zero is not on/off: the session (and its probe) survive the
+    sign change; only ``end_session`` charges the probe budget."""
     from custom_components.adaptive_comfort.core.head_depth import HeadDepth
 
     state = ControllerState()
     zone = make_zone("z1", 23.0, park_samples=4)
     hd = HeadDepth(state, "z1")
     hd.sync(1.5, NOW, zone=zone)
+    state.zone_parked_since["z1"] = NOW
     state.zone_park_probe_entry["z1"] = 0
     state.zone_park_ref["z1"] = 23.0
     later = NOW + 60.0
     hd.sync(-0.5, later, zone=zone)
     assert hd.current == -0.5
+    assert hd.hold_since == NOW
+    assert "z1" not in state.zone_park_margin  # the d>0 mirror follows the sign
+    assert state.zone_park_probe_entry["z1"] == 0
+    hd.end_session(zone, later)
     assert hd.hold_since is None
-    assert "z1" not in state.zone_park_ref
+    assert hd.current == -0.5  # the depth is kept
     assert "z1" not in state.zone_park_probe_entry
     assert state.zone_last_park_probe["z1"] == later
     assert "z1" not in state.zone_last_park_abort
 
 
-def test_sync_to_chase_aborts_stillborn_probe():
+def test_end_session_aborts_stillborn_probe():
     from custom_components.adaptive_comfort.core.head_depth import HeadDepth
 
     state = ControllerState()
     zone = make_zone("z1", 23.0, park_samples=0)
     hd = HeadDepth(state, "z1")
     hd.sync(1.5, NOW, zone=zone)
+    state.zone_parked_since["z1"] = NOW
     state.zone_park_probe_entry["z1"] = 0
     later = NOW + 60.0
     hd.sync(-0.5, later, zone=zone)
+    assert "z1" not in state.zone_last_park_abort
+    hd.end_session(zone, later)
     assert hd.current == -0.5
     assert state.zone_last_park_abort["z1"] == later
     assert "z1" not in state.zone_last_park_probe
@@ -1699,13 +1709,14 @@ def test_park_overcorrected_held_emits():
         park_residual_max_margin_k=2.0,
         park_margin_bins=_residual_bins(**{"1.0": 80.0, "2.0": 200.0}),
     )
-    later = NOW + 60.0
+    later = NOW + controller.RESPONSE_WAIT_DEFAULT_S
+    state.zone_since["sat"] = later - 60.0  # anti-chatter forbids the off
     d = tick([cooler, hot], state, now=later)
     assert "sat" in d.diag.get("park_overcorrected_held", [])
     cmd = find_cmd(d, "sat")
     assert cmd is not None
     assert holding(cmd)
-    # Adapt stepped +0.5 this tick (do not slam to DEPTH_MAX); emit that step.
+    # One paced +0.5 step (do not slam to DEPTH_MAX); emitted the same tick.
     assert cmd.head_depth_k == 1.5
 
 

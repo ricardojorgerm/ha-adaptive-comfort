@@ -454,3 +454,43 @@ async def test_read_head_tracks_state_since_and_keeps_selection_when_lost(hass):
     devices.set("climate.a", "heat", action="heating")
     back = read_head(hass.states.get("climate.a"), lost, time.time())
     assert back.state_since == hass.states.get("climate.a").last_updated_timestamp
+
+
+# --- park evidence attribution: confirmed applied depth only -------------------------
+
+
+async def test_confirmed_since_needs_every_head_confirmed_at_that_depth(hass):
+    devices = Devices(hass, {"climate.a": ("cool", 20.0, 22.0), "climate.b": ("cool", 24.0, 22.0)})
+    devices.silent.add("climate.b")
+    act = actuator(hass, {"climate.a": "z", "climate.b": "z"})
+    observe(hass, act)
+    await deliver(hass, act, hold("z", MODE_COOL, 1.0))
+    assert act.links["climate.a"].delivery.status is DeliveryStatus.CONFIRMED
+    assert act.links["climate.b"].delivery.status is DeliveryStatus.PENDING
+    assert act.confirmed_since("z", 1.0) is None  # the mirror has not acknowledged
+    assert act.zone_delivery("z") == DeliveryStatus.PENDING.value
+    devices.set("climate.b", "cool", sp=25.0)
+    observe(hass, act)
+    since = act.confirmed_since("z", 1.0)
+    assert since is not None
+    assert act.zone_delivery("z") == DeliveryStatus.CONFIRMED.value
+    assert act.confirmed_since("z", 1.5) is None  # another depth is not this one
+    devices.set("climate.b", "unavailable")
+    observe(hass, act)
+    assert act.confirmed_since("z", 1.0) is None
+    devices.set("climate.b", "cool", sp=25.0)
+    observe(hass, act)
+    assert act.confirmed_since("z", 1.0) == act.links["climate.b"].observation.observed_ts
+
+
+async def test_coarse_neutral_is_not_a_confirmed_half_degree_hold(hass):
+    Devices(hass, {"climate.a": ("cool", 22.0, 22.0)})
+    hass.states.async_set(
+        "climate.a",
+        "cool",
+        {"current_temperature": 22.0, "temperature": 22.0, "target_temp_step": 1.0},
+    )
+    act = actuator(hass, {"climate.a": "z"})
+    observe(hass, act)
+    await deliver(hass, act, hold("z", MODE_COOL, 0.5))
+    assert act.confirmed_since("z", 0.5) is None

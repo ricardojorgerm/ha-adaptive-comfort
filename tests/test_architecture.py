@@ -35,6 +35,7 @@ LAYERS = {
         "psychro",
         "rc_network",
         "response",
+        "room_evidence",
         "rls",
         "series",
         "shutdown_fit",

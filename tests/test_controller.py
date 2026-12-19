@@ -461,7 +461,7 @@ def test_prediction_cost_test_ignores_far_small_breach():
     assert decision.diag["want"]["bed"] == "off"
 
 
-def test_prediction_cost_test_fires_near_breach():
+def test_ordinary_start_waits_when_breach_is_still_24_minutes_away():
     zone = make_zone(
         "bed",
         23.0,
@@ -472,7 +472,7 @@ def test_prediction_cost_test_fires_near_breach():
     snap = make_snapshot([zone], settings)
     state = warmed_state([zone])
     decision = controller.tick(snap, state)
-    assert decision.diag["want"]["bed"] == "demand"
+    assert decision.diag["want"]["bed"] == "off"
 
 
 def test_plant_handoff_requires_half_min_on_predicted_need():
@@ -594,11 +594,11 @@ def test_mixing_free_ride_in_band_hold():
     lead = make_zone("east", 22.5, is_on=True, standing_load_w=100.0)
     rider = make_zone(
         "west",
-        23.0,
+        23.15,
         is_on=False,
         standing_load_w=40.0,
         mixing_gain_w=-80.0,
-        free_float=[23.0, 23.6, 24.0] + [24.2] * 21,
+        free_float=[23.15, 23.6, 24.0] + [24.2] * 21,
         pred_60m=23.6,
     )
     settings = Settings(hvac_mode=MODE_COOL)
@@ -997,11 +997,14 @@ def test_compressing_hold_stays_below_fan_type_shelf():
 
 
 def test_helper_walks_into_shallow_park_not_covering_bin():
-    """Recruited helpers hold at live temp (depth 0), then +0.5 K per re-anchor.
+    """Recruited helpers hold at live temp (depth 0), then +0.5 K per response wait.
 
-    Once depth is stable and positive, spacing does not re-issue the park
-    command (frozen hold — not the descending-internal ladder).
+    Steps are paced on the equipment's response to the last issued change,
+    not on the command-spacing clock. Once depth is stable and positive,
+    spacing does not re-issue the hold (frozen hold — not the
+    descending-internal ladder).
     """
+    wait = controller.RESPONSE_WAIT_DEFAULT_S
     hot = make_zone("hot", 25.0)
     ok = make_zone(
         "ok",
@@ -1030,15 +1033,19 @@ def test_helper_walks_into_shallow_park_not_covering_bin():
         park_margin_bins={"2.0": [150.0, 0.8, 12.0]},
         standing_load_w=80.0,
     )
-    snap2 = make_snapshot([hot, ok_on], now=NOW + controller.COMMAND_SPACING_S)
-    decision = controller.tick(snap2, decision.state)
+    early = controller.tick(
+        make_snapshot([hot, ok_on], now=NOW + controller.COMMAND_SPACING_S), decision.state
+    )
+    assert early.state.zone_head_depth_k["ok"] == 0.0  # response wait not yet over
+    snap2 = make_snapshot([hot, ok_on], now=NOW + wait)
+    decision = controller.tick(snap2, early.state)
     cmd2 = {c.zone_id: c for c in decision.commands}["ok"]
     assert cmd2.head_depth_k == 0.5
     assert cmd2.head_depth_k is not None and cmd2.head_depth_k > 0
     assert cmd2.head_depth_k < 2.5
     assert cmd2.setpoint == 23.0  # 22.5 + 0.5
 
-    snap3 = make_snapshot([hot, ok_on], now=NOW + 2 * controller.COMMAND_SPACING_S)
+    snap3 = make_snapshot([hot, ok_on], now=NOW + wait + controller.COMMAND_SPACING_S)
     decision = controller.tick(snap3, decision.state)
     # Frozen park hold: spacing must not re-issue SP = internal + depth.
     assert not any(c.zone_id == "ok" for c in decision.commands)
@@ -1055,7 +1062,7 @@ def test_helper_walks_into_shallow_park_not_covering_bin():
         standing_load_w=80.0,
         pred_60m=21.7,
     )
-    snap4 = make_snapshot([hot, racing], now=NOW + 3 * controller.COMMAND_SPACING_S)
+    snap4 = make_snapshot([hot, racing], now=NOW + 2 * wait)
     decision = controller.tick(snap4, decision.state)
     cmd4 = {c.zone_id: c for c in decision.commands}["ok"]
     assert cmd4.head_depth_k == 1.0
@@ -1204,11 +1211,11 @@ def test_tevap_recruits_free_rider():
     lead = make_zone("east", 25.0, is_on=True, standing_load_w=100.0)
     rider = make_zone(
         "west",
-        23.0,
+        23.15,
         is_on=False,
         standing_load_w=40.0,
         mixing_gain_w=-80.0,
-        free_float=[23.0, 23.6, 24.0] + [24.2] * 21,
+        free_float=[23.15, 23.6, 24.0] + [24.2] * 21,
         pred_60m=23.6,
     )
     settings = Settings(hvac_mode=MODE_COOL)
@@ -1296,15 +1303,14 @@ def test_tevap_hold_caps_at_half_k_never_chase():
     cmd = {c.zone_id: c for c in decision.commands}["edge"]
     assert cmd.head_depth_k == 0.0
     edge_on = make_zone("edge", 21.7, is_on=True)
-    snap2 = make_snapshot(
-        [hot, edge_on], now=NOW + controller.COMMAND_SPACING_S, cop_by_head_count_banded=TEVAP_COP
-    )
+    wait = controller.RESPONSE_WAIT_DEFAULT_S
+    snap2 = make_snapshot([hot, edge_on], now=NOW + wait, cop_by_head_count_banded=TEVAP_COP)
     decision = controller.tick(snap2, decision.state)
     cmd2 = {c.zone_id: c for c in decision.commands}["edge"]
     assert cmd2.head_depth_k == 0.5
     snap3 = make_snapshot(
         [hot, edge_on],
-        now=NOW + 2 * controller.COMMAND_SPACING_S,
+        now=NOW + 2 * wait,
         cop_by_head_count_banded=TEVAP_COP,
     )
     decision = controller.tick(snap3, decision.state)

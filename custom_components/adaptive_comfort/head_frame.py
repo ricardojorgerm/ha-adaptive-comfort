@@ -83,16 +83,41 @@ def translate(
     if depth is not None and depth > 0.0:
         if frozen is not None and frozen.frozen and frozen.mode == mode:
             step = depth - float(frozen.depth_k)
-            raw = float(frozen.device_sp_c) + (step if mode == MODE_COOL else -step)
+            if step == 0.0:
+                return frozen
+            raw = float(frozen.device_sp_c) + frozen.rounding_k
+            raw += step if mode == MODE_COOL else -step
         elif internal is not None:
             raw = _realize(mode, internal, depth)
         else:
             return None
+        # Carry rounding across steps. Repeatedly adding 0.5 to a rounded
+        # whole degree can otherwise leave the device at that value forever.
+        sp = limits.quantize(raw)
+        clipped = limits.saturates(raw)
+        return HeadTarget(mode, sp, depth, clipped, 0.0 if clipped else raw - sp)
     elif depth is not None and internal is not None:
-        raw = _realize(mode, internal, depth)
+        return _live_target(mode, internal, depth, limits)
     else:
         depth, raw = None, fallback_sp_c
     return HeadTarget(mode, limits.quantize(raw), depth, limits.saturates(raw))
+
+
+def _live_target(mode: str, internal: float, depth: float, limits: DeviceLimits) -> HeadTarget:
+    """Quantize a chase without rounding it onto (or past) the live internal.
+
+    A gentle 0.5 K chase on a 1 K device step would otherwise round to a
+    neutral setpoint half the time (no demand at all). Step once more toward
+    demand when the nearest step is not on the demand side; device limits
+    still clamp.
+    """
+    raw = _realize(mode, internal, depth)
+    sp = limits.quantize(raw)
+    demand_side = sp < internal - 1e-9 if mode == MODE_COOL else sp > internal + 1e-9
+    if depth < 0.0 and not demand_side:
+        raw = sp - limits.step_c if mode == MODE_COOL else sp + limits.step_c
+        sp = limits.quantize(raw)
+    return HeadTarget(mode, sp, depth, limits.saturates(raw))
 
 
 def annotate(
@@ -120,7 +145,8 @@ def annotate(
         and obs.internal_c is not None
         and obs.device_sp_c is not None
         and abs(
-            obs.device_sp_c - limits.quantize(_realize(target.mode, obs.internal_c, target.depth_k))
+            obs.device_sp_c
+            - _live_target(target.mode, obs.internal_c, target.depth_k, limits).device_sp_c
         )
         >= REANCHOR_EPS_K
     )

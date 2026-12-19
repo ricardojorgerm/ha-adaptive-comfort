@@ -93,6 +93,7 @@ from .core.planning import Stage
 from .core.power import BaselineModel, DrawEstimator, EnergyMerge
 from .core.predictor import PredictorScorer
 from .core.presence import OccupancyDebounce, house_presence
+from .core.room_evidence import RoomEvidence
 from .core.series import TimeSeries
 from .core.shutdown_fit import ShutdownFit
 from .core.shutdown_fit import estimate as estimate_shutdowns
@@ -189,6 +190,7 @@ class ZoneRuntime:
         self.mixing_key: tuple | None = None
         # Sign-checked delivery of the last usable interval (sensed room, prior-scaled).
         self.sensible_w = 0.0  # signed: heat in > 0
+        self.sensible_start_ts: float | None = None
         self.sensible_ts: float | None = None  # end of the interval sensible_w describes
         self.last_on_sensible_w: float | None = None  # last non-park conditioning (signed)
         self.latent_w = 0.0  # defended coil moisture removal; 0 when undefended
@@ -202,6 +204,15 @@ class ZoneRuntime:
         self.temp_sigma_k: float | None = None
         self.temp_trusted = False  # settled since the last source switch, sigma <= trust
         self.temp_continuity = source.SourceContinuity()
+        # Distinct-report evidence the controller decides on (spike screen,
+        # crossing confirmation, trend). ``temp`` stays the raw reading for
+        # learning and diagnostics.
+        self.evidence = RoomEvidence()
+        # Park learning: the last thermal interval already attributed to a
+        # hold depth (each interval teaches once) and why the latest parked
+        # tick was or was not a sample.
+        self.park_sensible_used_ts: float | None = None
+        self.park_sample = "none"
         self.rh: float | None = None
         self.door_open = True  # no door sensor → assume open (inter-room mixing)
         self.indoor_fans_on = False
@@ -1445,7 +1456,16 @@ class AdaptiveComfortRuntime:
         if reading is None:
             zone.temp = zone.temp_sigma_k = zone.temp_observed_ts = None
             zone.temp_trusted = False
+            zone.evidence.missing()
             return
+        zone.evidence.observe(
+            kind.value,
+            reading.observed_ts,
+            reading.value_c,
+            reading.sigma_k,
+            now_ts,
+            new_report=new_report,
+        )
         zone.temp = reading.value_c
         zone.temp_sigma_k = reading.sigma_k
         if new_report:
@@ -1635,7 +1655,7 @@ class AdaptiveComfortRuntime:
                 zone.model.interrupt_delivery()
             zone.delivery = None
             zone.sensible_w = zone.latent_w = 0.0
-            zone.sensible_ts = None
+            zone.sensible_start_ts = zone.sensible_ts = None
         estimate = zone.mixing
         prior = estimate.k_mix_h if estimate and estimate.supplies_prior(now_ts) else None
         updates = [
@@ -1663,16 +1683,18 @@ class AdaptiveComfortRuntime:
             if tick.activity is ZoneActivity.OFF:
                 # Selected off: this zone's own AC delivered nothing.
                 zone.sensible_w = zone.latent_w = 0.0
+                zone.sensible_start_ts = None
                 zone.sensible_ts = now_ts
             return
         zone.delivery = delivery
         if not delivery.usable or delivery.sensible_w is None:
             zone.sensible_w = zone.latent_w = 0.0
-            zone.sensible_ts = None
+            zone.sensible_start_ts = zone.sensible_ts = None
             return
         zone.sensible_w = delivery.sensible_w
         zone.latent_w = delivery.latent_w or 0.0  # undefended latent is published as none
-        zone.sensible_ts = now_ts
+        zone.sensible_start_ts = result.closed.start_ts
+        zone.sensible_ts = result.closed.end_ts
         parked = zone.config.zone_id in self.controller_state.zone_parked_since
         if observation.outcome.kind is IntervalKind.DELIVERY and not parked:
             zone.last_on_sensible_w = delivery.sensible_w
@@ -1781,12 +1803,16 @@ class AdaptiveComfortRuntime:
         )
 
     def _update_park_learners(self, now_ts: float) -> None:
-        """Feed parked-zone learners once per control tick from the shared evidence.
+        """Feed held-zone learners once per control tick from the shared evidence.
 
         Evidence files under the elected direction's estimator; a direction
-        change reseeds the controller's working depth from that estimator. A
-        solo park is judged by the settled side of the one compression
-        debounce, a shared park by a fresh thermal fit taken after park entry.
+        change reseeds the controller's working depth from that estimator.
+        Only a positive depth the heads confirmed, held unchanged long enough,
+        is attributable: a pending, rejected or just-stepped hold teaches
+        nothing. A solo hold is judged by the settled side of the one
+        compression debounce (duty on every genuine 60 s sample); thermal
+        extraction needs a fresh fit whose whole interval ran at this depth,
+        and each interval is attributed once.
         """
         if self.manual_control:
             return  # not commanding: user setpoints are not park evidence
@@ -1798,22 +1824,62 @@ class AdaptiveComfortRuntime:
         settled = self.electrical_at(now_ts).settled_above
         holding = {zid for zid, z in self.zones.items() if z.is_on or zid in st.zone_parked_since}
         for zid, zone in self.zones.items():
-            parked_since = st.zone_parked_since.get(zid)
-            if parked_since is None or now_ts - parked_since < PARK_OBS_DELAY_S:
+            applied = self._applied_hold(zid)
+            if applied is None:
+                zone.park_sample = "no_confirmed_hold" if zid in st.zone_park_margin else "none"
+                continue
+            margin, since = applied
+            if now_ts - since < PARK_OBS_DELAY_S:
+                zone.park_sample = "settling"
                 continue
             mode = zone.parks.active_mode
             if conditioning_mode(zone.head_state) not in (None, mode):
+                zone.park_sample = "other_direction"
                 continue  # the head runs the other direction: not this ledger's evidence
-            fresh = zone.sensible_ts is not None and (
-                parked_since <= zone.sensible_ts and now_ts - zone.sensible_ts <= FIT_STEP_S
+            fresh = (
+                zone.sensible_ts is not None
+                and zone.sensible_start_ts is not None
+                and zone.sensible_start_ts >= since
+                and 0 <= now_ts - zone.sensible_ts <= FIT_STEP_S
+                and (
+                    zone.park_sensible_used_ts is None
+                    or zone.sensible_ts > zone.park_sensible_used_ts
+                )
             )
             observation = park.park_observation(
                 solo=not (holding - {zid}),
                 settled_compressing=settled,
                 extraction_w=park.extraction_w(zone.sensible_w, mode) if fresh else None,
             )
-            if observation is not None:
-                zone.park.observe(observation, st.zone_park_margin.get(zid))
+            if observation is None:
+                zone.park_sample = "no_attributable_evidence"
+                continue
+            if observation.extraction_w is not None and fresh:
+                zone.park_sensible_used_ts = zone.sensible_ts
+            zone.park.observe(observation, margin)
+            zone.park_sample = "duty_only" if observation.extraction_w is None else "accepted"
+
+    def _applied_hold(self, zid: str) -> tuple[float, float] | None:
+        """Positive depth this zone's heads hold, and since when it was applied.
+
+        The clock is the later of the controller's issued change and the
+        heads' confirmation; any head still pending, rejected or mismatched
+        (or a hold with no delivery record) makes the depth unattributable.
+        """
+        st = self.controller_state
+        margin = st.zone_park_margin.get(zid)
+        if margin is None or margin <= 0.0:
+            return None
+        since = st.zone_depth_changed_ts.get(zid, st.zone_parked_since.get(zid))
+        if since is None:
+            return None
+        actuator = getattr(self, "actuator", None)
+        if actuator is not None:
+            confirmed = actuator.confirmed_since(zid, margin)
+            if confirmed is None:
+                return None
+            since = max(since, confirmed)
+        return float(margin), float(since)
 
     def _outdoor_humidity_ratio(self) -> float | None:
         """Outdoor humidity ratio: weather RH with the weather's *own* temperature.
@@ -1854,7 +1920,8 @@ class AdaptiveComfortRuntime:
                     zone_id=zone.config.zone_id,
                     name=zone.config.name,
                     n_rooms=zone.config.n_rooms,
-                    temp=zone.temp,
+                    temp=self._control_temp(zone),
+                    evidence=zone.evidence.view() if zone.temp is not None else None,
                     rh=zone.rh,
                     door_open=zone.door_open,
                     occupied=zone.occupied,
@@ -1898,6 +1965,11 @@ class AdaptiveComfortRuntime:
                 cop_by_depth=hints.by_depth,
                 cop_by_band=hints.by_band,
                 standing_load_w={zid: max(0.0, sign * load) for zid, load in inflows.items()},
+                response_delay_s={
+                    zid: delay
+                    for zid in self.zones
+                    if (delay := self.prediction.response_delay_s(zid, mode)) is not None
+                },
             )
         aux_indoor = []
         for room in self.rooms:
@@ -1933,6 +2005,15 @@ class AdaptiveComfortRuntime:
             starts_per_hour=self.starts.per_hour(now_ts),
             ac_draw_mean_w=self.draw.mean_w(self.controller_state.mode),
         )
+
+    @staticmethod
+    def _control_temp(zone: ZoneRuntime) -> float | None:
+        """The spike-screened level comfort decisions read (raw stays for learning)."""
+        if zone.temp is None:
+            return None
+        view = zone.evidence.view()
+        level = view.level if view is not None else None
+        return zone.temp if level is None else level
 
     @property
     def predictor_scorer(self) -> PredictorScorer:
@@ -2063,7 +2144,8 @@ class AdaptiveComfortRuntime:
             "electrical_unqualified": not snapshot.electrical.qualified,
             "forecast_rejected": result is None or bool(result.reasons),
             "delivery_pending": bool(self.actuator.pending()),
-            "room_untrusted": any(not z.temp_trusted for z in self.zones.values()),
+            "room_untrusted": any(not z.temp_trusted for z in self.zones.values())
+            or any(z.evidence and z.evidence.suspect for z in snapshot.zones),
             "shedding": self._shed_needed_now(),
         }
         return tuple(name for name, fault in faults.items() if fault)
@@ -2223,6 +2305,27 @@ class AdaptiveComfortRuntime:
             "track_delta_k": track,
             "head_depth_k": head_depth,
         }
+        # Why the depth did (not) move, what the room evidence says, and
+        # whether the heads confirmed what was issued.
+        modulation = (self.last_diag.get("modulation") or {}).get(zid)
+        if modulation:
+            attrs["depth_action"] = modulation.get("action")
+            attrs["depth_reason"] = modulation.get("reason")
+            attrs["depth_evidence"] = modulation.get("evidence")
+            if "next_s" in modulation:
+                attrs["depth_next_s"] = modulation["next_s"]
+        room = (self.last_diag.get("room_evidence") or {}).get(zid)
+        if room:
+            attrs["room_level_c"] = room.get("level")
+            attrs["room_raw_c"] = room.get("raw")
+            attrs["room_crossing"] = room.get("crossing")
+            attrs["room_suspect"] = room.get("suspect")
+        if zid in (self.last_diag.get("breach_pending") or {}):
+            attrs["breach_pending"] = self.last_diag["breach_pending"][zid]
+        actuator = getattr(self, "actuator", None)
+        if actuator is not None:
+            attrs["delivery"] = actuator.zone_delivery(zid)
+        attrs["park_sample"] = zone.park_sample
         if parked:
             attrs["park_margin_k"] = st.zone_park_margin.get(zid)
             attrs["park_preferred_margin_k"] = st.zone_park_preferred.get(
@@ -2394,6 +2497,8 @@ class AdaptiveComfortRuntime:
                     "temp_source": z.temp_source.value,
                     "temp_sigma_k": z.temp_sigma_k,
                     "temp_trusted": z.temp_trusted,
+                    "room_evidence": z.evidence.diagnostics(time.time()),
+                    "park_sample": z.park_sample,
                     "head_state": z.head_state,
                     "door_open": z.door_open,
                     "indoor_fans_on": z.indoor_fans_on,

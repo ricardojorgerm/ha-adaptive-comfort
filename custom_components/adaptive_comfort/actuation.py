@@ -69,6 +69,7 @@ class HeadLink:
     observation: HeadObservation
     limits: DeviceLimits = field(default_factory=DeviceLimits)
     delivery: Delivery | None = None
+    available_since: float | None = None
     # Last issued (or already-matching) positive-depth target: the per-head
     # frozen reference a depth step moves by Δdepth (plan A9).
     frozen: HeadTarget | None = None
@@ -157,6 +158,8 @@ class Actuator:
         delivery = link.delivery
         target = delivery.target if delivery is not None else None
         obs = annotate(read_head(state, link.observation, now), target, link.limits)
+        if obs.available and not link.observation.available:
+            link.available_since = obs.observed_ts
         link.observation = obs
         if delivery is not None:
             after = delivery.observed(obs, now, link.limits.tolerance_k)
@@ -333,6 +336,49 @@ class Actuator:
 
     # -- status and persistence -----------------------------------------------------
 
+    def confirmed_since(self, zone_id: str, depth_k: float) -> float | None:
+        """When every head of ``zone_id`` was confirmed at ``depth_k``.
+
+        None while any head is unavailable, has no delivery, another target, or a
+        delivery that is waiting, pending, timed out, rejected or contradicted.
+        """
+        latest: float | None = None
+        for link in self.links.values():
+            if link.zone_id != zone_id:
+                continue
+            delivery = link.delivery
+            if (
+                not link.observation.available
+                or delivery is None
+                or delivery.target.saturated
+                or abs(delivery.target.rounding_k) >= 0.25  # ambiguous 0.5 K bin
+                or delivery.status is not DeliveryStatus.CONFIRMED
+                or delivery.target.depth_k is None
+                or abs(float(delivery.target.depth_k) - float(depth_k)) > 1e-6
+            ):
+                return None
+            ts = (
+                delivery.confirmed_ts
+                if delivery.confirmed_ts is not None
+                else delivery.requested_ts
+            )
+            if link.available_since is not None:
+                ts = max(ts, link.available_since)
+            latest = ts if latest is None else max(latest, ts)
+        return latest
+
+    def zone_delivery(self, zone_id: str) -> str:
+        """Coarse delivery state of a zone's heads: confirmed / pending / <problem> / none."""
+        states = [
+            link.delivery.status.value
+            for link in self.links.values()
+            if link.zone_id == zone_id and link.delivery is not None
+        ]
+        if not states:
+            return "none"
+        problems = [v for v in states if v != DeliveryStatus.CONFIRMED.value]
+        return problems[0] if problems else DeliveryStatus.CONFIRMED.value
+
     def pending(self) -> dict[str, str]:
         """Why each unconfirmed head is not (yet) in its requested state."""
         out: dict[str, str] = {}
@@ -364,6 +410,7 @@ class Actuator:
                     "target_mode": delivery.target.mode,
                     "target_sp_c": delivery.target.device_sp_c,
                     "target_depth_k": delivery.target.depth_k,
+                    "hold_rounding_k": round(delivery.target.rounding_k, 3),
                     "status": delivery.status.value,
                     "detail": delivery.detail,
                     "reason": delivery.reason,

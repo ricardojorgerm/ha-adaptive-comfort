@@ -7,6 +7,7 @@ Each test runs ``_async_tick``: HA sample → coupled model → snapshot →
 from __future__ import annotations
 
 import dataclasses
+import time
 
 import pytest
 
@@ -81,10 +82,21 @@ def decided(seen):
     return decision.commands, decision.diag["want"], decision.diag["demand"]
 
 
+async def corroborated(hass, rt, temp: float) -> None:
+    """Two fresh reports: a single first report of a breach is not yet credible."""
+    await sample(hass, rt)
+    assert rt.last_diag["breach_pending"] == {"room": "below"}
+    hass.states.async_set(
+        "sensor.indoor", str(temp), {"unit_of_measurement": "°C"}, force_update=True
+    )
+    await sample(hass, rt)
+    assert rt.last_diag["breach_pending"] == {}
+
+
 async def test_shadow_planning_is_identical_to_the_non_predictive_path(hass, monkeypatch):
     seen = capture_ticks(monkeypatch)
     rt, devices = heat_runtime(hass, 20.0)
-    await sample(hass, rt)
+    await corroborated(hass, rt, 20.0)
     assert rt.last_diag["planning"]["approved"] == []
     assert seen[-1][1].planning_review is not None
     shadow = (devices.calls, decided(seen))
@@ -92,11 +104,19 @@ async def test_shadow_planning_is_identical_to_the_non_predictive_path(hass, mon
 
     rt, devices = heat_runtime(hass, 20.0)
     monkeypatch.setattr(rt, "_planning_inputs", lambda snapshot: None)
-    await sample(hass, rt)
+    await corroborated(hass, rt, 20.0)
     assert "planning" not in rt.last_diag
     assert (devices.calls, decided(seen)) == shadow
     assert devices.calls  # real demand was served
     await rt.async_unload()
+
+
+def established_breach(rt):
+    # The first sample below the band is pending even with forecast skill.
+    # Supply the earlier reports for tests about planner authority.
+    now = time.time()
+    for ts in (now - 240, now - 120):
+        rt.zones["room"].evidence.observe(coordinator.TempSource.EXTERNAL.value, ts, 21.7, 0.2, ts)
 
 
 def relaxing_model(monkeypatch, start_c: float) -> None:
@@ -114,6 +134,7 @@ def relaxing_model(monkeypatch, start_c: float) -> None:
 async def test_approved_skilful_stage_commits_the_planners_choice(hass, monkeypatch, mode, starts):
     # 0.1 K below the band and recovering; a minimum heat run would overshoot.
     rt, devices = heat_runtime(hass, 21.7, mode)
+    established_breach(rt)
     relaxing_model(monkeypatch, 21.7)
     monkeypatch.setattr(rt, "_planning_faults", lambda snapshot: ())
     monkeypatch.setattr(rt.prediction.scorer, "evidence", lambda key, now: skill())
@@ -124,10 +145,12 @@ async def test_approved_skilful_stage_commits_the_planners_choice(hass, monkeypa
 
 
 async def test_approved_stage_without_evidence_withdraws_with_a_reason(hass, monkeypatch):
-    rt, devices = heat_runtime(hass, 21.7, "automatic")
-    relaxing_model(monkeypatch, 21.7)
+    # A credible breach (two fresh reports well below the band): the
+    # conservative start stands while every stage is withdrawn.
+    rt, devices = heat_runtime(hass, 21.0, "automatic")
+    relaxing_model(monkeypatch, 21.0)
     monkeypatch.setattr(rt, "_planning_faults", lambda snapshot: ())
-    await sample(hass, rt)
+    await corroborated(hass, rt, 21.0)
     assert ("set_hvac_mode", "climate.head", "heat") in devices.calls
     withdrawn = rt.last_diag["planning"]["withdrawn"]["room"]
     assert withdrawn == {stage.value: ["missing"] for stage in planning.Stage}
@@ -136,6 +159,7 @@ async def test_approved_stage_without_evidence_withdraws_with_a_reason(hass, mon
 
 async def test_unsafe_sample_evidence_withholds_every_stage(hass, monkeypatch):
     rt, devices = heat_runtime(hass, 21.7, "automatic")
+    established_breach(rt)
     relaxing_model(monkeypatch, 21.7)
     monkeypatch.setattr(rt.prediction.scorer, "evidence", lambda key, now: skill())
     await sample(hass, rt)

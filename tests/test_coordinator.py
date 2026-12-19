@@ -53,6 +53,13 @@ async def execute(hass, rt, *commands, revision=0):
     rt._sample_head_states(time.time())
 
 
+def held(rt, depth):
+    """A kept-loaded session at ``depth`` (sessions are explicit, not a sign)."""
+    now = time.time()
+    HeadDepth(rt.controller_state, "z").sync(depth, now)
+    rt.controller_state.zone_parked_since["z"] = now
+
+
 def hold(depth, mode=MODE_COOL):
     return Command("z", mode, 23.0, "park", head_depth_k=depth)
 
@@ -105,7 +112,7 @@ async def test_hold_without_internal_does_not_drift_fallback(hass):
     devices = Devices(hass, {HEAD: ("cool", None, 22.0)})
     rt = runtime(hass)
     rt.zones["z"].drift[HEAD].offsets[STATE_COOLING] = -3.0
-    HeadDepth(rt.controller_state, "z").sync(1.5, time.time())
+    held(rt, 1.5)
     await execute(hass, rt, hold(1.5))
     assert devices.calls == []
     assert "z" not in rt.controller_state.zone_head_depth_k
@@ -115,7 +122,7 @@ async def test_hold_without_internal_does_not_drift_fallback(hass):
 async def test_hold_on_unavailable_heads_is_released(hass):
     Devices(hass, {HEAD: ("unavailable", None, 22.0)})
     rt = runtime(hass)
-    HeadDepth(rt.controller_state, "z").sync(1.5, time.time())
+    held(rt, 1.5)
     await execute(hass, rt, hold(1.5))
     assert "z" not in rt.controller_state.zone_parked_since
 
@@ -124,7 +131,7 @@ async def test_hold_uses_sibling_with_internal(hass):
     other = "climate.b"
     devices = Devices(hass, {HEAD: ("cool", None, 22.0), other: ("cool", 20.0, 22.0)})
     rt = runtime(hass, heads=(HEAD, other))
-    HeadDepth(rt.controller_state, "z").sync(1.5, time.time())
+    held(rt, 1.5)
     await execute(hass, rt, hold(1.5))
     assert devices.setpoints() == {other: 21.5}
     assert "z" in rt.controller_state.zone_parked_since
@@ -151,7 +158,7 @@ async def test_hold_survives_when_two_of_three_heads_express(hass):
         hass, {HEAD: ("cool", None, 22.0), other: ("cool", 20.0, 22.0), third: ("cool", 20.0, 22.0)}
     )
     rt = runtime(hass, heads=(HEAD, other, third))
-    HeadDepth(rt.controller_state, "z").sync(1.5, time.time())
+    held(rt, 1.5)
     await execute(hass, rt, hold(1.5))
     assert set(devices.setpoints()) == {other, third}
     assert "z" in rt.controller_state.zone_parked_since
@@ -203,7 +210,7 @@ async def test_manual_enter_clears_active_hold_session_and_frozen_references(has
     Devices(hass, {HEAD: ("cool", 20.0, 22.0)})
     rt = runtime(hass)
     await execute(hass, rt, hold(1.5))
-    HeadDepth(rt.controller_state, "z").sync(1.5, time.time())
+    held(rt, 1.5)
     rt._apply_intent(UserIntent(preset=PRESET_MANUAL), time.time())
     rt.actuator.authorize(authority_for(rt.settings.hvac_mode, rt.settings.preset))
     assert "z" not in rt.controller_state.zone_parked_since

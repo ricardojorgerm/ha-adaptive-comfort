@@ -140,7 +140,13 @@ An `improves` result lets the model try the estimate on quiet periods. It must r
 
 ### Regime and parking (summary)
 
-With **auto regime** on, the controller picks `ventilate` / `continuous` / `cycling` from outdoor vs target and standing load. The standing load comes from a room-volume capacity guess and can be far too low in heavy buildings, which keeps the plant in short bursts. Set the outdoor unit's minimum continuous draw from its datasheet (**Minimum heating draw**, **Minimum cooling draw**, and **Minimum cooling draw in mild outdoor air** with its outdoor limit, often 22 °C) and the regime uses the measured AC draw instead: once the last two hours average at least that draw, the compressor can modulate at minimum speed, so the controller runs continuously. Leave them at 0 to keep the old rule. `ac_draw_mean_w` in diagnostics shows the measured average. Parking holds a satisfied multi-split head above its internal sensor to learn idle vs residual behavior (electrically gated); see AGENTS.md for the full semantics.
+With **auto regime** on, the controller picks `ventilate` / `continuous` / `cycling` from outdoor vs target and standing load. The standing load comes from a room-volume capacity guess and can be far too low in heavy buildings, which keeps the plant in short bursts. Set the outdoor unit's minimum continuous draw from its datasheet (**Minimum heating draw**, **Minimum cooling draw**, and **Minimum cooling draw in mild outdoor air** with its outdoor limit, often 22 °C) and the regime uses the measured AC draw instead: once the last two hours average at least that draw, the compressor can modulate at minimum speed, so the controller runs continuously. Leave them at 0 to keep the old rule. `ac_draw_mean_w` in diagnostics shows the measured average.
+
+With **Tracking** on, the controller adjusts each head's setpoint relative to its internal temperature. Negative depth requests more output, zero matches the internal reading, and positive depth eases off. A head can cross zero and stay on. The existing “park” names remain in Home Assistant for compatibility.
+
+Ordinary starts request a gentle 0.5 K chase. The controller normally waits 8 minutes for a response, or 5–14 minutes once it has learned the equipment timing, before adjusting by 0.5 K. A steady room can keep its current setting. An ordinary predictive start needs a trusted forecast of an imminent breach. Deliberate efficiency timing and validated planner decisions can start earlier.
+
+The configured comfort band stays the same. A marginal crossing usually needs 3–5 minutes of evidence. Two readings well past the edge can confirm a larger change sooner. Check the zone's **Control state** attributes for the raw and filtered readings, pending crossings, depth changes and command confirmation. This protects against isolated spikes. A persistent sensor offset still requires calibration.
 
 ### Manual preset
 

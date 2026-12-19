@@ -117,3 +117,56 @@ def test_frozen_hold_is_never_flagged_for_reanchor():
 
 def test_heat_achieved_depth_sign():
     assert annotate(obs(21.0, "heat", sp=22.0), None, LIMITS).achieved_depth_k == -1.0
+
+
+@pytest.mark.parametrize(
+    ("mode", "internal", "expected"), [(MODE_COOL, 22.0, 21.0), (MODE_HEAT, 22.0, 23.0)]
+)
+def test_gentle_chase_on_a_coarse_step_never_rounds_to_neutral(mode, internal, expected):
+    """-0.5 K on a 1 K device step would round onto the internal (no demand)."""
+    coarse = DeviceLimits(modes=LIMITS.modes, step_c=1.0)
+    chase = Command("z", mode, 23.0, "demand", head_depth_k=-0.5)
+    assert translate(chase, obs(internal, mode), None, coarse, 23.0).device_sp_c == expected
+
+
+@pytest.mark.parametrize(("mode", "sign"), [(MODE_COOL, 1.0), (MODE_HEAT, -1.0)])
+def test_mirrors_ease_through_zero_and_back_per_head(mode, sign):
+    """Mirrored heads (20 / 24 °C internals) across +1 → +0.5 → 0 → -0.5 → 0 → +0.5.
+
+    Positive steps move each head's own frozen reference by Δdepth; zero and
+    chase re-anchor each head on its own live internal; the next hold
+    re-anchors (a chase dropped the frozen reference). Never a shared SP.
+    """
+    internals = (20.0, 24.0)
+    refs = [translate(hold(mode, 1.0), obs(t, mode), None, LIMITS, 23.0) for t in internals]
+    assert [r.device_sp_c for r in refs] == [t + sign * 1.0 for t in internals]
+    eased = [
+        translate(hold(mode, 0.5), obs(t, mode), r, LIMITS, 23.0)
+        for t, r in zip(internals, refs, strict=True)
+    ]
+    assert [r.device_sp_c for r in eased] == [t + sign * 0.5 for t in internals]
+    assert all(r.frozen for r in eased)
+    zero = [
+        translate(hold(mode, 0.0), obs(t, mode), r, LIMITS, 23.0)
+        for t, r in zip(internals, eased, strict=True)
+    ]
+    assert [r.device_sp_c for r in zero] == list(internals)
+    assert not any(r.frozen for r in zero)
+    chase = Command("z", mode, 23.0, "demand", head_depth_k=-0.5)
+    chased = [translate(chase, obs(t, mode), None, LIMITS, 23.0) for t in internals]
+    assert [r.device_sp_c for r in chased] == [t - sign * 0.5 for t in internals]
+    back = [translate(hold(mode, 0.5), obs(t, mode), None, LIMITS, 23.0) for t in internals]
+    assert [r.device_sp_c for r in back] == [t + sign * 0.5 for t in internals]
+
+
+@pytest.mark.parametrize(("mode", "sign"), [(MODE_COOL, 1), (MODE_HEAT, -1)])
+def test_whole_degree_frozen_steps_accumulate_and_reverse(mode, sign):
+    coarse = DeviceLimits(step_c=1.0)
+    target = translate(hold(mode, 1.0), obs(21.0, mode), None, coarse, 23.0)
+    original = target.device_sp_c
+    for depth in (1.5, 2.0, 1.5, 1.0):
+        target = translate(hold(mode, depth), obs(18.0, mode), target, coarse, 23.0)
+        if depth.is_integer():
+            assert target.device_sp_c == original + sign * (depth - 1.0)
+    chase = translate(hold(mode, -0.5), obs(22.0, mode), None, coarse, 23.0)
+    assert not annotate(obs(22.0, mode, chase.device_sp_c), chase, coarse).reanchor_due

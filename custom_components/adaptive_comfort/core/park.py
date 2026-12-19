@@ -179,7 +179,8 @@ def pick_depth_k(
     covering = shallowest_covering_margin_k(bins, required)
     if covering is None:
         return chase, "depth_track"
-    covering = min(max(covering, MARGIN_MIN_K), MARGIN_MAX_K)
+    # A covering +0.5 K bin is a supported shallow hold: keep it.
+    covering = min(max(covering, MARGIN_BIN_K), MARGIN_MAX_K)
     return covering, "depth_residual"
 
 
@@ -405,8 +406,9 @@ class ParkEstimator:
                 continue
             est.margin_bins[str(k)] = [ext, duty, n]
         if data.get("preferred_margin_k") is not None:
+            # A learned +0.5 K hold survives a restart (one grid step minimum).
             est.preferred_margin_k = min(
-                max(float(data["preferred_margin_k"]), MARGIN_MIN_K), MARGIN_MAX_K
+                max(float(data["preferred_margin_k"]), MARGIN_BIN_K), MARGIN_MAX_K
             )
         # Idle-only map: a latched 3.0 preferred would re-enter at 2.5.
         # Keep the bins (ceiling evidence) and cap preferred until residual

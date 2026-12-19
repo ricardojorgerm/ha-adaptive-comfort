@@ -64,13 +64,14 @@ and test both disruption and recovery.
 | `core/power.py` | `signed_load_w`, compression evidence (`ElectricalTracker`), `StartCounter`, `EnergyMerge`, `BaselineModel`, `DrawEstimator`, allocation, shedding math, `outdoor_band()`. |
 | `core/ambient.py` | Ambient vs equipment-biased outdoor (Kalman over the outdoor-unit probe's bias and weather), forecast prior, unconditioned-room boundaries. |
 | `core/source.py` | Source validity (`Observation` + `Quality`) and age / cadence (`SourceTracker`). |
+| `core/room_evidence.py` | `RoomEvidence` per zone (runtime, not persisted): distinct report times only, isolated-spike suspects, `EvidenceView.level` (control reading), `crossing()` confirmation, Theil-Sen `trend()` with sigma. Per-source history survives switches and dropouts. |
 | `core/presence.py` | Room debounce and house presence. Two consecutive occupied samples in one room can override tracker Away until vacancy. |
 | `core/park.py` | Learned positive-depth ("parked") behavior per direction (`ModeParks`). Two axes: thermal class from extraction (`idle` ≤25 W, `residual` ≥60 W, else `unknown`; not fan watts) and electrical (below `fan_floor_w(N)` = fan-type, no compression). |
 | `core/drift.py` | Per-head internal-sensor offset by state and phase; room-reading fusion; *fallback* translation. |
 | `core/rls.py`, `core/series.py`, `core/psychro.py` | RLS + box-ridge solver; time-series ring buffer; psychrometrics. |
 | `core/persisted.py` | Section-wise decode helpers for learner state. |
 | **core: planner layer** | |
-| `core/controller.py` | `tick(snapshot, state, planner=None) → Decision`, orchestrating phases: `_settle_context` (bands, election) → `_select_zones` → `_consult_planner` → Manual / Off exits → regime, windows, fan assist, shedding → `_reconcile_direction` → `_emit_zone`. |
+| `core/controller.py` | `tick(snapshot, state, planner=None) → Decision`, orchestrating phases: `_settle_context` (bands, `_confirm_crossings`, election) → `_select_zones` → `_consult_planner` → Manual / Off exits → regime, windows, fan assist, shedding → `_reconcile_direction` → `_emit_zone`. Signed-depth modulation (`_response`, `_demand_step`, `_hold_step`, `_apply_step`) is one path for demand, holds, helpers and walks. |
 | `core/planning.py` | Receding-horizon planner over `model.forecast` (`PlanReview`); gates `skill_gate` / `passive_gate` / `zone_gates` / `enabled_stages`; never mutates state. |
 | `core/comfort.py` | Bands, presets, envelope, demand setpoints, `effective_zone_occupied`, `forecast_trusted`, mode arbitration (`dominant_mode`). |
 | `core/cop_timing.py` | COP-timed efficiency-band widen (center fixed): band COP vs forecast, hysteretic `cop_widen_k`, Boost stretches only the conditioning edge. |
@@ -81,7 +82,7 @@ and test both disruption and recovery.
 | `core/plant.py` | The one owner of timing guards: plant run clock / `plant_min_on`, per-zone start / stop legality. |
 | `core/heads.py` | `house_action`, the `Delivery` state machine (waiting → pending → confirmed / mismatch / timed_out / rejected), `direction_interlock`. |
 | `core/direction.py` | Shared-compressor direction reconciliation (switch / stop / hold) and `hub_off`. |
-| `core/head_depth.py` | `HeadDepth`: signed depth plus distinct chase floor, hold_since, hold_ref, probe clocks. `zone_park_margin` is the redundant d>0 mirror. |
+| `core/head_depth.py` | `HeadDepth`: signed depth plus distinct chase floor, hold_since (kept-loaded session), hold_ref, probe clocks. `sync` sets depth only; sessions start/end explicitly (`end_session`, `clear_hold`). `zone_park_margin` is the redundant d>0 mirror. |
 | `core/assessment.py` | `PassiveAssessment`: read-only equipment assessment → findings. |
 | `core/assessment_segment.py` | Episode segmentation from shared electrical evidence. |
 | `core/assessment_match.py` | Covariate matching vs reference episodes, day-block bootstrap. |
@@ -123,7 +124,11 @@ and test both disruption and recovery.
   supply-air reading (West 22.9 → 21.0). While depth is unchanged each head's
   emitted SP stays at *its own* last commanded value. When depth steps, each
   head moves by Δdepth from its own reference (mirrors at 20 / 24 °C + 1 K cool
-  → 21 / 25 °C, never a shared zone SP). A reference is kept per head and mode
+  → 21 / 25 °C, never a shared zone SP). Carry the rounding remainder between
+  steps so a device accepting only whole degrees can accumulate half steps.
+  After a restart, use the saved physical target as the reference. On a
+  chase, quantization must stay on the demand side where the device allows.
+  A reference is kept per head and mode
   only after a hold send or a no-write hold confirmation; any non-hold target
   (chase, off, other mode), a rejected send, or Manual drops it (the next hold
   re-anchors on internal). Negative depth
@@ -251,24 +256,64 @@ and test both disruption and recovery.
   retains signed slots, quarantined values and pending rises. Screen schema 2 signed slots
   once for isolated highs on upgrade. Discard earlier charge-inclusive baselines.
 
-- **Head depth is a signed 0.5 K continuum.** Cool device setpoint is
-  `internal + head_depth_k` (heat: `internal − depth`). Positive = hysteresis
-  residual hold; `0` = SP at live internal; negative = chase
-  (`track_delta = −depth`). Under-conditioning steps `+2 → … → 0 → −chase`,
-  floored at the **live tracking chase on the 0.5 grid** (not unbounded to
-  `−TRACK_DELTA_MAX_K`). Over-conditioning raises only up to the deepest
-  **still COP/residual-useful** depth (`park_residual_max_margin_k` / edge;
-  `DEPTH_MAX_K` while unmapped). If extraction is ~none at the current depth,
-  step down only when a shallower depth can restore useful in-band work;
-  otherwise off (future overcooling). Coil-wet fan-type and weak residual
-  cover step depth down rather than hard soft-release. `pick_depth_k` still
-  chooses shallowest covering residual bin when in-band. Shed zones never
-  park. Overcorrection release sits `PARK_OVERCOOL_BUFFER_K` below the floor
+- **Head depth is a signed 0.5 K continuum and the one control variable.**
+  Cool device setpoint is `internal + head_depth_k` (heat: `internal − depth`).
+  Negative = chase (`track_delta = −depth`), `0` = SP at the live internal,
+  positive = reduced output / hysteresis hold. **The sign is not on/off and
+  not a session**: crossing zero never stops a head, never clears a useful
+  anchor and is never a reason to jump. On/off stays explicit (selection,
+  guards, releases). "Parking" survives only as a *kept-loaded session*
+  (`zone_parked_since`): a running head nobody wants on that is kept
+  (prefer-continuous anchor, pack, probe, sibling exploit, run-out). Being
+  wanted again ends the session (`hold_to_demand`). Changing between
+  demand and hold in either direction keeps the live depth and response
+  clock on an already modulating head.
+  **Responsive modulation** (`_response` → `_demand_step` / `_hold_step` →
+  `_apply_step`): one 0.5 K step at a time, only after the equipment had a
+  response wait since the last **issued** change (learned delivery delay +
+  trend span, currently 5–14 minutes with an 8 minute fallback) and only
+  on room evidence that arrived since. Use the robust trend, then a ≥0.2 K
+  level move within one source, then the point estimate after `PERSISTENT_WAITS`. Every decided change is sent the
+  same tick, so state never shows a depth the heads were not asked for.
+  Starts open gently (`pick_depth_k` at `TRACK_DELTA_DEFAULT_K`, or a covering
+  residual hold in-band); demand steps up only while recovery is credibly
+  inadequate (`RECOVERY_H`) and tapers on approach. Holds keep the band: ease
+  on credible shortfall, deepen on credible excess (raising the learned entry
+  estimate), steady otherwise. A learned depth is only the initial estimate;
+  no evidence at the shallower depth is needed to try it. Floors: a hold that
+  must stay loaded (anchor, pack, min-on) may ease through zero to a gentle
+  −0.5 chase; a discretionary hold stops at zero and is released
+  (`hold_exhausted`). Demand floors at the live chase cap on the 0.5 grid;
+  ceilings are the deepest COP/residual-useful depth
+  (`park_residual_max_margin_k` / edge; `DEPTH_MAX_K` while unmapped; `0` for
+  out-of-band or non-residual demand). Two prompt paths skip the wait: a
+  positive depth the map shows moves no heat drops to the demand ceiling, and a
+  confirmed excursion past the edge by `large_k` goes straight to the gentle
+  chase (never deeper). Same-sample callbacks (`snap.adapt` False) never step.
+  A head's own thermostat may stop calling at zero or shallow depth: a
+  settled no-compression solo plant makes a need-ward point trend credible
+  (`no_delivery`); with siblings only the room trend counts (a sibling's
+  compression proves nothing about this head). An acknowledged setpoint is not
+  proof of delivery. The pacing clock (`zone_depth_changed_ts`) is transient:
+  after a restart a running depth is adopted and re-observed for one wait.
+  Coil-wet fan-type holds step down rather than hard-release. Shed zones never
+  hold. Overcorrection release sits `PARK_OVERCOOL_BUFFER_K` below the floor
   (cool).
+- **Room evidence protects every comfort decision.** Control reads
+  `EvidenceView.level` (median of the last ≤3 reports within 150 s, or the
+  latest once it has stood 150 s); raw readings still feed learning and
+  diagnostics (no double filtering). A band-edge crossing counts only once
+  confirmed (`_confirm_crossings` holds the reading at the edge until then):
+  two reports past by `large_k`, ≥3 reports spanning 180 s, or a run standing
+  300 s (slow sensors are not starved). Isolated spikes are suspects until a
+  second report or 300 s standing confirms them. Nothing here corrects a
+  calibration offset or grants predictive authority; history is rebuilt within
+  minutes after a restart (a first lone report of a breach waits for the
+  second or a sustained reading). Diag: `room_evidence`, `breach_pending`, `modulation`.
 - **Run-out is the free probe window (when in-band).** A zone wanting off while `min_on`
-  forces it to run is parked immediately if already in-band — no sibling requirement, no
-  probe budget — because the compressor is alive regardless: observations are free, and an
-  idling head saves energy versus tracked run-out. Out-of-band run-out keeps tracking
+  forces it to run enters a hold immediately if already in-band. It keeps its
+  current depth when known and may learn at a confirmed positive depth without
+  a sibling or a probe budget. Out-of-band run-out keeps tracking
   (unfinished pull-down must not fan-type park). Parked releases honor `min_on`; continued
   exploitation beyond it requires a live sibling (`want_on`); park direction follows
   `head_mode` when the house's dominant mode goes idle; overcorrected-but-unstoppable zones
@@ -313,9 +358,14 @@ and test both disruption and recovery.
   skew, `phase_held` preserves an established thermal phase with unchanged heads for up to
   `START_DEBOUNCE_S` since the last qualified sample. Never infer watts, duty or a new
   compressor edge from that continuity. Shedding keeps its own
-  best-effort inputs and never waits on qualification. Parked observations are gated by
-  `park.park_observation` (solo: settled electrical side; shared: fresh extraction only);
-  extraction uses `sensible_w` only when freshly fitted after park entry (`sensible_ts`).
+  best-effort inputs and never waits on qualification. Held observations are gated by
+  `park.park_observation` (solo: settled electrical side; shared: fresh extraction only)
+  and attributed only to a positive depth every configured head **confirmed**
+  (`Actuator.confirmed_since`). A missing mirror, a clipped target, or a
+  rounding error of at least half a depth bin withholds attribution. Wait
+  `PARK_OBS_DELAY_S` after the latest change, confirmation or return to service. Extraction uses a `sensible_w` fit only when its whole
+  interval ran at that depth, and each fit is consumed once (`park_sensible_used_ts`);
+  zero or chase depth files nothing. `park_sample` explains the verdict.
   Never infer compression from `hvac_action`. Duty samples run on the 60 s control tick (not
   the ~5 min thermal interval). The per-margin `margin_bins`
   map charts hysteresis: `fan_type_min_margin_k()` (shallowest fan-type shelf),
@@ -325,8 +375,8 @@ and test both disruption and recovery.
   park-hold economics (park learning itself does not read COP tables).
 - **Power-react vs 60 s tick.** Meter/known-load changes run `_async_power_react`: head-state
   scan + `_sample_power` + demand finalize + `notify`. Full `controller.tick` runs on that
-  path **only when shed engage/release flips** (tracking-delta and park-margin adapt per
-  tick and are not `COMMAND_SPACING_S`-gated). The 60 s tick owns `t_rm`, diurnal, baseline
+  path **only when shed engage/release flips**. Same-sample decisions leave
+  modulation alone. The 60 s tick owns `t_rm`, diurnal, baseline
   EWMA, drift, thermal fits, moisture, park learners, the optional energy Wh ledger
   (`_sample_energy` — never on power-react, never as `p_ac`), forecast scoring/inference,
   the planner, and the read-only advisories (a failure is logged, never interrupts).
@@ -379,8 +429,11 @@ and test both disruption and recovery.
   what made a later heat flip look like the bug. Cool priors fill gaps; heat
   requires learned `cop_by_band`. Diag: `cop_band_widen_k`, `cop_timing`. Park
   overcool uses the efficiency band. A present breach creates reactive demand in
-  the elected direction. In-band demand uses `_prediction_justifies_run`. The
-  planner can change the run or stop decision within approved, validated stages.
+  the elected direction. In-band demand uses `_prediction_justifies_run`.
+  An ordinary predictive start needs a trusted, meaningful breach with
+  onset within one response wait. Deliberate COP advance keeps its longer
+  horizon. The planner can change the run or stop decision within approved,
+  validated stages.
   Pack extras residual-hold together so N and Tevap stay high;
   None-preset starts at the breach and modulates (reactive-edge hold, shallow
   chase) — Eco/Away keep `energy_wait`. Quiet night vs pack: quiet wins on the

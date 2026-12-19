@@ -21,13 +21,13 @@ from .cop_timing import (
 from .head_depth import (
     DEPTH_MAX_K,
     DEPTH_STEP_K,
+    HOLD_MIN_K,
     PARK_MARGIN_K,
     PARK_MARGIN_MAX_K,
     PARK_MARGIN_STEP_K,
     TRACK_DELTA_DEFAULT_K,
     TRACK_DELTA_MAX_K,
     TRACK_DELTA_MIN_K,
-    TRACK_DELTA_STEP_K,
     HeadDepth,
     clamp_depth,
     quantize_depth,
@@ -48,6 +48,7 @@ from .regime import (
     _is_night,
     _select_regime,
 )
+from .room_evidence import LARGE_EXCURSION_K, TREND_MIN_SPAN_S
 from .types import (
     MODE_AUTO,
     MODE_COOL,
@@ -286,9 +287,6 @@ def _quiet_night_bands(
 # PARK_MARGIN_K so the setpoint stays on the park side of the internal
 # reading). Re-proves the hold without overshooting from a stale high-water.
 PARK_ENTRY_UNDERSHOOT_K = PARK_MARGIN_STEP_K
-# Room movement in the conditioning direction that counts as "the head is
-# not keeping temperature by itself" while parked (per margin decision).
-PARK_ADAPT_EPS_K = 0.1
 PARK_MIN_DWELL_S = 600.0
 PARK_PROBE_S = 900.0
 PARK_PROBE_SPACING_S = 6.0 * 3600.0
@@ -482,11 +480,10 @@ def _compressing_hold_k(zone: ZoneSnapshot) -> float:
     return max(0.0, quantize_depth(cap))
 
 
-# Helper park walk: 0 → 0.5 → 1.0 → 1.5 … per re-anchor. Stop deepening
-# when the room is stable; deepen when the far edge is arriving fast, but
-# only while the next step still looks like compression. Prefer lingering
-# in-band over peeling off.
-HELPER_STABLE_K = 0.1
+# Helper walk: 0 → 0.5 → 1.0 → 1.5 … one step per response wait. Stop
+# deepening when the room is stable; deepen when it credibly heads for the
+# far edge (or arrives fast), but only while the next step still looks like
+# compression. Prefer lingering in-band over peeling off.
 HELPER_EDGE_FAST_S = 45.0 * 60.0
 
 
@@ -500,24 +497,14 @@ def _far_edge_slack_k(zone: ZoneSnapshot, lo: float, hi: float, mode: str) -> fl
     return None
 
 
-def _helper_toward_far_edge_k(zone: ZoneSnapshot, ref: float | None, mode: str) -> float:
-    if zone.temp is None or ref is None:
-        return 0.0
-    if mode == MODE_COOL:
-        return ref - zone.temp
-    if mode == MODE_HEAT:
-        return zone.temp - ref
-    return 0.0
-
-
 def _helper_too_fast_to_edge(
     zone: ZoneSnapshot,
     lo: float,
     hi: float,
     mode: str,
-    toward_k: float,
-    dt_s: float,
+    toward_k_h: float | None,
 ) -> bool:
+    """The far edge arrives within ``HELPER_EDGE_FAST_S`` (trusted forecast or trend)."""
     slack = _far_edge_slack_k(zone, lo, hi, mode)
     if slack is None:
         return False
@@ -526,12 +513,9 @@ def _helper_too_fast_to_edge(
             return True
         if mode == MODE_HEAT and zone.pred_60m >= hi - 0.2:
             return True
-    if toward_k <= HELPER_STABLE_K or dt_s <= 1.0:
+    if toward_k_h is None or toward_k_h <= DRIFT_TOL_K_H:
         return False
-    rate = toward_k / dt_s
-    if rate <= 1e-9:
-        return False
-    return (slack / rate) < HELPER_EDGE_FAST_S
+    return slack / toward_k_h * 3600.0 < HELPER_EDGE_FAST_S
 
 
 def _helper_still_compressing(zone: ZoneSnapshot, depth_k: float) -> bool:
@@ -553,14 +537,14 @@ def _helper_walk_depth(
     max_depth_k: float | None = None,
     adapt: bool = True,
 ) -> float:
-    """0, then +0.5 K per re-anchor while useful; hold when stable.
+    """0, then +0.5 K per response wait while useful; hold when stable.
 
-    First command is zero-hold (SP = live reading). The next re-anchor
-    enters park at +0.5 K. Further steps only if the room is still moving
-    toward the far edge (or arriving too fast) and the next bin should
-    still compress. Stable in-band helpers stay put so the pack can linger.
-    Tevap-loading helpers pass ``max_depth_k=TEVAP_HOLD_MAX_K`` so they
-    never chase and never walk past one park step. ``adapt=False`` (a
+    First command is zero-hold (SP = live reading). After the response wait
+    the helper enters a +0.5 K hold. Further steps only when the room
+    credibly heads for the far edge (or arrives too fast) and the next bin
+    should still compress. Stable in-band helpers stay put so the pack can
+    linger. Tevap-loading helpers pass ``max_depth_k=TEVAP_HOLD_MAX_K`` so
+    they never chase and never walk past one hold step. ``adapt=False`` (a
     same-sample callback) holds the current step.
     """
     zid = zone.zone_id
@@ -568,35 +552,30 @@ def _helper_walk_depth(
     if max_depth_k is not None:
         cap = min(cap, max(0.0, float(max_depth_k)))
     current = state.zone_head_depth_k.get(zid)
-    last = state.zone_last_cmd.get(zid, 0.0)
-    ref = state.zone_park_ref.get(zid)
     if current is not None and max_depth_k is not None:
         current = min(max(current, 0.0), cap)
     if current is None:
-        if zone.temp is not None:
-            state.zone_park_ref[zid] = zone.temp
         return 0.0
-    if not adapt or last <= 0.0 or now - last < COMMAND_SPACING_S:
+    resp = _response(state, zone, mode, now)
+    if not adapt or not resp.paced:
         return current
-    toward = _helper_toward_far_edge_k(zone, ref, mode)
-    dt_s = now - last
-    too_fast = _helper_too_fast_to_edge(zone, lo, hi, mode, toward, dt_s)
-    stable = toward <= HELPER_STABLE_K
-    stepped = current
+    toward = None if resp.rate_k_h is None else -resp.rate_k_h
+    too_fast = _helper_too_fast_to_edge(zone, lo, hi, mode, toward)
+    slack = _far_edge_slack_k(zone, lo, hi, mode)
+    heading = (
+        toward is not None
+        and toward - resp.sigma_k_h > DRIFT_TOL_K_H
+        and slack is not None
+        and slack < toward * HOLD_HORIZON_H
+    )
     nxt = min(current + DEPTH_STEP_K, cap)
     if not _helper_still_compressing(zone, current) and current > 0.0:
-        stepped = max(current - DEPTH_STEP_K, 0.0)
-    elif current < DEPTH_STEP_K - 1e-9 and _helper_still_compressing(zone, DEPTH_STEP_K):
-        stepped = min(DEPTH_STEP_K, cap)
-    elif stable and not too_fast:
-        stepped = current
-    elif _helper_still_compressing(zone, nxt):
-        stepped = nxt
-    else:
-        stepped = current
-    if zone.temp is not None:
-        state.zone_park_ref[zid] = zone.temp
-    return stepped
+        return max(current - DEPTH_STEP_K, 0.0)
+    if current < DEPTH_STEP_K - 1e-9 and _helper_still_compressing(zone, DEPTH_STEP_K):
+        return min(DEPTH_STEP_K, cap)
+    if (heading or too_fast) and _helper_still_compressing(zone, nxt):
+        return nxt
+    return current
 
 
 def _pack_residual_ids(
@@ -746,7 +725,14 @@ def _prediction_justifies_run(
     """
     excursion = _predicted_excursion(zone, lo, hi, _prediction_horizon_h(min_on_min, cop_timing))
     peak = excursion.peak_warm_k if mode == MODE_COOL else excursion.peak_cold_k
-    return peak >= PREDICT_MARGIN_K
+    if peak < PREDICT_MARGIN_K:
+        return False
+    if zone.is_on or cop_timing == "advance":
+        return True
+    # An ordinary start needs both a meaningful excursion and a crossing
+    # within one response wait. Use the same all-off path in both tests.
+    imminent = _predicted_excursion(zone, lo, hi, _response_wait_s(zone) / 3600.0)
+    return (imminent.warm_h if mode == MODE_COOL else imminent.cold_h) > 0.0
 
 
 def _wants_conditioning(
@@ -1014,135 +1000,323 @@ def _shallower_depth_useful(
     return want_conditioning
 
 
-def _adapt_head_depth_k(
-    state: ControllerState,
-    zid: str,
+# -- responsive signed-depth modulation -------------------------------------------
+#
+# One path for every running head: demand, kept-loaded holds (anchor, pack,
+# probe, run-out), helpers and overshoot walks all move signed depth by one
+# 0.5 K step at a time, only after the equipment had time to respond to the
+# last *issued* change and only on room evidence that arrived since. Demand
+# steps toward more output while recovery is credibly inadequate and tapers
+# as the room approaches its goal; holds keep the room inside the band,
+# easing (shallower, through zero into a gentle chase when the head must
+# stay loaded) while output is credibly insufficient and deepening while it
+# is credibly excessive. A learned depth is only the initial estimate.
+
+# Response wait after an issued change: measured delivery delay plus the
+# span a trend needs, bounded; this fallback without a learned delay.
+RESPONSE_WAIT_DEFAULT_S = 480.0
+RESPONSE_WAIT_MIN_S = 240.0
+RESPONSE_WAIT_MAX_S = 900.0
+# Evidence is read from this long after the change (output still moving).
+RESPONSE_DEAD_DEFAULT_S = 180.0
+RESPONSE_DEAD_MAX_S = 600.0
+# Demand: close the error within RECOVERY_H, at no less than this rate.
+DEMAND_DEAD_K = 0.1
+MIN_RECOVERY_K_H = 0.4
+RECOVERY_H = 0.75
+# Hold: act when the trend credibly leaves the band within the horizon.
+HOLD_HORIZON_H = 0.75
+HOLD_EDGE_MARGIN_K = 0.1
+DRIFT_TOL_K_H = 0.15
+# Level-only fallback (no trend): a net move this large since the change.
+LEVEL_MIN_K = 0.2
+# Bounded path: after this many waits the point estimate alone may act.
+PERSISTENT_WAITS = 3.0
+
+
+def _sign(mode: str) -> float:
+    """Normalize so that larger means "needs more conditioning" (cool: warmer)."""
+    return 1.0 if mode == MODE_COOL else -1.0
+
+
+def _response_dead_s(zone: ZoneSnapshot) -> float:
+    if zone.response_delay_s is None:
+        return RESPONSE_DEAD_DEFAULT_S
+    return min(max(float(zone.response_delay_s), 60.0), RESPONSE_DEAD_MAX_S)
+
+
+def _response_wait_s(zone: ZoneSnapshot) -> float:
+    if zone.response_delay_s is None:
+        return RESPONSE_WAIT_DEFAULT_S
+    wait = _response_dead_s(zone) + TREND_MIN_SPAN_S
+    return min(max(wait, RESPONSE_WAIT_MIN_S), RESPONSE_WAIT_MAX_S)
+
+
+@dataclass(frozen=True)
+class _Response:
+    """Room response since the last issued depth change (normalized: + = need-ward)."""
+
+    rate_k_h: float | None
+    sigma_k_h: float
+    source: str  # trend | level | none | adopting
+    elapsed_s: float
+    wait_s: float
+
+    @property
+    def paced(self) -> bool:
+        return self.source not in ("adopting", "await_report") and self.elapsed_s >= self.wait_s
+
+    @property
+    def persistent(self) -> bool:
+        return self.paced and self.elapsed_s >= PERSISTENT_WAITS * self.wait_s
+
+
+def _response(state: ControllerState, zone: ZoneSnapshot, mode: str, now: float) -> _Response:
+    """Trend of reports since the change (after the response delay), else net level move."""
+    zid = zone.zone_id
+    wait = _response_wait_s(zone)
+    changed = state.zone_depth_changed_ts.get(zid)
+    if changed is None or zone.temp is None or mode not in (MODE_HEAT, MODE_COOL):
+        return _Response(None, 0.0, "adopting", 0.0, wait)
+    elapsed = max(0.0, now - changed)
+    sign = _sign(mode)
+    if zone.evidence is not None:
+        ev = zone.evidence
+        if ev.latest_ts is None or ev.latest_ts <= changed or ev.suspect is not None:
+            return _Response(None, 0.0, "await_report", elapsed, wait)
+        trend = ev.trend(since=changed + _response_dead_s(zone), now=now)
+        if trend is not None:
+            return _Response(sign * trend.slope_k_h, trend.sigma_k_h, "trend", elapsed, wait)
+    ref = state.zone_park_ref.get(zid)
+    # Level differences cannot straddle a switch to a differently biased sensor.
+    switched = zone.evidence.switched_ts if zone.evidence is not None else None
+    if ref is not None and elapsed >= wait and (switched is None or switched <= changed):
+        moved = sign * (zone.temp - ref)
+        if abs(moved) >= LEVEL_MIN_K - 1e-9:
+            hours = elapsed / 3600.0
+            return _Response(moved / hours, 0.5 * LEVEL_MIN_K / hours, "level", elapsed, wait)
+    return _Response(None, 0.0, "none", elapsed, wait)
+
+
+@dataclass(frozen=True)
+class _Step:
+    """One modulation decision: the depth to apply and why."""
+
+    depth: float
+    action: str  # wait | steady | more | less | at_floor | at_ceiling | adopt
+    reason: str
+
+    def changed_from(self, depth: float) -> bool:
+        return abs(self.depth - depth) > 1e-9
+
+
+def _more(depth: float, floor: float, reason: str) -> _Step:
+    if depth <= floor + 1e-9:
+        return _Step(depth, "at_floor", reason)
+    return _Step(clamp_depth(max(depth - DEPTH_STEP_K, floor)), "more", reason)
+
+
+def _less(depth: float, ceiling: float, reason: str) -> _Step:
+    if depth >= ceiling - 1e-9:
+        return _Step(depth, "at_ceiling", reason)
+    return _Step(clamp_depth(min(depth + DEPTH_STEP_K, ceiling)), "less", reason)
+
+
+def _demand_step(
     zone: ZoneSnapshot,
     mode: str,
-    depth_k: float,
+    depth: float,
+    goal: float,
     *,
-    want_conditioning: bool,
-    mixing_covered: bool = False,
-    pull_down: bool = False,
-    overshoot_walk: bool = False,
-    adapt: bool = True,
-) -> tuple[float, bool, bool]:
-    """Signed depth adapt. Returns ``(depth, changed, should_off)``.
+    floor: float,
+    ceiling: float,
+    resp: _Response,
+) -> _Step:
+    """Demand toward ``goal``: step up only on inadequate recovery, taper on approach."""
+    if resp.source == "adopting":
+        return _Step(depth, "adopt", "await_evidence")
+    if not resp.paced:
+        return _Step(depth, "wait", "response_wait")
+    if zone.temp is None:
+        return _Step(depth, "steady", "no_reading")
+    err = _sign(mode) * (zone.temp - goal)
+    rate = resp.rate_k_h
+    if err > DEMAND_DEAD_K:
+        if rate is None:
+            if resp.persistent:
+                return _more(depth, floor, "persistent_need")
+            return _Step(depth, "steady", "no_evidence")
+        required = max(MIN_RECOVERY_K_H, err / RECOVERY_H)
+        closing = -rate
+        if closing + resp.sigma_k_h < required or (resp.persistent and closing < required):
+            return _more(depth, floor, "recovery_inadequate")
+        if closing > 0.0 and err / closing * 3600.0 <= resp.wait_s:
+            return _less(depth, ceiling, "approaching_goal")
+        return _Step(depth, "steady", "recovering")
+    if err < -DEMAND_DEAD_K:
+        if rate is None or rate <= 0.0:
+            return _less(depth, ceiling, "past_goal")
+        return _Step(depth, "steady", "returning")
+    if rate is not None and -rate - resp.sigma_k_h > DRIFT_TOL_K_H:
+        return _less(depth, ceiling, "at_goal")
+    return _Step(depth, "steady", "at_goal")
 
-    Under-conditioning lowers depth through 0 into chase, floored at the
-    live tracking chase on the 0.5 grid (``-_chase_floor_k``). Over-
-    conditioning raises depth only up to the deepest still COP/residual-
-    useful hold (``_hysteresis_ceiling_k``). When extraction is ~none at
-    this depth, step down only if a shallower depth can restore useful
-    work; otherwise ``should_off`` (future overcooling / no need).
-    ``adapt=False`` (a same-sample callback) only clamps.
+
+def _hold_step(
+    zone: ZoneSnapshot,
+    mode: str,
+    depth: float,
+    lo: float,
+    hi: float,
+    *,
+    floor: float,
+    ceiling: float,
+    resp: _Response,
+    solo_idle: bool = False,
+) -> _Step:
+    """Keep the room inside the band: ease on credible shortfall, deepen on excess.
+
+    ``solo_idle``: the head is alone on the plant and the settled electrical
+    side shows no compression, so a need-ward trend alone (point estimate)
+    is credible that it is not delivering. A sibling's compression proves
+    nothing about this head, so shared holds need the room trend.
     """
-    floor = HeadDepth(state, zid).chase_floor
-    ceiling = _overshoot_ceiling_k(zone, depth_k, walk=overshoot_walk)
-    depth = clamp_depth(depth_k, floor, ceiling)
-    if not adapt or zone.temp is None or mode not in (MODE_HEAT, MODE_COOL):
-        return depth, False, False
-    if pull_down:
-        # Fast path toward the chase floor when the near edge is breached.
-        target = clamp_depth(min(depth, floor), floor, ceiling)
-        if abs(target - depth) > 1e-9:
-            state.zone_park_ref[zid] = zone.temp
-            return target, True, False
-        return depth, False, False
+    if resp.source == "adopting":
+        return _Step(depth, "adopt", "await_evidence")
+    if not resp.paced:
+        return _Step(depth, "wait", "response_wait")
+    if zone.temp is None:
+        return _Step(depth, "steady", "no_reading")
+    sign = _sign(mode)
+    u = sign * zone.temp
+    need = sign * (hi if mode == MODE_COOL else lo) - HOLD_EDGE_MARGIN_K
+    far = sign * (lo if mode == MODE_COOL else hi) + HOLD_EDGE_MARGIN_K
+    rate = resp.rate_k_h
+    if rate is None:
+        if resp.persistent and u > need:
+            return _more(depth, floor, "persistent_need")
+        if resp.persistent and u < far:
+            return _less(depth, ceiling, "persistent_excess")
+        return _Step(depth, "steady", "no_evidence")
+    proj = u + rate * HOLD_HORIZON_H
+    need_credible = rate - resp.sigma_k_h > DRIFT_TOL_K_H or (
+        rate > DRIFT_TOL_K_H and (solo_idle or resp.persistent)
+    )
+    far_credible = rate + resp.sigma_k_h < -DRIFT_TOL_K_H or (
+        rate < -DRIFT_TOL_K_H and resp.persistent
+    )
+    if (need_credible and proj > need) or (u > need and rate - resp.sigma_k_h > 0.0):
+        return _more(depth, floor, "no_delivery" if solo_idle else "output_insufficient")
+    if (far_credible and proj < far) or (u < far and rate + resp.sigma_k_h < 0.0):
+        return _less(depth, ceiling, "output_excessive")
+    return _Step(depth, "steady", "equilibrium")
 
-    ref = state.zone_park_ref.get(zid)
-    if ref is None:
-        state.zone_park_ref[zid] = zone.temp
-        return depth, False, False
-    moved = ref - zone.temp if mode == MODE_COOL else zone.temp - ref
-    changed = False
-    should_off = False
-    if moved >= PARK_ADAPT_EPS_K:
-        # Over-holding: raise depth toward the COP-useful ceiling, then hold
-        # there (keep-temp). Far-edge overcorrection is the caller's job —
-        # do not soft-release merely because we are already at useful max.
-        if depth < ceiling - 1e-9:
-            depth = clamp_depth(depth + DEPTH_STEP_K, floor, ceiling)
-            changed = True
-            if depth > 0.0:
-                _raise_park_preferred(state, zid, depth)
-        state.zone_park_ref[zid] = zone.temp
-    elif moved <= -PARK_ADAPT_EPS_K:
-        # Under-holding / load side: step toward chase floor only.
-        none = _extraction_none_at_depth(zone, depth)
-        if none and not _shallower_depth_useful(
-            zone, depth, want_conditioning=want_conditioning, mixing_covered=mixing_covered
-        ):
-            # Unintentional overshoot: stay at this depth (retrain), do not
-            # fall through into chase. Normal path may idle.
-            if not overshoot_walk:
-                should_off = True
+
+def _apply_step(
+    state: ControllerState,
+    zone: ZoneSnapshot,
+    step: _Step,
+    now: float,
+    diag: dict | None = None,
+    *,
+    role: str,
+    resp: _Response | None = None,
+) -> bool:
+    """Commit a decided depth; True when it changed (the caller must send it now)."""
+    zid = zone.zone_id
+    head = HeadDepth(state, zid)
+    before = head.current
+    depth = head.sync(step.depth, now, zone=zone)
+    changed = before is None or abs(depth - before) > 1e-9
+    if changed:
+        state.zone_depth_changed_ts[zid] = now
+        if zone.temp is not None:
             state.zone_park_ref[zid] = zone.temp
-        else:
-            new_depth = clamp_depth(depth - DEPTH_STEP_K, floor, ceiling)
-            if abs(new_depth - depth) > 1e-9:
-                depth = new_depth
-                changed = True
-            elif not want_conditioning and none and depth <= floor + 1e-9:
-                # Already at chase floor with no useful shallower depth.
-                should_off = True
-            state.zone_park_ref[zid] = zone.temp
-    return depth, changed, should_off
+    if diag is not None:
+        entry = {
+            "role": role,
+            "depth_k": depth,
+            "action": step.action,
+            "reason": step.reason,
+        }
+        if resp is not None:
+            entry["evidence"] = resp.source
+            if resp.rate_k_h is not None:
+                entry["need_rate_k_h"] = round(resp.rate_k_h, 2)
+                entry["sigma_k_h"] = round(resp.sigma_k_h, 2)
+            if not resp.paced and resp.source not in ("adopting", "await_report"):
+                entry["next_s"] = round(resp.wait_s - resp.elapsed_s)
+        diag.setdefault("modulation", {})[zid] = entry
+    return changed
 
 
 def _park_preferred(zone: ZoneSnapshot, state: ControllerState) -> float:
-    """Learned park depth for this zone, falling back to the base margin.
+    """Learned hold depth for this zone (an initial estimate), else the base margin.
 
     Once the hysteresis map has found a residual-hold depth (deepest margin
     still meaningfully compressing, just before the dead-band edge), prefer
     that: it is real compressor output at the cheapest depth that gives it,
     ranked above a fan-type hold (fan running, no output) or a stale default.
+    A supported +0.5 K hold is kept; modulation corrects it from there.
     """
     zid = zone.zone_id
     if zid in state.zone_park_preferred:
         pref = state.zone_park_preferred[zid]
     elif zone.park_residual_edge_k is not None:
-        pref = min(max(zone.park_residual_edge_k, PARK_MARGIN_K), PARK_MARGIN_MAX_K)
+        pref = min(max(zone.park_residual_edge_k, HOLD_MIN_K), PARK_MARGIN_MAX_K)
     elif zone.park_preferred_margin_k is not None:
         pref = zone.park_preferred_margin_k
     else:
         pref = PARK_MARGIN_K
     cap = zone.park_residual_max_margin_k
     if cap is not None:
-        pref = min(pref, max(float(cap), PARK_MARGIN_K))
+        pref = min(pref, max(float(cap), HOLD_MIN_K))
     elif _mapped_without_residual(zone):
         pref = min(pref, PARK_MARGIN_K)
     return pref
 
 
 def _park_entry_margin(zone: ZoneSnapshot, state: ControllerState) -> float:
-    """Park entry depth: learned residual-hold edge when mapped, else preferred - undershoot.
+    """Hold entry estimate: learned residual-hold edge when mapped, else preferred - undershoot.
 
     Deliberately does not fall back to fan_type_min_margin_k here: a fan-type
     depth exploits nothing (fan running, no compression), so entry prefers
     either a proven residual-hold depth or the undershoot-from-preferred
-    probe, never the fan-type shelf.
+    probe, never the fan-type shelf. Entry is only the first estimate:
+    modulation eases or deepens it on the room's response.
     """
     if zone.park_residual_edge_k is not None:
         # Land at the deepest depth still proven to compress; undershooting
         # further would give up real output for no reason.
-        return min(max(zone.park_residual_edge_k, PARK_MARGIN_K), PARK_MARGIN_MAX_K)
+        return quantize_depth(min(max(zone.park_residual_edge_k, HOLD_MIN_K), PARK_MARGIN_MAX_K))
     preferred = _park_preferred(zone, state)
-    return max(preferred - PARK_ENTRY_UNDERSHOOT_K, PARK_MARGIN_K)
+    if preferred < PARK_MARGIN_K - 1e-9:
+        return quantize_depth(max(preferred, HOLD_MIN_K))
+    return quantize_depth(max(preferred - PARK_ENTRY_UNDERSHOOT_K, PARK_MARGIN_K))
 
 
-def _raise_park_preferred(state: ControllerState, zid: str, margin: float) -> None:
-    """High-water: remember at least this depth for the next park entry."""
+def _raise_park_preferred(state: ControllerState, zone: ZoneSnapshot, depth: float) -> None:
+    """A compressing hold that proved too shallow: the next entry starts deeper."""
+    if depth <= 0.0 or _extraction_none_at_depth(zone, depth):
+        return
+    zid = zone.zone_id
     prev = state.zone_park_preferred.get(zid, PARK_MARGIN_K)
-    state.zone_park_preferred[zid] = max(prev, min(max(margin, PARK_MARGIN_K), PARK_MARGIN_MAX_K))
+    state.zone_park_preferred[zid] = max(prev, min(depth, PARK_MARGIN_MAX_K))
 
 
-def _settle_park_preferred(state: ControllerState, zid: str, margin: float) -> None:
-    """Blend preferred toward a margin that held without overcorrection."""
+def _settle_park_preferred(state: ControllerState, zone: ZoneSnapshot, margin: float) -> None:
+    """Blend preferred toward a margin that held, if that hold was doing work.
+
+    A satisfied idle (fan-type / no-extraction) head holding a room that
+    mixing kept in band is no equilibrium evidence and teaches nothing.
+    """
+    if zone.park_current_is_fan_type is True or _extraction_none_at_depth(zone, margin):
+        return
+    zid = zone.zone_id
     prev = state.zone_park_preferred.get(zid, PARK_MARGIN_K)
-    m = min(max(margin, PARK_MARGIN_K), PARK_MARGIN_MAX_K)
+    m = min(max(margin, HOLD_MIN_K), PARK_MARGIN_MAX_K)
     state.zone_park_preferred[zid] = min(
-        max(prev + MARGIN_SETTLE_ALPHA * (m - prev), PARK_MARGIN_K), PARK_MARGIN_MAX_K
+        max(prev + MARGIN_SETTLE_ALPHA * (m - prev), HOLD_MIN_K), PARK_MARGIN_MAX_K
     )
 
 
@@ -1639,7 +1813,13 @@ def resolve_mode_inputs(snap: HouseSnapshot, mode: str) -> HouseSnapshot:
     """
     inputs = snap.inputs_for(mode)
     zones = [
-        dataclasses.replace(z, standing_load_w=inputs.standing_load_w.get(z.zone_id))
+        dataclasses.replace(
+            z,
+            standing_load_w=inputs.standing_load_w.get(z.zone_id),
+            response_delay_s=inputs.response_delay_s.get(z.zone_id)
+            if snap.mode_inputs
+            else z.response_delay_s,
+        )
         for z in snap.zones
     ]
     return dataclasses.replace(
@@ -1782,7 +1962,7 @@ def _plan_zone(
     head = HeadDepth(state, zid)
     running = state.zone_on.get(zid, zone.is_on)
     run_now = ZoneAction.condition(head.chase_floor if head.current is None else head.current)
-    start = ZoneAction.condition(head.chase_floor)
+    start = ZoneAction.condition(-TRACK_DELTA_DEFAULT_K)
     last_cool = state.zone_last_cool.get(zid, 0.0)
     wet_s = max(0.0, last_cool + COIL_DRY_S - snap.now_ts) if last_cool > 0.0 else 0.0
     restrictions = (
@@ -1801,7 +1981,7 @@ def _plan_zone(
         current=run_now if running else ZoneAction.off(),
         baseline=(run_now if running else start) if wanted else ZoneAction.off(),
         clock=plant.zone_clock(state, zid, on=running),
-        chase_floor_k=head.chase_floor,
+        chase_floor_k=head.chase_floor if running else -TRACK_DELTA_DEFAULT_K,
         restrictions=frozenset(r for r, hit in restrictions if hit),
         stages=stages,
         equilibrium_depth_k=equilibrium_k,
@@ -1833,6 +2013,11 @@ def _review_plan(
         gates[zid], stages = planner.stages(
             zid, mode, half_band_k=(band[1] - band[0]) / 2.0, now_ts=ctx.now
         )
+        if zone.evidence and (
+            zone.evidence.suspect is not None
+            or (zone.evidence.level is not None and zone.temp != zone.evidence.level)
+        ):
+            stages = frozenset()
         contexts.append(
             _plan_zone(
                 snap,
@@ -2130,6 +2315,60 @@ def _restretch_due(
     )
 
 
+def _confirm_crossings(
+    zones: list[ZoneSnapshot],
+    bands: Mapping[str, tuple[float, float]],
+    now: float,
+    diag: dict,
+) -> list[ZoneSnapshot]:
+    """Hold an unconfirmed band-edge crossing at the edge for every comfort decision.
+
+    Starts, stops, holds, helpers and depth all read the same control
+    reading, so a marginal breach (or a false in-band dip) acts only once
+    several fresh reports confirm it; a credible large excursion acts at
+    once. Zones without evidence history are taken as reported.
+    """
+    held: dict[str, str] = {}
+    quality: dict[str, dict] = {}
+    out: list[ZoneSnapshot] = []
+    for zone in zones:
+        ev = zone.evidence
+        band = bands.get(zone.zone_id)
+        if ev is None or zone.temp is None or band is None:
+            out.append(zone)
+            continue
+        lo, hi = band
+        temp = zone.temp
+        verdict = "none"
+        if temp > hi:
+            verdict = ev.crossing(hi, above=True, now=now)
+            if verdict != "confirmed":
+                temp = hi
+                held[zone.zone_id] = "above"
+        elif temp < lo:
+            verdict = ev.crossing(lo, above=False, now=now)
+            if verdict != "confirmed":
+                temp = lo
+                held[zone.zone_id] = "below"
+        quality[zone.zone_id] = {
+            "source": ev.source,
+            "level": round(zone.temp, 2),
+            "raw": ev.latest_raw,
+            "sigma_k": round(ev.sigma_k, 2),
+            "crossing": verdict,
+            "suspect": ev.suspect is not None,
+        }
+        # A forecast seeded by a suspect spike or a still-pending crossing
+        # must not turn it straight back into predictive demand.
+        if temp != zone.temp or ev.suspect is not None:
+            zone = dataclasses.replace(zone, temp=temp, free_float_trusted=False)
+        out.append(zone)
+    if quality:
+        diag["room_evidence"] = quality
+    diag["breach_pending"] = held
+    return out
+
+
 def _settle_context(snap: HouseSnapshot, state: ControllerState, diag: dict) -> _Context:
     """Bands, elected direction and plant clock: what every later phase reads."""
     s = snap.settings
@@ -2138,7 +2377,14 @@ def _settle_context(snap: HouseSnapshot, state: ControllerState, diag: dict) -> 
     preset = comfort.effective_preset(s, snap.house_occupied)
     bands = _pre_election_bands(snap, state, zones, preset)
     previous_mode = state.mode
-    election = _elect_mode(snap, state, bands.active)
+    # Auto may latch a direction long before a zone starts. It must see the
+    # same confirmed readings as selection, even before a direction restretch.
+    election_snap = snap
+    if s.hvac_mode == MODE_AUTO:
+        election_snap = dataclasses.replace(
+            snap, zones=_confirm_crossings(snap.zones, bands.active, now, {})
+        )
+    election = _elect_mode(election_snap, state, bands.active)
     mode = election.mode
     if {previous_mode, mode} == {MODE_HEAT, MODE_COOL}:
         _clear_superseded(state, zones, now)
@@ -2154,6 +2400,7 @@ def _settle_context(snap: HouseSnapshot, state: ControllerState, diag: dict) -> 
     bands = dataclasses.replace(
         bands, active=_quiet_night_bands(zones, bands.active, s, snap, mode)
     )
+    zones = _confirm_crossings(zones, bands.active, now, diag)
     limits = GuardLimits.from_settings(s)
     # Plant compression clock (min_on keys off this, not zone_since).
     plant_guard = plant.plant_min_on(plant.update_plant_clock(state, snap), limits, now)
@@ -2739,44 +2986,6 @@ def _held_depth(state: ControllerState, zid: str) -> float:
     return state.zone_head_depth_k.get(zid, state.zone_park_margin.get(zid, preferred))
 
 
-def _sync_depth(
-    state: ControllerState, zone: ZoneSnapshot, depth_k: float, now: float, *, walk: bool
-) -> float:
-    """Commit ``depth_k`` between the live chase floor and the overshoot-aware ceiling."""
-    head = HeadDepth(state, zone.zone_id)
-    ceiling = _overshoot_ceiling_k(zone, depth_k, walk=walk)
-    return head.sync(depth_k, now, lo=head.chase_floor, hi=ceiling, zone=zone)
-
-
-def _adapt_and_sync(
-    state: ControllerState,
-    zone: ZoneSnapshot,
-    mode: str,
-    depth_k: float,
-    now: float,
-    *,
-    want_conditioning: bool,
-    walk: bool,
-    adapt: bool,
-    pull_down: bool = False,
-    mixing_covered: bool = False,
-) -> tuple[float, bool, bool]:
-    """``_adapt_head_depth_k`` committed through ``_sync_depth``."""
-    depth, changed, should_off = _adapt_head_depth_k(
-        state,
-        zone.zone_id,
-        zone,
-        mode,
-        depth_k,
-        want_conditioning=want_conditioning,
-        mixing_covered=mixing_covered,
-        pull_down=pull_down,
-        overshoot_walk=walk,
-        adapt=adapt,
-    )
-    return _sync_depth(state, zone, depth, now, walk=walk), changed, should_off
-
-
 def _hold_residual(
     out: _Dispatch, zone: ZoneSnapshot, mode: str, depth_k: float, *, force: bool
 ) -> None:
@@ -2827,41 +3036,6 @@ def _covering_siblings(plan: _Plan, zid: str) -> list[str]:
     ]
 
 
-def _keep_demand_hold(
-    plan: _Plan, state: ControllerState, zone: ZoneSnapshot, out: _Dispatch
-) -> bool:
-    """A held zone that wants conditioning again: adapt depth along the continuum.
-
-    True while the hold stays (positive depth, or overshoot walking it);
-    False ends the hold here and ordinary conditioning takes over.
-    """
-    ctx = plan.ctx
-    zid = zone.zone_id
-    lo, hi = ctx.bands.active[zid]
-    walk = ctx.overshoot[zid]
-    depth, changed, should_off = _adapt_and_sync(
-        state,
-        zone,
-        ctx.mode,
-        _held_depth(state, zid),
-        ctx.now,
-        want_conditioning=True,
-        pull_down=not _park_ok_now(zone, lo, hi, ctx.mode),
-        walk=walk,
-        adapt=ctx.snap.adapt,
-    )
-    if should_off or (_overcorrected(zone, lo, hi, ctx.mode) and not walk):
-        release_hold(state, zid, ctx.now, zone)
-        out.note("park_overcorrected", zid)
-        return False
-    if depth <= 0.0 and not walk:
-        # Crossed into 0 / chase: demand emits continuum depth.
-        out.note("depth_continuum", zid)
-        return False
-    _hold_residual(out, zone, ctx.mode, depth, force=changed)
-    return True
-
-
 def _hold_redundant(
     plan: _Plan,
     state: ControllerState,
@@ -2905,38 +3079,29 @@ def _hold_redundant(
     )
 
 
-def _step_hold_depth(
-    plan: _Plan,
-    state: ControllerState,
-    zone: ZoneSnapshot,
-    pmode: str | None,
-    *,
-    mixing_covered: bool,
-) -> tuple[float, bool, bool]:
-    """Walk a pack member's hold, or adapt a lone hold. ``(depth, changed, exhausted)``."""
-    ctx = plan.ctx
-    zid = zone.zone_id
-    depth = _held_depth(state, zid)
-    if pmode not in (MODE_HEAT, MODE_COOL):
-        return depth, False, False
-    if zid in plan.selection.pack_ids:
-        lo, hi = ctx.bands.active[zid]
-        walked = _helper_walk_depth(state, zone, lo, hi, pmode, ctx.now, adapt=ctx.snap.adapt)
-        synced = HeadDepth(state, zid).sync(
-            walked, ctx.now, lo=0.0, hi=_compressing_hold_k(zone), zone=zone
-        )
-        return synced, abs(walked - depth) > 1e-9, False
-    return _adapt_and_sync(
-        state,
-        zone,
-        pmode,
-        depth,
-        ctx.now,
-        want_conditioning=False,
-        mixing_covered=mixing_covered,
-        walk=ctx.overshoot[zid],
-        adapt=ctx.snap.adapt,
+def _solo_idle(plan: _Plan, state: ControllerState, zid: str) -> bool:
+    """This head alone loads the plant and the settled electrical side shows no compression.
+
+    Attributable only while solo: a sibling's compression proves nothing
+    about whether this head delivers. Debounced evidence, never a dip.
+    """
+    ev = plan.ctx.snap.electrical
+    if ev is None or not ev.qualified or ev.settled_above is not False:
+        return False
+    return not any(
+        z.is_on or state.zone_on.get(z.zone_id, False)
+        for z in plan.ctx.snap.zones
+        if z.zone_id != zid
     )
+
+
+def _adopt_clock(state: ControllerState, zone: ZoneSnapshot, now: float) -> None:
+    """A depth without a change clock (restart, older state): re-observe before stepping."""
+    zid = zone.zone_id
+    if zid in state.zone_head_depth_k and zid not in state.zone_depth_changed_ts:
+        state.zone_depth_changed_ts[zid] = now
+        if zone.temp is not None:
+            state.zone_park_ref[zid] = zone.temp
 
 
 def _dry_coil_step(
@@ -2944,22 +3109,25 @@ def _dry_coil_step(
     zone: ZoneSnapshot,
     pmode: str | None,
     depth: float,
-    ceiling: float,
     out: _Dispatch,
+    *,
+    must_run: bool,
 ) -> bool:
     """A fan-type hold over a wet coil re-evaporates condensate: step depth down.
 
-    Toward chase / off rather than a hard release; off only once depth is
-    spent. True while the hold stays.
+    Coil protection, so not paced by the response wait. Toward zero / off
+    rather than a hard release; off only once positive depth is spent. True
+    while the hold stays.
     """
     zid = zone.zone_id
     if depth > 0.0:
-        head = HeadDepth(state, zid)
-        depth = head.sync(depth - DEPTH_STEP_K, out.now, lo=head.chase_floor, hi=ceiling, zone=zone)
+        step = _Step(clamp_depth(depth - DEPTH_STEP_K), "more", "coil_wet")
+        _apply_step(state, zone, step, out.now, out.diag, role="hold")
+        depth = HeadDepth(state, zid).current or 0.0
         out.note("park_coil_wet_step", zid)
-        if pmode is not None:
-            out.send(_command_with_depth(zid, pmode, None, "park", depth))
-        if depth > 0.0:
+        if depth > 0.0 or must_run:
+            if pmode is not None:
+                out.send(_command_with_depth(zid, pmode, None, "park", depth))
             return True
     release_hold(state, zid, out.now, zone)
     out.note("park_coil_wet_released", zid)
@@ -2967,10 +3135,14 @@ def _dry_coil_step(
 
 
 def _manage_hold(plan: _Plan, state: ControllerState, zone: ZoneSnapshot, out: _Dispatch) -> bool:
-    """A live hold on a zone not wanted on: keep, step down or release it.
+    """A kept-loaded head nobody wants on: modulate, keep or release it.
 
-    True when the hold is this zone's action this tick; False hands the
-    zone (hold ended) to ordinary off handling.
+    Signed depth moves one step per response wait on credible room
+    evidence. A head that must stay loaded (prefer-continuous anchor, pack,
+    plant / zone min-on) may ease through zero into a gentle chase; a
+    discretionary hold (probe, sibling exploit) is released instead once
+    even zero-hold cannot carry the load. True when the hold is this zone's
+    action this tick; False hands the zone (hold ended) to off handling.
     """
     ctx = plan.ctx
     sel = plan.selection
@@ -2991,44 +3163,76 @@ def _manage_hold(plan: _Plan, state: ControllerState, zone: ZoneSnapshot, out: _
     )
     walk = ctx.overshoot[zid]
     preferred = state.zone_park_preferred.get(zid, PARK_MARGIN_K)
-    depth, changed, exhausted = _step_hold_depth(
-        plan, state, zone, pmode, mixing_covered=mixing_covered
+    keep = pmode in (MODE_HEAT, MODE_COOL) and _anchor_active(
+        state, ctx.settings, pmode, zid, sel.pack_ids
     )
-    ceiling = (
-        _overshoot_ceiling_k(zone, depth, walk=walk)
-        if pmode in (MODE_HEAT, MODE_COOL)
-        else PARK_MARGIN_MAX_K
-    )
-    if _overcorrected(zone, lo, hi, pmode) or exhausted:
+    must_run = keep or not off_allowed or ctx.plant_min_on
+    depth = _held_depth(state, zid)
+    step = _Step(depth, "steady", "idle_house")
+    ceiling = PARK_MARGIN_MAX_K
+    changed = False
+    if (
+        ctx.snap.adapt
+        and off_allowed
+        and zid not in state.shed
+        and pmode == MODE_COOL
+        and depth > 0.0
+        and zone.park_current_is_fan_type is True
+        and _recent(state.zone_last_cool, zid, now, COIL_DRY_S)
+        and not _overcorrected(zone, lo, hi, pmode)
+    ):
+        return _dry_coil_step(state, zone, pmode, depth, out, must_run=must_run)
+    if pmode in (MODE_HEAT, MODE_COOL):
+        ceiling = (
+            _compressing_hold_k(zone)
+            if zid in sel.pack_ids
+            else _overshoot_ceiling_k(zone, depth, walk=walk)
+        )
+        floor = -TRACK_DELTA_MIN_K if must_run else 0.0
+        resp = _response(state, zone, pmode, now) if ctx.snap.adapt else None
+        step = (
+            _Step(depth, "steady", "same_sample")
+            if resp is None
+            else _hold_step(
+                zone,
+                pmode,
+                depth,
+                lo,
+                hi,
+                floor=floor,
+                ceiling=ceiling,
+                resp=resp,
+                solo_idle=_solo_idle(plan, state, zid),
+            )
+        )
+        changed = _apply_step(state, zone, step, now, out.diag, role="hold", resp=resp)
+        depth = HeadDepth(state, zid).current
+        if changed and step.reason == "output_excessive" and not walk:
+            _raise_park_preferred(state, zone, depth)
+    if _overcorrected(zone, lo, hi, pmode):
         if off_allowed:
             # Head cannot hold temperature at any useful depth: idle it.
             release_hold(state, zid, now, zone)
             out.note("park_overcorrected", zid)
             return False
-        # Min-runtime forbids off: hold at the ceiling. Unintentional
-        # overshoot already stepped +0.5 this tick — keep that depth.
-        head = HeadDepth(state, zid)
-        held = (
-            depth
-            if walk and not exhausted
-            else head.sync(ceiling, now, lo=head.chase_floor, hi=ceiling, zone=zone)
-        )
+        # Min-runtime forbids off: hold at the ceiling (an overshoot walk
+        # keeps the depth it stepped to).
+        if not walk and depth < ceiling - 1e-9:
+            changed = (
+                _apply_step(
+                    state, zone, _Step(ceiling, "less", "overcorrected"), now, out.diag, role="hold"
+                )
+                or changed
+            )
+            depth = HeadDepth(state, zid).current
         out.note("park_overcorrected_held", zid)
         if pmode is not None:
-            out.send_depth_if_due(
-                zone, pmode, "park", held, force=changed or abs(held - depth) > 1e-9
-            )
+            out.send_depth_if_due(zone, pmode, "park", depth, force=changed)
         return True
-    if (
-        off_allowed
-        and zone.park_current_is_fan_type is True
-        and _recent(state.zone_last_cool, zid, now, COIL_DRY_S)
-    ):
-        return _dry_coil_step(state, zone, pmode, depth, ceiling, out)
     dwell_ok = now - since >= PARK_MIN_DWELL_S
     if _out_of_band(zone, lo, hi, pmode) and (dwell_ok or _under_breached(zone, lo, hi, pmode)):
-        # Load beat the held output (an under-conditioned breach releases
-        # without dwell): fall through to normal demand.
+        # Load beat the held output and nobody selected this zone to
+        # condition (free ride, energy wait, deferral): release.
         release_hold(state, zid, now, zone)
         return False
     if zid in state.shed or (
@@ -3047,22 +3251,18 @@ def _manage_hold(plan: _Plan, state: ControllerState, zone: ZoneSnapshot, out: _
         )
     ):
         if ctx.snap.adapt and zid not in state.shed and depth > 0.0:
-            _settle_park_preferred(state, zid, depth)
+            _settle_park_preferred(state, zone, depth)
         release_hold(state, zid, now, zone)
         return False
-    # Stay held: a positive (frozen) hold refreshes only on a depth move.
-    if depth > 0.0:
-        if pmode is not None:
-            out.send_depth_if_due(zone, pmode, "park", depth, force=changed)
-        return True
-    # Stepped into chase while want-off: idle if allowed; pack-stay
-    # zero-hold stays loaded.
-    if off_allowed and not ctx.plant_min_on and zid not in sel.pack_ids:
+    if step.action == "at_floor" and not must_run:
+        # Even a zero hold no longer carries the load of a discretionary
+        # hold: idle it (the band edge brings it back as ordinary demand).
         release_hold(state, zid, now, zone)
+        out.note("hold_exhausted", zid)
         return False
-    if pmode is not None and out.send_depth_if_due(zone, pmode, "park", depth, force=changed):
-        return True
-    return zid in state.zone_parked_since
+    if pmode is not None:
+        out.send_depth_if_due(zone, pmode, "park", depth, force=changed)
+    return True
 
 
 def _entry_depth(plan: _Plan, state: ControllerState, zone: ZoneSnapshot, mode: str) -> float:
@@ -3078,12 +3278,37 @@ def _entry_depth(plan: _Plan, state: ControllerState, zone: ZoneSnapshot, mode: 
 def _start_hold(
     state: ControllerState, out: _Dispatch, zone: ZoneSnapshot, mode: str, depth_k: float
 ) -> None:
+    """A session change alone never resets an already modulating head."""
     zid = zone.zone_id
-    HeadDepth(state, zid).sync(depth_k, out.now, zone=zone)
     state.zone_parked_since[zid] = out.now
+    current = state.zone_head_depth_k.get(zid)
+    if current is not None and (
+        (zone.is_on and zone.head_mode == mode)
+        or any(h.available and h.selected_mode == mode for h in zone.heads)
+    ):
+        # Keep the last response clock too. A room which has just reached
+        # equilibrium can be stable on either side of zero.
+        out.diag.setdefault("modulation", {})[zid] = {
+            "role": "hold",
+            "depth_k": current,
+            "action": "steady",
+            "reason": "demand_satisfied",
+        }
+        out.send_depth_if_due(zone, mode, "park", current)
+        out.note("parked", zid)
+        return
+    _apply_step(
+        state,
+        zone,
+        _Step(clamp_depth(depth_k), "start", "hold_entry"),
+        out.now,
+        out.diag,
+        role="hold",
+    )
+    state.zone_depth_changed_ts[zid] = out.now
     if zone.temp is not None:
         state.zone_park_ref[zid] = zone.temp
-    out.send(_command_with_depth(zid, mode, None, "park", depth_k))
+    out.send(_command_with_depth(zid, mode, None, "park", HeadDepth(state, zid).current))
     out.note("parked", zid)
 
 
@@ -3167,24 +3392,28 @@ def _run_out_park(plan: _Plan, state: ControllerState, zone: ZoneSnapshot, out: 
 def _walk_overshoot(
     plan: _Plan, state: ControllerState, zone: ZoneSnapshot, out: _Dispatch
 ) -> bool:
-    """Min-on / leftover demand past the unwidened far edge: deepen, don't chase."""
+    """Min-on / leftover demand past the unwidened far edge: reduce output, don't chase.
+
+    One step per response wait toward the overshoot-aware ceiling unless
+    the room is already credibly coming back.
+    """
     ctx = plan.ctx
     zid = zone.zone_id
     if not ctx.overshoot[zid] or zid in plan.selection.helper_ids:
         return False
-    depth, changed, should_off = _adapt_and_sync(
-        state,
-        zone,
-        ctx.mode,
-        _held_depth(state, zid),
-        ctx.now,
-        want_conditioning=True,
-        walk=True,
-        adapt=ctx.snap.adapt,
-    )
-    if should_off:
-        return False
-    _hold_residual(out, zone, ctx.mode, depth, force=changed)
+    depth = _held_depth(state, zid)
+    ceiling = _overshoot_ceiling_k(zone, depth, walk=True)
+    resp = _response(state, zone, ctx.mode, ctx.now) if ctx.snap.adapt else None
+    if resp is None or zid not in state.zone_head_depth_k:
+        step = _Step(depth, "steady", "same_sample" if resp is None else "walk_entry")
+    elif not resp.paced:
+        step = _Step(depth, "wait", "response_wait")
+    elif resp.rate_k_h is not None and resp.rate_k_h - resp.sigma_k_h > DRIFT_TOL_K_H:
+        step = _Step(depth, "steady", "returning")
+    else:
+        step = _less(depth, ceiling, "overshoot")
+    changed = _apply_step(state, zone, step, ctx.now, out.diag, role="overshoot", resp=resp)
+    _hold_residual(out, zone, ctx.mode, HeadDepth(state, zid).current, force=changed)
     return True
 
 
@@ -3198,8 +3427,15 @@ def _ease_run_out(
     """
     if not (ctx.settings.tracking and zone.is_on and zone.head_mode in (MODE_HEAT, MODE_COOL)):
         return
-    state.zone_track_delta[zone.zone_id] = TRACK_DELTA_MIN_K
-    out.send_depth_if_due(zone, zone.head_mode, "runout", -TRACK_DELTA_MIN_K)
+    changed = _apply_step(
+        state,
+        zone,
+        _Step(-TRACK_DELTA_MIN_K, "steady", "house_idle_runout"),
+        out.now,
+        out.diag,
+        role="runout",
+    )
+    out.send_depth_if_due(zone, zone.head_mode, "runout", -TRACK_DELTA_MIN_K, force=changed)
 
 
 @dataclass(frozen=True)
@@ -3213,6 +3449,8 @@ class _Target:
     condition_hold: bool = False
     # Helper walk: (previous, walked) depth.
     helper_walk: tuple[float, float] | None = None
+    # Unquantized room-frame goal demand modulation steers toward.
+    goal: float | None = None
 
     def depth_band(self, mode: str) -> tuple[float, float]:
         """The band depth selection reads: a conditioning hold chases to its edge."""
@@ -3221,12 +3459,6 @@ class _Target:
         if mode == MODE_COOL:
             return self.lo, min(self.hi, self.setpoint)
         return max(self.lo, self.setpoint), self.hi
-
-    @property
-    def depth_stepped(self) -> bool:
-        return (
-            self.helper_walk is not None and abs(self.helper_walk[1] - self.helper_walk[0]) > 1e-9
-        )
 
 
 def _room_target(plan: _Plan, state: ControllerState, zone: ZoneSnapshot) -> _Target:
@@ -3248,12 +3480,21 @@ def _room_target(plan: _Plan, state: ControllerState, zone: ZoneSnapshot) -> _Ta
             setpoint = comfort.demand_setpoint(
                 mode, center, lo, hi, zone.occupied, ctx.preset, s, condition_hold=hold
             )
-        return _Target(quantize_setpoint(setpoint), "demand", lo, hi, condition_hold=hold)
+        return _Target(
+            quantize_setpoint(setpoint), "demand", lo, hi, condition_hold=hold, goal=setpoint
+        )
     if sel.quiet_cover == zid:
         ext_lo, ext_hi = _extended_cover_band(s, zone, lo, hi, mode)
         setpoint = comfort.hold_edge_setpoint(mode, ext_lo, ext_hi, conditioning=True)
-        return _Target(quantize_setpoint(setpoint), "helper", ext_lo, ext_hi, condition_hold=True)
-    # Hold at live room temp (depth 0), then SP follows 0.5 K park steps:
+        return _Target(
+            quantize_setpoint(setpoint),
+            "helper",
+            ext_lo,
+            ext_hi,
+            condition_hold=True,
+            goal=setpoint,
+        )
+    # Hold at live room temp (depth 0), then SP follows 0.5 K hold steps:
     # 21 → 21.5 → 22 … while still compressing.
     previous = state.zone_head_depth_k.get(zid, 0.0)
     walked = _helper_walk_depth(
@@ -3277,103 +3518,192 @@ def _room_target(plan: _Plan, state: ControllerState, zone: ZoneSnapshot) -> _Ta
     return _Target(quantize_setpoint(setpoint), "helper", lo, hi, helper_walk=(previous, walked))
 
 
-def _adapt_track_delta(
-    plan: _Plan, state: ControllerState, zone: ZoneSnapshot, setpoint: float, lo: float, hi: float
-) -> float:
-    """Room-frame chase: deepen while not converging, relax once past target."""
-    ctx = plan.ctx
-    zid = zone.zone_id
-    delta = state.zone_track_delta.get(zid, TRACK_DELTA_DEFAULT_K)
-    if zone.temp is not None:
-        out_of_band = _out_of_band(zone, lo, hi, ctx.mode)
-        if ctx.snap.adapt and out_of_band and not _depth_saturated(zone):
-            delta += TRACK_DELTA_STEP_K
-        elif ctx.snap.adapt and (
-            zone.temp <= setpoint if ctx.mode == MODE_COOL else zone.temp >= setpoint
-        ):
-            delta -= TRACK_DELTA_STEP_K
-        n_on = _heads(z for z in ctx.zones if plan.want_on.get(z.zone_id))
-        delta = min(delta, _depth_chase_cap_k(ctx.snap, n_on, not out_of_band))
-    delta = min(max(delta, TRACK_DELTA_MIN_K), TRACK_DELTA_MAX_K)
-    state.zone_track_delta[zid] = delta
-    return delta
-
-
-def _chase_depth(
-    plan: _Plan, state: ControllerState, zone: ZoneSnapshot, target: _Target, delta: float
-) -> tuple[float, str]:
-    """Signed head depth for a conditioning zone and its command reason.
-
-    Continuum head depth is floored at the live chase (0.5 grid).
-    """
-    ctx = plan.ctx
-    zid = zone.zone_id
-    now = ctx.now
-    walk = ctx.overshoot[zid]
-    if target.helper_walk is not None:
-        walked = target.helper_walk[1]
-        cap = _compressing_hold_k(zone)
-        if zid in plan.selection.tevap_ids:
-            cap = min(cap, TEVAP_HOLD_MAX_K)
-        ceiling = min(_overshoot_ceiling_k(zone, walked, walk=walk), cap)
-        depth = HeadDepth(state, zid).sync(walked, now, lo=0.0, hi=max(ceiling, 0.0), zone=zone)
-        return depth, target.reason
-    leftover = state.zone_head_depth_k.get(zid)
-    if leftover is not None and leftover <= 0.0 and zid not in state.zone_parked_since:
-        # Already stepped into 0/chase via the continuum: clamp to the live
-        # chase floor. Leftover positive depth without a session must not
-        # skip pick_depth_k (in-band resurrection is the same B1 class).
-        depth = _sync_depth(state, zone, leftover, now, walk=walk)
-        if target.reason == "demand":
-            return depth, "depth_chase" if depth < 0.0 else "depth_hold"
-        return depth, target.reason
-    lo, hi = target.depth_band(ctx.mode)
-    picked, tag = pick_depth_k(
-        mode=ctx.mode,
-        temp=zone.temp,
-        lo=lo,
-        hi=hi,
-        standing_load_w=zone.standing_load_w,
-        n_rooms=zone.n_rooms,
-        park_residuals=zone.park_residuals,
-        margin_bins=zone.park_margin_bins,
-        track_delta=delta,
-        park_learning=ctx.settings.park_learning,
-    )
-    depth = _sync_depth(state, zone, picked, now, walk=walk)
-    return depth, tag if target.reason == "demand" else target.reason
-
-
 def _setpoint_moved(state: ControllerState, zid: str, setpoint: float) -> bool:
     last_sp = state.zone_last_setpoint.get(zid)
     return last_sp is None or abs(setpoint - last_sp) >= SETPOINT_EPSILON_K
 
 
+def _demand_bounds(
+    plan: _Plan, state: ControllerState, zone: ZoneSnapshot, target: _Target
+) -> tuple[float, float]:
+    """Deepest chase (in-band pack cap, saturation) and the highest demand depth."""
+    ctx = plan.ctx
+    lo, hi = target.depth_band(ctx.mode)
+    out_of_band = _out_of_band(zone, lo, hi, ctx.mode)
+    n_on = _heads(z for z in ctx.zones if plan.want_on.get(z.zone_id))
+    chase = min(TRACK_DELTA_MAX_K, _depth_chase_cap_k(ctx.snap, n_on, not out_of_band))
+    floor = -quantize_depth(max(chase, TRACK_DELTA_MIN_K))
+    current = state.zone_head_depth_k.get(zone.zone_id)
+    if _depth_saturated(zone) and current is not None and current <= 0.0:
+        floor = max(floor, current)  # the device cannot express a deeper chase
+    residual = (
+        ctx.settings.park_learning
+        and zone.park_residuals is True
+        and not out_of_band
+        and zone.temp is not None
+    )
+    return floor, (_hysteresis_ceiling_k(zone) if residual else 0.0)
+
+
+def _depth_reason(depth: float) -> str:
+    if depth < 0.0:
+        return "depth_track"
+    return "depth_hold" if depth == 0.0 else "depth_residual"
+
+
+def _large_breach(zone: ZoneSnapshot, lo: float, hi: float, mode: str) -> bool:
+    """The (already confirmed) reading is past the band edge by a credible large margin."""
+    if zone.temp is None or mode not in (MODE_HEAT, MODE_COOL):
+        return False
+    past = zone.temp - hi if mode == MODE_COOL else lo - zone.temp
+    large = zone.evidence.large_k() if zone.evidence is not None else LARGE_EXCURSION_K
+    return past >= large
+
+
+def _prompt_demand_step(
+    zone: ZoneSnapshot,
+    target: _Target,
+    mode: str,
+    current: float,
+    floor: float,
+    ceiling: float,
+) -> _Step | None:
+    """Steps that need no response wait: the evidence is already in hand.
+
+    A positive depth the learned map shows moves no heat cannot carry
+    demand, so it drops to the demand ceiling at once. A credible large
+    excursion (confirmed past the edge by ``large_k``) goes straight to the
+    gentle chase a fresh start would get — never deeper; further steps are
+    paced as usual. Marginal breaches keep easing one step per wait.
+    """
+    if current > ceiling + 1e-9 and _extraction_none_at_depth(zone, current):
+        return _Step(clamp_depth(ceiling), "more", "no_output_at_depth")
+    gentle = max(floor, -TRACK_DELTA_DEFAULT_K)
+    lo, hi = target.depth_band(mode)
+    if current > gentle + 1e-9 and _large_breach(zone, lo, hi, mode):
+        return _Step(clamp_depth(gentle), "more", "large_excursion")
+    return None
+
+
+def _conditioning_depth(
+    plan: _Plan,
+    state: ControllerState,
+    zone: ZoneSnapshot,
+    target: _Target,
+    out: _Dispatch,
+    *,
+    starting: bool,
+) -> tuple[float, str, bool]:
+    """Signed depth of a wanted zone, its reason, and whether it changed (must send).
+
+    A start opens gently (``pick_depth_k`` at the default chase, or a covering
+    residual hold in-band); a running zone continues from its live depth so
+    a held head that is wanted again eases instead of jumping.
+    """
+    ctx = plan.ctx
+    zid = zone.zone_id
+    now = ctx.now
+    mode = ctx.mode
+    if target.helper_walk is not None:
+        walked = target.helper_walk[1]
+        cap = _compressing_hold_k(zone)
+        if zid in plan.selection.tevap_ids:
+            cap = min(cap, TEVAP_HOLD_MAX_K)
+        ceiling = min(_overshoot_ceiling_k(zone, walked, walk=ctx.overshoot[zid]), cap)
+        depth = clamp_depth(walked, 0.0, max(ceiling, 0.0))
+        before = target.helper_walk[0]
+        action = (
+            "less" if depth > before + 1e-9 else ("more" if depth < before - 1e-9 else "steady")
+        )
+        changed = _apply_step(
+            state, zone, _Step(depth, action, "helper_walk"), now, out.diag, role="helper"
+        )
+        return HeadDepth(state, zid).current, target.reason, changed
+    current = state.zone_head_depth_k.get(zid)
+    floor, ceiling = _demand_bounds(plan, state, zone, target)
+    if current is None and not starting and zone.is_on:
+        # Already running without a recorded depth (restart, older state):
+        # adopt its live chase as issued and re-observe before stepping.
+        head = HeadDepth(state, zid)
+        head.sync(head.chase_floor, now, zone=zone)
+        _adopt_clock(state, zone, now)
+        current = head.current
+        out.diag.setdefault("modulation", {})[zid] = {
+            "role": "demand",
+            "depth_k": current,
+            "action": "adopt",
+            "reason": "running_without_depth",
+        }
+        changed = False
+    elif starting or current is None:
+        lo, hi = target.depth_band(mode)
+        picked, _tag = pick_depth_k(
+            mode=mode,
+            temp=zone.temp,
+            lo=lo,
+            hi=hi,
+            standing_load_w=zone.standing_load_w,
+            n_rooms=zone.n_rooms,
+            park_residuals=zone.park_residuals,
+            margin_bins=zone.park_margin_bins,
+            track_delta=TRACK_DELTA_DEFAULT_K,
+            park_learning=ctx.settings.park_learning,
+        )
+        step = _Step(
+            clamp_depth(picked), "start", "gentle_start" if picked < 0 else "residual_start"
+        )
+        changed = _apply_step(state, zone, step, now, out.diag, role="demand")
+        state.zone_depth_changed_ts[zid] = now
+        if zone.temp is not None:
+            state.zone_park_ref[zid] = zone.temp
+        changed = True
+    else:
+        resp = _response(state, zone, mode, now) if ctx.snap.adapt else None
+        goal = target.goal if target.goal is not None else target.setpoint
+        prompt = _prompt_demand_step(zone, target, mode, current, floor, ceiling)
+        if resp is None:
+            step = _Step(current, "steady", "same_sample")
+        elif prompt is not None:
+            step = prompt
+        else:
+            step = _demand_step(zone, mode, current, goal, floor=floor, ceiling=ceiling, resp=resp)
+        changed = _apply_step(state, zone, step, now, out.diag, role="demand", resp=resp)
+    depth = HeadDepth(state, zid).current
+    if target.reason != "demand":
+        return depth, target.reason, changed
+    return depth, _depth_reason(depth), changed
+
+
 def _condition_zone(
     plan: _Plan, state: ControllerState, zone: ZoneSnapshot, transitioned: bool, out: _Dispatch
 ) -> None:
-    """Conditioning command: room setpoint, tracking depth, re-anchor on due."""
+    """Conditioning command: room setpoint, modulated depth, re-anchor on due.
+
+    Every depth change is issued in the same tick it is decided, so state
+    never reports a step the heads were not asked for.
+    """
     ctx = plan.ctx
     zid = zone.zone_id
     now = ctx.now
     target = _room_target(plan, state, zone)
     reason = target.reason
     depth_k: float | None = None
+    changed = False
     if ctx.settings.tracking:
-        delta = _adapt_track_delta(plan, state, zone, target.setpoint, *target.depth_band(ctx.mode))
-        depth_k, reason = _chase_depth(plan, state, zone, target, delta)
-    # Re-anchor on spacing (chase only), room-setpoint change, helper depth
+        depth_k, reason, changed = _conditioning_depth(
+            plan, state, zone, target, out, starting=transitioned
+        )
+    # Re-anchor on spacing (chase only), room-setpoint change, a depth
     # step, or head-internal drift vs the live device SP.
     if (
         transitioned
         or not zone.is_on
+        or changed
         or (_setpoint_moved(state, zid, target.setpoint) and _spacing_elapsed(state, zid, now))
         or (
             depth_k is not None
             and zone.is_on
-            and _depth_command_due(
-                state, zid, now, zone, depth_k, ctx.mode, force=target.depth_stepped
-            )
+            and _depth_command_due(state, zid, now, zone, depth_k, ctx.mode)
         )
     ):
         out.send(
@@ -3421,9 +3751,14 @@ def _emit_zone(plan: _Plan, state: ControllerState, zone: ZoneSnapshot, out: _Di
     currently_on = state.zone_on.get(zid, zone.is_on)
     if zid not in state.zone_park_preferred:
         state.zone_park_preferred[zid] = _park_preferred(zone, state)
-    if zid in state.zone_parked_since and zid not in plan.selection.helper_ids:
-        keep_hold = _keep_demand_hold if desired_on else _manage_hold
-        if keep_hold(plan, state, zone, out):
+    _adopt_clock(state, zone, ctx.now)
+    if zid in state.zone_parked_since:
+        if desired_on:
+            # Wanted again: the kept-loaded session ends, the depth does not.
+            # Demand modulates on from the live depth (no jump to chase).
+            HeadDepth(state, zid).end_session(zone, ctx.now)
+            out.note("hold_to_demand", zid)
+        elif _manage_hold(plan, state, zone, out):
             return
     elif not desired_on and currently_on and _enter_park(plan, state, zone, out):
         return

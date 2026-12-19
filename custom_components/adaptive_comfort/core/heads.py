@@ -101,6 +101,9 @@ class HeadTarget:
     device_sp_c: float | None = None
     depth_k: float | None = None
     saturated: bool = False
+    # Sub-step remainder for the next frozen hold. A restart takes the
+    # persisted physical setpoint as the new reference.
+    rounding_k: float = 0.0
 
     @property
     def direction(self) -> str | None:
