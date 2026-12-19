@@ -140,7 +140,7 @@ An `improves` result lets the model try the estimate on quiet periods. It must r
 
 ### Regime and parking (summary)
 
-With **auto regime** on, the controller picks `ventilate` / `continuous` / `cycling` from outdoor vs target and standing load. Parking holds a satisfied multi-split head above its internal sensor to learn idle vs residual behavior (electrically gated); see AGENTS.md for the full semantics.
+With **auto regime** on, the controller picks `ventilate` / `continuous` / `cycling` from outdoor vs target and standing load. The standing load comes from a room-volume capacity guess and can be far too low in heavy buildings, which keeps the plant in short bursts. Set the outdoor unit's minimum continuous draw from its datasheet (**Minimum heating draw**, **Minimum cooling draw**, and **Minimum cooling draw in mild outdoor air** with its outdoor limit, often 22 °C) and the regime uses the measured AC draw instead: once the last two hours average at least that draw, the compressor can modulate at minimum speed, so the controller runs continuously. Leave them at 0 to keep the old rule. `ac_draw_mean_w` in diagnostics shows the measured average. Parking holds a satisfied multi-split head above its internal sensor to learn idle vs residual behavior (electrically gated); see AGENTS.md for the full semantics.
 
 ### Manual preset
 

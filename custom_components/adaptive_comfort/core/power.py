@@ -24,7 +24,7 @@ from statistics import median
 
 from .numeric import finite_float
 from .source import Observation, Quality
-from .types import STATE_COOLING, STATE_HEATING, STATE_STANDBY
+from .types import MODE_COOL, MODE_HEAT, STATE_COOLING, STATE_HEATING, STATE_STANDBY
 
 BASELINE_SLOTS = 48  # 30-minute time-of-day slots
 MIN_PLAUSIBLE_STEP_W = 60.0
@@ -891,3 +891,48 @@ def restore_allowed(
         return False
     draw = zone_draw_w if zone_draw_w is not None else 800.0  # conservative default
     return (limit_w - p_demand) > (draw + margin_w)
+
+
+# -- recent AC draw ------------------------------------------------------------------
+
+DRAW_WINDOW_S = 2 * 3600.0
+DRAW_MIN_COVERAGE = 0.5  # of the window, in qualified samples
+
+
+class DrawAverage:
+    """Time-weighted mean qualified AC draw over the recent window, per direction.
+
+    Off time inside the window counts as 0 W, so the mean is what the house
+    actually consumed. Only qualified evidence counts; a gap or unqualified
+    sample is left out, never read as 0 W. A change of direction restarts the
+    window, because a heating mean says nothing about a cooling load. Not
+    persisted: after a restart the window refills.
+    """
+
+    def __init__(self, window_s: float = DRAW_WINDOW_S) -> None:
+        self.window_s = window_s
+        self.mode: str | None = None
+        self.last_ts: float | None = None
+        self.samples: deque[tuple[float, float, float]] = deque()  # (ts, dt, watts)
+
+    def observe(self, ts: float, mode: str | None, watts: float | None) -> None:
+        if mode not in (MODE_COOL, MODE_HEAT) or mode != self.mode:
+            self.samples.clear()
+            self.mode = mode if mode in (MODE_COOL, MODE_HEAT) else None
+            self.last_ts = ts
+            return
+        last, self.last_ts = self.last_ts, ts
+        value = finite_float(watts)
+        if last is not None and value is not None and ts > last:
+            self.samples.append((ts, min(ts - last, MAX_SAMPLE_GAP_S), max(value, 0.0)))
+        while self.samples and self.samples[0][0] < ts - self.window_s:
+            self.samples.popleft()
+
+    def mean_w(self, mode: str) -> float | None:
+        """Mean draw in ``mode``, or None until half the window is covered."""
+        if mode != self.mode:
+            return None
+        covered = math.fsum(dt for _, dt, _ in self.samples)
+        if covered < DRAW_MIN_COVERAGE * self.window_s:
+            return None
+        return math.fsum(dt * w for _, dt, w in self.samples) / covered

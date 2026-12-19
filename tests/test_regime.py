@@ -1,5 +1,7 @@
 """Regime policy."""
 
+import pytest
+
 from custom_components.adaptive_comfort.core import controller
 from custom_components.adaptive_comfort.core.types import (
     MODE_COOL,
@@ -183,3 +185,48 @@ def test_residual_hold_margin_aware_park_entry():
     cmd = next((c for c in d.commands if c.zone_id == "sat" and (c.head_depth_k or 0) > 0), None)
     assert cmd is not None
     assert cmd.head_depth_k == 2.5
+
+
+def test_measured_draw_decides_continuous_once_configured():
+    """A small capacity-prior load no longer forces cycling when the meter says otherwise."""
+    from dataclasses import replace
+
+    settings = Settings(hvac_mode=MODE_COOL, target=23.0, min_cool_draw_w=320.0)
+    zones = [make_zone("z1", 26.0, standing_load_w=40.0)]
+    for draw, regime in ((350.0, "continuous"), (300.0, "cycling"), (None, "cycling")):
+        d = controller.tick(
+            replace(snap(zones, 30.0, settings), ac_draw_mean_w=draw), warmed(zones)
+        )
+        assert d.diag["regime"] == regime
+
+
+def test_mild_outdoor_raises_the_cooling_floor():
+    from custom_components.adaptive_comfort.core.regime import min_draw_w
+    from custom_components.adaptive_comfort.core.types import MODE_HEAT
+
+    s = Settings(min_heat_draw_w=250.0, min_cool_draw_w=320.0, min_cool_draw_mild_w=480.0)
+    assert min_draw_w(s, MODE_HEAT, 10.0) == 250.0
+    assert min_draw_w(s, MODE_COOL, 30.0) == 320.0
+    assert min_draw_w(s, MODE_COOL, 22.0) == 480.0
+    assert min_draw_w(s, MODE_COOL, None) == 480.0  # unknown outdoor: assume the higher floor
+    assert min_draw_w(Settings(), MODE_HEAT, 10.0) is None  # unset keeps the legacy rule
+
+
+def test_draw_average_counts_off_time_and_skips_gaps():
+    from custom_components.adaptive_comfort.core.power import DRAW_WINDOW_S, DrawAverage
+    from custom_components.adaptive_comfort.core.types import MODE_HEAT
+
+    avg = DrawAverage()
+    ts = 0.0
+    avg.observe(ts, MODE_HEAT, None)
+    for k in range(int(DRAW_WINDOW_S / 60)):
+        ts += 60.0
+        # 25% duty at 1000 W, with an unqualified sample every 10 minutes.
+        watts = None if k % 10 == 9 else (1000.0 if k % 4 == 0 else 0.0)
+        avg.observe(ts, MODE_HEAT, watts)
+    kept = [k for k in range(int(DRAW_WINDOW_S / 60)) if k % 10 != 9]
+    expected = 1000.0 * sum(1 for k in kept if k % 4 == 0) / len(kept)
+    assert avg.mean_w(MODE_HEAT) == pytest.approx(expected, rel=0.02)
+    assert avg.mean_w(MODE_COOL) is None
+    avg.observe(ts + 60.0, MODE_COOL, 500.0)  # a new direction restarts the window
+    assert avg.mean_w(MODE_COOL) is None

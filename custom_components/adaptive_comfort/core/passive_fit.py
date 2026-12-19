@@ -1099,9 +1099,33 @@ class PassiveFit:
             return fit
         return cls(theta, PRIOR_LEGACY)
 
+    def k_out_unbounded(self) -> float | None:
+        """k_out the committed data wants without its physical floor (diagnostic).
+
+        At the floor, a negative value means the outdoor term is confounded
+        with the constant gain or house mixing; a small positive one means
+        the envelope coupling is genuinely below the floor.
+        """
+        if not self.solution.at_bound[0] or not self.committed.stats.count:
+            return None
+        prior = self.committed_response_prior or self.prior_mean
+        if self.committed_mixing_prior is not None:
+            prior = (prior[0], self.committed_mixing_prior, *prior[2:])
+        solution = solve_box_ridge(
+            self.committed.stats,
+            noise_var=self.solve_noise_var,
+            prior_mean=prior,
+            prior_precision=PRIOR_PRECISION,
+            lower=(-K_MAX, *THETA_LOWER[1:]),
+            upper=THETA_UPPER,
+        )
+        return None if solution is None else solution.theta[0]
+
     def diagnostics(self) -> dict:
         reliability, withheld = self.reliability.assess()
         cov = self.solution.covariance
+        sd = [math.sqrt(max(cov[i][i], 0.0)) for i in range(N_PARAMS)]
+        unbounded = self.k_out_unbounded()
         box_out, box_house = self.committed.envelope.validation_box()
         skill = self.reliability.skill
         return {
@@ -1115,6 +1139,13 @@ class PassiveFit:
             "theta": {n: round(v, 5) for n, v in zip(THETA_NAMES, self.theta, strict=True)},
             "std": {n: round(math.sqrt(max(cov[i][i], 0.0)), 5) for i, n in enumerate(THETA_NAMES)},
             "at_bound": [n for n, b in zip(THETA_NAMES, self.solution.at_bound, strict=True) if b],
+            "k_out_unbounded_h": None if unbounded is None else round(unbounded, 4),
+            # How strongly k_out trades off against each other parameter.
+            "k_out_correlation": {
+                n: round(cov[0][i] / (sd[0] * sd[i]), 3) if sd[0] * sd[i] > 0 else None
+                for i, n in enumerate(THETA_NAMES)
+                if i
+            },
             "identification": round(self.identification(), 3),
             "condition": round(self.solution.condition, 1),
             "noise_std_k_per_h": round(math.sqrt(self.noise_var), 3),

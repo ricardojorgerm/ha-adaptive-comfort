@@ -447,3 +447,22 @@ def test_temporary_window_opening_does_not_redefine_outdoor_coupling(minutes):
     assert fit.theta[1] == pytest.approx(TRUTH.k_mix, abs=0.01)
     assert fit.theta[2] == pytest.approx(TRUTH.a0, abs=0.02)
     assert fit.delivery_basis_problem() is None
+
+
+def test_k_out_floor_diagnostic_reports_what_the_data_wants():
+    """At the floor, diagnostics say how far below it the data pulls k_out."""
+    import math as _m
+
+    from custom_components.adaptive_comfort.core.passive_fit import K_MIN
+
+    fit = PassiveFit()
+    assert fit.diagnostics()["k_out_unbounded_h"] is None
+    # A room that cools much less than its outdoor contrast implies.
+    for interval in passive_intervals(Truth(k_out=-0.04), hours=72):
+        fit.observe(interval)
+    diag = fit.diagnostics()
+    assert diag["theta"]["k_out_h"] == pytest.approx(K_MIN)
+    assert "k_out_h" in diag["at_bound"]
+    assert diag["k_out_unbounded_h"] < K_MIN
+    assert all(v is None or -1 <= v <= 1 for v in diag["k_out_correlation"].values())
+    assert not _m.isnan(diag["k_out_unbounded_h"])

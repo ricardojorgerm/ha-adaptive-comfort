@@ -345,6 +345,12 @@ and test both disruption and recovery.
   start, for `WINDOW_GRACE_S`), `continuous` when aggregate
   `standing_load_w` can feed `REGIME_CONT_LOAD_FRACTION` of `REGIME_FLOOR_PER_HEAD_THERMAL_W
   × total heads` (~160 W/head — West 2-head night loads sit on this edge), else `cycling`.
+  That standing load is capacity-prior-scaled. When the owner sets the outdoor unit's
+  minimum continuous draw (`min_heat_draw_w` / `min_cool_draw_w`, plus
+  `min_cool_draw_mild_w` at or below `cool_mild_outdoor_c` or with unknown outdoor),
+  the measured 2 h mean qualified AC draw in the elected direction
+  (`power.DrawAverage`, off time counts as 0 W, gaps excluded, restarts on a direction
+  change) replaces it: `continuous` once it reaches the floor, else `cycling`.
   `auto_regime` off restores pre-regime semantics exactly. Heat shares the `continuous` path
   when load can feed the floor; `ventilate` remains cool-only. Opt-in `night_ventilate`
   (22:00–08:00) widens the ventilate margin to 0 K and suppresses continuous when outdoor

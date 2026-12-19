@@ -41,6 +41,10 @@ _RANGES = {
     "shed_restore_pct": (0.3, 0.95),
     "adaptive_blend": (0, 1),
     "fan_floor_per_head_w": (20, 120),
+    "min_heat_draw_w": (0, 3000),
+    "min_cool_draw_w": (0, 3000),
+    "min_cool_draw_mild_w": (0, 3000),
+    "cool_mild_outdoor_c": (0, 40),
 }
 _PRESETS = (PRESET_NONE, PRESET_AWAY, PRESET_BOOST, PRESET_ECO, PRESET_MANUAL)
 

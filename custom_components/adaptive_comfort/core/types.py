@@ -256,6 +256,16 @@ class Settings:
     prefer_continuous: bool = False
     # Per-open-head electrical fan floor (W). Gate = 20 + this * heads.
     fan_floor_per_head_w: float = 55.0
+    # Outdoor unit's minimum continuous draw (W, datasheet or measured). When
+    # set (> 0), the regime goes continuous once the recent measured AC draw
+    # reaches it: the load can sustain the compressor at minimum speed.
+    # 0 keeps the capacity-prior standing-load rule.
+    min_heat_draw_w: float = 0.0
+    min_cool_draw_w: float = 0.0
+    # Many units raise their cooling floor in mild outdoor air (e.g. at or
+    # below 22 °C). 0 reuses min_cool_draw_w.
+    min_cool_draw_mild_w: float = 0.0
+    cool_mild_outdoor_c: float = 22.0
     # Hold mechanical conditioning briefly while the user is expected to ventilate manually.
     window_suggest: bool = False
     hvac_mode: str = MODE_AUTO
@@ -410,6 +420,9 @@ class HouseSnapshot:
     # 24 h compressor start rate (StartCounter.per_hour). Tevap-loading
     # helpers roll back above TEVAP_STARTS_MAX.
     starts_per_hour: float | None = None
+    # Recent qualified mean AC draw (W) in the elected direction
+    # (power.DrawAverage); None until the window is covered.
+    ac_draw_mean_w: float | None = None
     # Direction-specific inputs (M6); empty → legacy flat fields above.
     mode_inputs: Mapping[str, ModeInputs] = field(default_factory=dict)
     # False on same-sample callbacks (user intent, meter react): decide and

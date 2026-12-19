@@ -359,6 +359,7 @@ class AdaptiveComfortRuntime:
         self.electrical = power.ElectricalTracker()
         self._tick_electrical: power.ElectricalEvidence | None = None
         self.starts = power.StartCounter()
+        self.draw = power.DrawAverage()
         # House COP: aligned ratio-of-sums windows filed into mode-split ledgers.
         self.cop = cop.CopLedgers()
         self.cop_window = cop.CopAccumulator()
@@ -1067,6 +1068,7 @@ class AdaptiveComfortRuntime:
                 self._sample_head_states(now_ts)
                 self._sample_power(now_ts, local_hour)
                 self._tick_electrical = self.electrical.latest
+                self.draw.observe(now_ts, self.controller_state.mode, self._tick_electrical.p_ac_w)
                 counter_wh = self._sample_energy()
                 self._sample_house(now_ts, local_hour)
                 self._sample_zone_environment(now_ts, local_hour)
@@ -1929,6 +1931,7 @@ class AdaptiveComfortRuntime:
             compression_floor_w=self.electrical.latest.floor_w,
             compression_active=self.electrical.latest.compressing,
             starts_per_hour=self.starts.per_hour(now_ts),
+            ac_draw_mean_w=self.draw.mean_w(self.controller_state.mode),
         )
 
     @property
@@ -2366,6 +2369,9 @@ class AdaptiveComfortRuntime:
             "house_cop": self.cop_window.publication(time.time()),
             "cop_ledgers": self.cop.summary(time.time()),
             "compressor_starts_per_hour_24h": round(self.starts.per_hour(time.time()), 2),
+            "ac_draw_mean_w": None
+            if (draw := self.draw.mean_w(self.controller_state.mode)) is None
+            else round(draw, 1),
             "compressor_starts_by_state_24h": self.starts.by_state(time.time()),
             "controller_diag": self.last_diag,
             "predictive": self.prediction.status,

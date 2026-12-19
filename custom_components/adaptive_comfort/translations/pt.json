@@ -362,7 +362,11 @@
       "shed_restore": { "name": "Limite para repor conforto" },
       "adaptive_blend": { "name": "Peso da adaptação sazonal" },
       "comfort_offset": { "name": "Desvio de conforto" },
-      "fan_floor_per_head": { "name": "Piso de ventilador por cabeça aberta" }
+      "fan_floor_per_head": { "name": "Piso de ventilador por cabeça aberta" },
+      "min_heat_draw": { "name": "Consumo mínimo em aquecimento (contínuo)" },
+      "min_cool_draw": { "name": "Consumo mínimo em arrefecimento (contínuo)" },
+      "min_cool_draw_mild": { "name": "Consumo mínimo em arrefecimento com exterior ameno" },
+      "cool_mild_outdoor": { "name": "Limite de exterior ameno para arrefecimento" }
     },
     "switch": {
       "coordination": { "name": "Coordenação multi-split" },

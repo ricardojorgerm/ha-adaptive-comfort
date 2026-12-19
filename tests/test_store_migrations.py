@@ -186,6 +186,21 @@ def drop_settling_check(saved: dict) -> None:
         saved["zones"]["room"]["thermal"][key].pop("settling_check")
 
 
+DRAW_SETTINGS = (
+    "min_heat_draw_w",
+    "min_cool_draw_w",
+    "min_cool_draw_mild_w",
+    "cool_mild_outdoor_c",
+)
+
+
+def drop_draw_settings(saved: dict) -> dict:
+    """What 6d1a606 and earlier write back: they ignore unknown settings."""
+    for key in DRAW_SETTINGS:
+        saved["settings"].pop(key, None)
+    return saved
+
+
 def populated(hass):
     """A current-schema runtime with evidence in each versioned section under test."""
     rt = restored(hass, released("f28ebb8"))
@@ -347,7 +362,7 @@ async def test_joint_trajectory_upgrade_downgrade_and_isolated_corruption(hass):
     original = released("8660015")
     rt = restored(hass, original)
     assert_user_state(rt)
-    assert rt._persist() == original
+    assert drop_draw_settings(rt._persist()) == original
     tm = rt.zones["room"].model
     assert not tm.shutdowns[True].curves
     tm.shutdowns[True] = collect(2)
@@ -357,7 +372,23 @@ async def test_joint_trajectory_upgrade_downgrade_and_isolated_corruption(hass):
     assert again.zones["room"].model.shutdowns[True].result is None
     # The outgoing reader ignores the optional key when saving again.
     curves = saved.pop("shutdowns")
-    assert restored(hass, saved)._persist() == original
+    assert drop_draw_settings(restored(hass, saved)._persist()) == original
     curves["room"]["open"]["curves"][0][1][0][0] = float("nan")
     saved["shutdowns"] = curves
-    assert restored(hass, saved)._persist() == original
+    assert drop_draw_settings(restored(hass, saved)._persist()) == original
+
+
+async def test_minimum_draw_settings_upgrade_round_trip_and_downgrade(hass):
+    original = released("8660015")
+    rt = restored(hass, original)
+    s = rt.settings
+    assert (s.min_heat_draw_w, s.min_cool_draw_w, s.min_cool_draw_mild_w) == (0.0, 0.0, 0.0)
+    assert s.cool_mild_outdoor_c == 22.0
+    s.min_heat_draw_w, s.min_cool_draw_mild_w = 250.0, 480.0
+    saved = json.loads(json.dumps(rt._persist(), allow_nan=False))
+    again = restored(hass, saved)
+    assert (again.settings.min_heat_draw_w, again.settings.min_cool_draw_mild_w) == (250.0, 480.0)
+    # Out-of-range values reset alone; the outgoing reader ignores the keys.
+    saved["settings"]["min_cool_draw_w"] = -5
+    assert restored(hass, saved).settings.min_cool_draw_w == 0.0
+    assert drop_draw_settings(restored(hass, original)._persist()) == original

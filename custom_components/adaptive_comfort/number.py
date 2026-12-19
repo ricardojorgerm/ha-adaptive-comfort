@@ -7,7 +7,7 @@ from dataclasses import dataclass
 
 from homeassistant.components.number import NumberEntity, NumberEntityDescription, NumberMode
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import UnitOfPower
+from homeassistant.const import UnitOfPower, UnitOfTemperature
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
@@ -121,6 +121,54 @@ HOUSE_NUMBERS: tuple[SettingNumberDescription, ...] = (
         entity_category=EntityCategory.CONFIG,
         get_fn=lambda s: s.fan_floor_per_head_w,
         set_fn=lambda s, v: setattr(s, "fan_floor_per_head_w", v),
+    ),
+    SettingNumberDescription(
+        key="min_heat_draw",
+        translation_key="min_heat_draw",
+        native_min_value=0,
+        native_max_value=3000,
+        native_step=10,
+        native_unit_of_measurement=UnitOfPower.WATT,
+        mode=NumberMode.BOX,
+        entity_category=EntityCategory.CONFIG,
+        get_fn=lambda s: s.min_heat_draw_w,
+        set_fn=lambda s, v: setattr(s, "min_heat_draw_w", v),
+    ),
+    SettingNumberDescription(
+        key="min_cool_draw",
+        translation_key="min_cool_draw",
+        native_min_value=0,
+        native_max_value=3000,
+        native_step=10,
+        native_unit_of_measurement=UnitOfPower.WATT,
+        mode=NumberMode.BOX,
+        entity_category=EntityCategory.CONFIG,
+        get_fn=lambda s: s.min_cool_draw_w,
+        set_fn=lambda s, v: setattr(s, "min_cool_draw_w", v),
+    ),
+    SettingNumberDescription(
+        key="min_cool_draw_mild",
+        translation_key="min_cool_draw_mild",
+        native_min_value=0,
+        native_max_value=3000,
+        native_step=10,
+        native_unit_of_measurement=UnitOfPower.WATT,
+        mode=NumberMode.BOX,
+        entity_category=EntityCategory.CONFIG,
+        get_fn=lambda s: s.min_cool_draw_mild_w,
+        set_fn=lambda s, v: setattr(s, "min_cool_draw_mild_w", v),
+    ),
+    SettingNumberDescription(
+        key="cool_mild_outdoor",
+        translation_key="cool_mild_outdoor",
+        native_min_value=0,
+        native_max_value=40,
+        native_step=0.5,
+        native_unit_of_measurement=UnitOfTemperature.CELSIUS,
+        mode=NumberMode.BOX,
+        entity_category=EntityCategory.CONFIG,
+        get_fn=lambda s: s.cool_mild_outdoor_c,
+        set_fn=lambda s, v: setattr(s, "cool_mild_outdoor_c", v),
     ),
 )
 

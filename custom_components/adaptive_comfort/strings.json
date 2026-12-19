@@ -465,6 +465,18 @@
       },
       "fan_floor_per_head": {
         "name": "Fan floor per open head"
+      },
+      "min_heat_draw": {
+        "name": "Minimum heating draw (continuous)"
+      },
+      "min_cool_draw": {
+        "name": "Minimum cooling draw (continuous)"
+      },
+      "min_cool_draw_mild": {
+        "name": "Minimum cooling draw in mild outdoor air"
+      },
+      "cool_mild_outdoor": {
+        "name": "Mild outdoor limit for cooling floor"
       }
     },
     "switch": {

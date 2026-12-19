@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from .types import MODE_COOL, MODE_HEAT, ControllerState, HouseSnapshot
+from .types import MODE_COOL, MODE_HEAT, ControllerState, HouseSnapshot, Settings
 
 # Regime policy thresholds. The compressor cannot run below its floor; the
 # only question is who duty-cycles it. When the aggregate standing load can
@@ -25,6 +25,24 @@ NIGHT_SKIP_CONT_K = 2.0  # outdoor within this of coolest → prefer cycling ove
 
 def _is_night(local_hour: float) -> bool:
     return local_hour >= NIGHT_START_H or local_hour < NIGHT_END_H
+
+
+def min_draw_w(settings: Settings, mode: str, t_out: float | None) -> float | None:
+    """Configured minimum continuous draw for ``mode``; None when unset.
+
+    Cooling in mild outdoor air uses the raised floor; with no trusted outdoor
+    reading the higher of the two is assumed.
+    """
+    if mode == MODE_HEAT:
+        floor = settings.min_heat_draw_w
+    elif mode == MODE_COOL:
+        floor = settings.min_cool_draw_w
+        mild = settings.min_cool_draw_mild_w
+        if mild > 0.0 and (t_out is None or t_out <= settings.cool_mild_outdoor_c):
+            floor = max(floor, mild)
+    else:
+        return None
+    return floor if floor > 0.0 else None
 
 
 def _select_regime(snap: HouseSnapshot, mode: str, centers: dict[str, float]) -> str:
@@ -50,6 +68,12 @@ def _select_regime(snap: HouseSnapshot, mode: str, centers: dict[str, float]) ->
             and snap.t_out <= coolest + NIGHT_SKIP_CONT_K
         ):
             return "cycling"
+    floor_w = min_draw_w(s, mode, None if snap.t_out_synthetic else snap.t_out)
+    if floor_w is not None:
+        # Measured: the house has been drawing at least what the compressor
+        # needs at its minimum speed, so it can modulate instead of bursting.
+        draw = snap.ac_draw_mean_w
+        return "continuous" if draw is not None and draw >= floor_w else "cycling"
     total_load = sum(z.standing_load_w or 0.0 for z in snap.zones if z.enabled)
     total_heads = sum(z.n_rooms for z in snap.zones if z.enabled)
     if total_heads > 0 and total_load >= (
