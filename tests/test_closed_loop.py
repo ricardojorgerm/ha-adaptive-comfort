@@ -7,7 +7,7 @@ without violating min-on / min-off cycling guards.
 
 import itertools
 
-from custom_components.adaptive_comfort.core import controller
+from custom_components.adaptive_comfort.core import controller, plant
 from custom_components.adaptive_comfort.core.simulator import SimHouse, SimRoom
 from custom_components.adaptive_comfort.core.types import (
     MODE_AUTO,
@@ -115,7 +115,7 @@ def test_cold_start_summer_day_controls_decently():
             if reason1 in ("fan_assist", "fan_off") or reason2 in ("fan_assist", "fan_off"):
                 continue
             gap_min = (t2 - t1) / 60.0
-            minimum = settings.min_off_min if not on1 else controller.ZONE_CHATTER_S / 60.0
+            minimum = settings.min_off_min if not on1 else plant.ZONE_CHATTER_S / 60.0
             assert gap_min >= minimum - 1e-6, f"{name}: {gap_min:.1f} min violates guard"
 
 

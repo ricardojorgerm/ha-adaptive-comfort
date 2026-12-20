@@ -1,10 +1,19 @@
-from custom_components.adaptive_comfort.core import controller
+from custom_components.adaptive_comfort.core import (
+    controller,
+    demand,
+    head_depth,
+    hold_limits,
+    modulation,
+    quiet_night,
+    tick_context,
+)
 from custom_components.adaptive_comfort.core.types import (
     MODE_AUTO,
     MODE_COOL,
     MODE_HEAT,
     MODE_OFF,
     ControllerState,
+    HeadSetting,
     HouseSnapshot,
     Settings,
     ZoneSnapshot,
@@ -42,8 +51,8 @@ def warmed_state(zones, now=NOW):
     """State whose min-off timers have long expired."""
     state = ControllerState()
     for zone in zones:
-        state.zone_since[zone.zone_id] = now - 7200.0
-        state.zone_on[zone.zone_id] = zone.is_on
+        state.zone(zone.zone_id).since = now - 7200.0
+        state.zone(zone.zone_id).on = zone.is_on
     state.mode_since = now - 24 * 3600.0
     return state
 
@@ -84,11 +93,11 @@ def test_manual_emits_no_commands_but_keeps_want():
     snap = make_snapshot([zone], settings)
     state = warmed_state([zone])
     state.mode = MODE_COOL
-    state.zone_parked_since["bed"] = NOW
+    state.zone("bed").parked_since = NOW
     decision = controller.tick(snap, state)
     assert decision.commands == []
     assert decision.diag["want"]["bed"] == "demand"
-    assert "bed" not in state.zone_parked_since  # parks cleared
+    assert state.zone("bed").parked_since is None  # parks cleared
 
 
 def test_manual_with_hvac_off_still_force_stops():
@@ -110,7 +119,7 @@ def test_manual_does_not_shed():
     zone = make_zone("bed", 26.0, is_on=True, draw_w=1200.0)
     snap = make_snapshot([zone], settings, p_demand=3400.0, shed_urgent=True)
     state = warmed_state([zone])
-    state.zone_on["bed"] = True
+    state.zone("bed").on = True
     decision = controller.tick(snap, state)
     assert decision.commands == []
     assert state.shed == {}
@@ -120,7 +129,7 @@ def test_disabling_shedding_reports_inactive_on_the_same_tick():
     settings = Settings(hvac_mode=MODE_AUTO, shedding_enabled=False)
     zone = make_zone("bed", 26.0, is_on=True, draw_w=1200.0)
     state = warmed_state([zone])
-    state.zone_on["bed"] = True
+    state.zone("bed").on = True
     state.shed["bed"] = NOW - 10.0
     decision = controller.tick(make_snapshot([zone], settings, p_demand=2000.0), state)
     assert state.shed == {}
@@ -135,13 +144,13 @@ def test_manual_clears_latched_shed_and_fan_keeps_coil_clock():
     snap = make_snapshot([zone], settings, p_demand=2000.0)
     state = warmed_state([zone])
     state.shed["bed"] = NOW - 10.0
-    state.zone_fan["bed"] = True
+    state.zone("bed").fan = True
     state.last_shed_action = NOW - 5.0
     decision = controller.tick(snap, state)
     assert decision.commands == []
     assert state.shed == {}
-    assert state.zone_fan == {}
-    assert state.zone_last_cool.get("bed") == NOW
+    assert state.zone_values("fan") == {}
+    assert state.zone("bed").last_cool == NOW
 
 
 def test_manual_does_not_flip_mode_on_cooling_overshoot():
@@ -275,7 +284,7 @@ def test_quiet_night_recruits_sleeper_after_extended_cover():
     east = make_zone("east", 20.3, occupied=True, is_on=True)
     snap = make_snapshot([bed, east], settings, local_hour=23.0)
     state = warmed_state([bed, east])
-    state.zone_on["east"] = True
+    state.zone("east").on = True
     decision = controller.tick(snap, state)
     by_zone = {c.zone_id: c for c in decision.commands}
     assert by_zone["bed"].hvac_mode == MODE_COOL
@@ -315,7 +324,7 @@ def test_quiet_night_widens_sleeper_band_only():
     decision = controller.tick(snap, state)
     blo, bhi = decision.diag["bands"]["bed"]
     elo, ehi = decision.diag["bands"]["east"]
-    extra = controller.QUIET_NIGHT_WIDEN_K
+    extra = quiet_night.QUIET_NIGHT_WIDEN_K
     assert abs(bhi - (ehi + extra)) < 1e-9
     assert abs(blo - (elo - extra)) < 1e-9
 
@@ -402,8 +411,8 @@ def test_min_off_blocks_restart():
     zone = make_zone("bed", 25.0)
     snap = make_snapshot([zone])
     state = ControllerState()
-    state.zone_on["bed"] = False
-    state.zone_since["bed"] = NOW - 120.0  # turned off 2 min ago, min_off=10
+    state.zone("bed").on = False
+    state.zone("bed").since = NOW - 120.0  # turned off 2 min ago, min_off=10
     decision = controller.tick(snap, state)
     assert not any(c.zone_id == "bed" and c.hvac_mode == MODE_COOL for c in decision.commands)
 
@@ -424,23 +433,25 @@ def test_plant_min_on_served_by_residual_park():
     settings = Settings(hvac_mode=MODE_COOL, min_on_min=20.0, park_learning=True, multisplit=True)
     snap = make_snapshot([zone], settings, p_ac=400.0, compression_floor_w=75.0)
     state = ControllerState()
-    state.zone_on["bed"] = True
-    state.zone_since["bed"] = NOW - 300.0  # zone chatter cleared; plant min_on has not
+    state.zone("bed").on = True
+    state.zone("bed").since = NOW - 300.0  # zone chatter cleared; plant min_on has not
     state.plant_compress_since = NOW - 300.0
     decision = controller.tick(snap, state)
     assert not any(c.hvac_mode == MODE_OFF for c in decision.commands)
     assert (
         any((c.head_depth_k or 0) > 0 for c in decision.commands)
-        or "bed" in decision.state.zone_parked_since
+        or decision.state.zone("bed").parked_since is not None
     )
     # After plant min_on elapses, hard off is allowed.
     state = decision.state
-    state.zone_last_cmd["bed"] = 0.0
+    state.zone("bed").last_cmd = 0.0
     state.plant_compress_since = NOW - 1300.0
     snap2 = make_snapshot([zone], settings, p_ac=40.0, compression_floor_w=75.0)
     # Clear park session to exercise the off path.
-    state.zone_parked_since.clear()
-    state.zone_park_margin.clear()
+    for room in state.zones.values():
+        room.parked_since = None
+        if room.holding:
+            room.setting = None
     decision = controller.tick(snap2, state)
     assert any(c.hvac_mode == MODE_OFF for c in decision.commands)
 
@@ -491,8 +502,8 @@ def test_forced_off_ignores_min_on():
     settings = Settings(hvac_mode=MODE_OFF)
     snap = make_snapshot([zone], settings)
     state = ControllerState()
-    state.zone_on["bed"] = True
-    state.zone_since["bed"] = NOW - 60.0
+    state.zone("bed").on = True
+    state.zone("bed").since = NOW - 60.0
     decision = controller.tick(snap, state)
     assert any(c.zone_id == "bed" and c.hvac_mode == MODE_OFF for c in decision.commands)
 
@@ -509,8 +520,8 @@ def test_shedding_prefers_unoccupied_and_overrides_min_on():
         p_grid_over_since=30.0,
     )
     state = warmed_state([living, guest])
-    state.zone_on = {"living": True, "guest": True}
-    state.zone_since = {"living": NOW - 60.0, "guest": NOW - 60.0}  # both just started
+    state.zone("living").on = state.zone("guest").on = True
+    state.zone("living").since = state.zone("guest").since = NOW - 60.0  # both just started
     decision = controller.tick(snap, state)
     off = [c.zone_id for c in decision.commands if c.hvac_mode == MODE_OFF]
     assert off == ["guest"]
@@ -529,7 +540,7 @@ def test_urgent_shedding_drops_all_active_zones():
         shed_urgent=True,
     )
     state = warmed_state([living, guest])
-    state.zone_on = {"living": True, "guest": True}
+    state.zone("living").on = state.zone("guest").on = True
     decision = controller.tick(snap, state)
     off = {c.zone_id for c in decision.commands if c.hvac_mode == MODE_OFF}
     assert off == {"living", "guest"}
@@ -566,10 +577,10 @@ def test_disabled_zone_ignored():
 
 
 def test_quantize_setpoint():
-    assert controller.quantize_setpoint(22.4) == 22.5
-    assert controller.quantize_setpoint(22.24) == 22.0
-    assert controller.quantize_setpoint(35.0) == 30.0
-    assert controller.quantize_setpoint(10.0) == 16.0
+    assert head_depth.quantize_setpoint(22.4) == 22.5
+    assert head_depth.quantize_setpoint(22.24) == 22.0
+    assert head_depth.quantize_setpoint(35.0) == 30.0
+    assert head_depth.quantize_setpoint(10.0) == 16.0
 
 
 def test_heating_demand_in_winter():
@@ -585,7 +596,7 @@ def test_heating_demand_in_winter():
     center = comfort.band_center(settings, 11.0)
     lo, _hi = comfort.zone_band(settings, center, None, None)
     expected = comfort.hold_edge_setpoint(MODE_HEAT, lo, _hi, conditioning=False)
-    assert abs(by_zone["bed"].setpoint - controller.quantize_setpoint(expected)) < 0.01
+    assert abs(by_zone["bed"].setpoint - head_depth.quantize_setpoint(expected)) < 0.01
 
 
 def test_mixing_free_ride_in_band_hold():
@@ -604,8 +615,8 @@ def test_mixing_free_ride_in_band_hold():
     settings = Settings(hvac_mode=MODE_COOL)
     snap = make_snapshot([lead, rider], settings)
     state = warmed_state([lead, rider])
-    state.zone_since["east"] = NOW - 3600.0
-    state.zone_on["east"] = True
+    state.zone("east").since = NOW - 3600.0
+    state.zone("east").on = True
     decision = controller.tick(snap, state)
     assert "west" in decision.diag.get("free_riders", [])
     assert decision.diag["want"]["west"] == "free_ride"
@@ -627,8 +638,8 @@ def test_mixing_free_ride_oob_needs_pull_down():
     snap = make_snapshot([lead, rider], settings)
     state = warmed_state([lead, rider])
     # Sibling on for hours — transport grace expired.
-    state.zone_since["east"] = NOW - 3600.0
-    state.zone_on["east"] = True
+    state.zone("east").since = NOW - 3600.0
+    state.zone("east").on = True
     decision = controller.tick(snap, state)
     assert "west" not in decision.diag.get("free_riders", [])
     assert decision.diag["want"]["west"] == "demand"
@@ -649,8 +660,8 @@ def test_mixing_free_ride_oob_when_float_enters_band():
     settings = Settings(hvac_mode=MODE_COOL)
     snap = make_snapshot([lead, rider], settings)
     state = warmed_state([lead, rider])
-    state.zone_since["east"] = NOW - 3600.0
-    state.zone_on["east"] = True
+    state.zone("east").since = NOW - 3600.0
+    state.zone("east").on = True
     decision = controller.tick(snap, state)
     assert "west" in decision.diag.get("free_riders", [])
     assert decision.diag["want"]["west"] == "free_ride"
@@ -671,8 +682,8 @@ def test_mixing_free_ride_transport_grace():
     settings = Settings(hvac_mode=MODE_COOL)
     snap = make_snapshot([lead, rider], settings)
     state = warmed_state([lead, rider])
-    state.zone_on["east"] = True
-    state.zone_since["east"] = NOW - 60.0  # inside FREE_RIDE_TRANSPORT_GRACE_S
+    state.zone("east").on = True
+    state.zone("east").since = NOW - 60.0  # inside FREE_RIDE_TRANSPORT_GRACE_S
     decision = controller.tick(snap, state)
     assert "west" in decision.diag.get("free_riders", [])
     assert decision.diag["want"]["west"] == "free_ride"
@@ -697,14 +708,14 @@ def test_prefer_continuous_elects_anchor_and_parks():
     )
     snap = make_snapshot([zone], settings)
     state = warmed_state([zone])
-    state.zone_on["east"] = True
+    state.zone("east").on = True
     decision = controller.tick(snap, state)
     assert decision.state.anchor_zone == "east"
     assert decision.diag["want"]["east"] == "anchor"
     # Satisfied anchor must park (residual), not track a demand setpoint.
     assert (
         any((c.head_depth_k or 0) > 0 for c in decision.commands)
-        or "east" in decision.state.zone_parked_since
+        or decision.state.zone("east").parked_since is not None
     )
     assert not any(
         c.zone_id == "east"
@@ -743,14 +754,14 @@ def test_prefer_continuous_handoff_when_sibling_covers():
     )
     snap = make_snapshot([west, east], settings)
     state = warmed_state([west, east])
-    state.zone_on["west"] = True
+    state.zone("west").on = True
     state.anchor_zone = "west"
     state.anchor_since = NOW - 600.0
-    state.zone_parked_since["west"] = NOW - 600.0
-    state.zone_park_margin["west"] = 2.0
+    state.zone("west").parked_since = NOW - 600.0
+    state.zone("west").setting = HeadSetting(2.0)
     decision = controller.tick(snap, state)
     assert decision.state.anchor_zone is None
-    assert "west" not in decision.state.zone_parked_since
+    assert decision.state.zone("west").parked_since is None
     # East should be wanted on as demand.
     assert decision.diag["want"]["east"] == "demand"
 
@@ -761,7 +772,7 @@ def test_plant_compress_debounce_survives_brief_dip():
     zone = make_zone("bed", 22.5, is_on=True, head_state="cooling", free_float=[22.5] * 24)
     settings = Settings(hvac_mode=MODE_COOL, min_on_min=20.0, park_learning=True, multisplit=True)
     state = warmed_state([zone])
-    state.zone_on["bed"] = True
+    state.zone("bed").on = True
     state.plant_compress_since = NOW - 300.0
     # One tick below the floor must not clear the run clock.
     snap = make_snapshot([zone], settings, p_ac=40.0, compression_floor_w=75.0)
@@ -799,17 +810,17 @@ def test_pack_stay_parks_two_in_band_heads():
     settings = Settings(hvac_mode=MODE_COOL, park_learning=True, multisplit=True)
     snap = make_snapshot([hot, ok], settings)
     state = warmed_state([hot, ok])
-    state.zone_on["hot"] = True
-    state.zone_on["ok"] = True
+    state.zone("hot").on = True
+    state.zone("ok").on = True
     decision = controller.tick(snap, state)
     assert set(decision.diag.get("pack_stay", [])) == {"hot", "ok"}
     parked = {c.zone_id for c in decision.commands if (c.head_depth_k or 0) > 0} | set(
-        decision.state.zone_parked_since
+        decision.state.zone_values("parked_since")
     )
     assert "hot" in parked and "ok" in parked
     assert not any(c.hvac_mode == MODE_OFF for c in decision.commands)
     for zid in ("hot", "ok"):
-        depth = decision.state.zone_head_depth_k.get(zid, 0.0)
+        depth = decision.state.zone(zid).head_depth_k or 0.0
         assert depth < 1.0
 
 
@@ -836,11 +847,11 @@ def test_prefer_continuous_keeps_pack_not_one_leftover():
     )
     snap = make_snapshot([east, west], settings)
     state = warmed_state([east, west])
-    state.zone_on["east"] = True
-    state.zone_on["west"] = True
+    state.zone("east").on = True
+    state.zone("west").on = True
     decision = controller.tick(snap, state)
     parked = {c.zone_id for c in decision.commands if (c.head_depth_k or 0) > 0} | set(
-        decision.state.zone_parked_since
+        decision.state.zone_values("parked_since")
     )
     assert "east" in parked and "west" in parked
     assert not any(c.hvac_mode == MODE_OFF for c in decision.commands)
@@ -914,14 +925,15 @@ def test_eco_mid_burst_does_not_kill_remaining_demand():
     east = make_zone("east", 22.6, occupied=True, is_on=True, head_state="cooling")
     snap = make_snapshot([west, east], settings)
     state = warmed_state([west, east])
-    state.zone_on["west"] = True
-    state.zone_on["east"] = True
+    state.zone("west").on = True
+    state.zone("east").on = True
     decision = controller.tick(snap, state)
     assert not decision.diag.get("energy_wait")
     assert decision.diag["want"]["west"] == "demand"
     assert not any(c.zone_id == "west" and c.hvac_mode == MODE_OFF for c in decision.commands)
     assert (
-        "east" in decision.diag.get("pack_stay", []) or "east" in decision.state.zone_parked_since
+        "east" in decision.diag.get("pack_stay", [])
+        or decision.state.zone("east").parked_since is not None
     )
     assert not any(c.zone_id == "east" and c.hvac_mode == MODE_OFF for c in decision.commands)
 
@@ -960,18 +972,18 @@ def test_mixing_does_not_peel_in_band_pack():
     settings = Settings(hvac_mode=MODE_COOL, park_learning=True, multisplit=True)
     snap = make_snapshot([west, east], settings)
     state = warmed_state([west, east])
-    state.zone_on["west"] = True
-    state.zone_on["east"] = True
-    state.zone_parked_since["west"] = NOW - 600.0
-    state.zone_parked_since["east"] = NOW - 600.0
-    state.zone_park_margin["west"] = 0.5
-    state.zone_park_margin["east"] = 0.5
-    state.zone_head_depth_k["west"] = 0.5
-    state.zone_head_depth_k["east"] = 0.5
+    state.zone("west").on = True
+    state.zone("east").on = True
+    state.zone("west").parked_since = NOW - 600.0
+    state.zone("east").parked_since = NOW - 600.0
+    state.zone("west").setting = HeadSetting(0.5)
+    state.zone("east").setting = HeadSetting(0.5)
+    state.zone("west").setting = HeadSetting(0.5)
+    state.zone("east").setting = HeadSetting(0.5)
     decision = controller.tick(snap, state)
     assert set(decision.diag.get("pack_stay", [])) == {"west", "east"}
-    assert "west" in decision.state.zone_parked_since
-    assert "east" in decision.state.zone_parked_since
+    assert decision.state.zone("west").parked_since is not None
+    assert decision.state.zone("east").parked_since is not None
     assert not any(c.hvac_mode == MODE_OFF for c in decision.commands)
 
 
@@ -980,20 +992,20 @@ def test_depth_ledger_raises_in_band_chase_cap():
         [make_zone("hot", 22.6), make_zone("ok", 22.4)],
         cop_by_depth={-0.5: 2.0, -2.0: 3.5},
     )
-    cap = controller._depth_chase_cap_k(snap, n_heads=2, in_band=True)
+    cap = hold_limits._depth_chase_cap_k(snap, n_heads=2, in_band=True)
     assert cap == 2.0
     empty = make_snapshot([make_zone("hot", 22.6)])
-    assert controller._depth_chase_cap_k(empty, n_heads=2, in_band=True) == 0.5
-    assert controller._depth_chase_cap_k(empty, n_heads=1, in_band=True) == 2.5
+    assert hold_limits._depth_chase_cap_k(empty, n_heads=2, in_band=True) == 0.5
+    assert hold_limits._depth_chase_cap_k(empty, n_heads=1, in_band=True) == 2.5
 
 
 def test_compressing_hold_stays_below_fan_type_shelf():
     zone = make_zone("ok", 22.6, park_residual_max_margin_k=2.5, park_fan_type_min_margin_k=1.0)
-    assert controller._compressing_hold_k(zone) == 0.5
+    assert hold_limits._compressing_hold_k(zone) == 0.5
     mapped = make_zone("ok", 22.6, park_residual_max_margin_k=2.0, park_residual_edge_k=2.5)
-    assert controller._compressing_hold_k(mapped) == 2.0
+    assert hold_limits._compressing_hold_k(mapped) == 2.0
     unmapped = make_zone("ok", 22.6)
-    assert controller._compressing_hold_k(unmapped) == controller.PARK_MARGIN_MAX_K
+    assert hold_limits._compressing_hold_k(unmapped) == head_depth.PARK_MARGIN_MAX_K
 
 
 def test_helper_walks_into_shallow_park_not_covering_bin():
@@ -1004,7 +1016,7 @@ def test_helper_walks_into_shallow_park_not_covering_bin():
     spacing does not re-issue the hold (frozen hold — not the
     descending-internal ladder).
     """
-    wait = controller.RESPONSE_WAIT_DEFAULT_S
+    wait = modulation.RESPONSE_WAIT_DEFAULT_S
     hot = make_zone("hot", 25.0)
     ok = make_zone(
         "ok",
@@ -1034,9 +1046,9 @@ def test_helper_walks_into_shallow_park_not_covering_bin():
         standing_load_w=80.0,
     )
     early = controller.tick(
-        make_snapshot([hot, ok_on], now=NOW + controller.COMMAND_SPACING_S), decision.state
+        make_snapshot([hot, ok_on], now=NOW + tick_context.COMMAND_SPACING_S), decision.state
     )
-    assert early.state.zone_head_depth_k["ok"] == 0.0  # response wait not yet over
+    assert early.state.zone("ok").head_depth_k == 0.0  # response wait not yet over
     snap2 = make_snapshot([hot, ok_on], now=NOW + wait)
     decision = controller.tick(snap2, early.state)
     cmd2 = {c.zone_id: c for c in decision.commands}["ok"]
@@ -1045,11 +1057,11 @@ def test_helper_walks_into_shallow_park_not_covering_bin():
     assert cmd2.head_depth_k < 2.5
     assert cmd2.setpoint == 23.0  # 22.5 + 0.5
 
-    snap3 = make_snapshot([hot, ok_on], now=NOW + wait + controller.COMMAND_SPACING_S)
+    snap3 = make_snapshot([hot, ok_on], now=NOW + wait + tick_context.COMMAND_SPACING_S)
     decision = controller.tick(snap3, decision.state)
     # Frozen park hold: spacing must not re-issue SP = internal + depth.
     assert not any(c.zone_id == "ok" for c in decision.commands)
-    assert decision.state.zone_head_depth_k["ok"] == 0.5
+    assert decision.state.zone("ok").head_depth_k == 0.5
 
     racing = make_zone(
         "ok",
@@ -1071,24 +1083,22 @@ def test_helper_walks_into_shallow_park_not_covering_bin():
 
 def test_idle_mapped_ceiling_is_park_margin_not_depth_max():
     zone = make_zone("ok", 22.6, park_margin_bins={"3.0": [0.0, 0.5, 20.0]})
-    assert controller._hysteresis_ceiling_k(zone) == controller.PARK_MARGIN_K
+    assert hold_limits._hysteresis_ceiling_k(zone) == head_depth.PARK_MARGIN_K
 
 
 def test_present_breach_is_demand_whatever_the_forecast():
     """A run's worth is the planner's call; the conservative policy starts."""
     lo, hi = 23.01, 24.21
     recovering = make_zone("east", 24.49, free_float=[24.49, 24.10, 23.90] + [23.80] * 21)
-    assert controller._wants_conditioning(recovering, lo, hi, MODE_COOL, 30.0)
-    assert controller._wants_conditioning(make_zone("bed", 25.0), 21.8, 23.2, MODE_COOL, 20.0)
+    assert demand._wants_conditioning(recovering, lo, hi, MODE_COOL, 30.0)
+    assert demand._wants_conditioning(make_zone("bed", 25.0), 21.8, 23.2, MODE_COOL, 20.0)
 
 
 def test_in_band_advance_fires_on_a_trusted_forecast():
     zone_in = make_zone("z1", 23.2, free_float=(23.2, 23.5, 24.5, 25.0) + (25.0,) * 20)
-    assert controller._wants_conditioning(
-        zone_in, 22.5, 23.9, MODE_COOL, 20.0, cop_timing="advance"
-    )
+    assert demand._wants_conditioning(zone_in, 22.5, 23.9, MODE_COOL, 20.0, cop_timing="advance")
     untrusted = make_zone("z1", 23.2, free_float=zone_in.free_float, free_float_trusted=False)
-    assert not controller._wants_conditioning(
+    assert not demand._wants_conditioning(
         untrusted, 22.5, 23.9, MODE_COOL, 20.0, cop_timing="advance"
     )
 
@@ -1221,8 +1231,8 @@ def test_tevap_recruits_free_rider():
     settings = Settings(hvac_mode=MODE_COOL)
     snap = make_snapshot([lead, rider], settings, cop_by_head_count_banded=TEVAP_COP)
     state = warmed_state([lead, rider])
-    state.zone_since["east"] = NOW - 3600.0
-    state.zone_on["east"] = True
+    state.zone("east").since = NOW - 3600.0
+    state.zone("east").on = True
     decision = controller.tick(snap, state)
     assert "west" in decision.diag.get("tevap_helpers", [])
     assert decision.diag["want"]["west"] == "helper"
@@ -1273,8 +1283,8 @@ def test_tevap_residual_hold_recruits_off_coil():
     snap = make_snapshot([hold, edge], settings, cop_by_head_count_banded=TEVAP_COP)
     state = warmed_state([hold, edge])
     state.mode = MODE_COOL
-    state.zone_parked_since["hold"] = NOW - 700.0
-    state.zone_on["hold"] = True
+    state.zone("hold").parked_since = NOW - 700.0
+    state.zone("hold").on = True
     decision = controller.tick(snap, state)
     assert "edge" in decision.diag.get("tevap_helpers", [])
 
@@ -1303,7 +1313,7 @@ def test_tevap_hold_caps_at_half_k_never_chase():
     cmd = {c.zone_id: c for c in decision.commands}["edge"]
     assert cmd.head_depth_k == 0.0
     edge_on = make_zone("edge", 21.7, is_on=True)
-    wait = controller.RESPONSE_WAIT_DEFAULT_S
+    wait = modulation.RESPONSE_WAIT_DEFAULT_S
     snap2 = make_snapshot([hot, edge_on], now=NOW + wait, cop_by_head_count_banded=TEVAP_COP)
     decision = controller.tick(snap2, decision.state)
     cmd2 = {c.zone_id: c for c in decision.commands}["edge"]
@@ -1314,8 +1324,8 @@ def test_tevap_hold_caps_at_half_k_never_chase():
         cop_by_head_count_banded=TEVAP_COP,
     )
     decision = controller.tick(snap3, decision.state)
-    assert decision.state.zone_head_depth_k["edge"] == 0.5
-    assert decision.state.zone_head_depth_k["edge"] >= 0.0
+    assert decision.state.zone("edge").head_depth_k == 0.5
+    assert decision.state.zone("edge").head_depth_k >= 0.0
 
 
 def test_tevap_rollback_on_overshoot():

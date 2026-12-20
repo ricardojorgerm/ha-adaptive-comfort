@@ -106,12 +106,17 @@ class HeadTarget:
     # Sub-step remainder for the next frozen hold. A restart takes the
     # persisted physical setpoint as the new reference.
     rounding_k: float = 0.0
-    # The command's cumulative hold trim this setpoint already includes.
-    trim_k: float = 0.0
+    # Total offset a hold's setpoint already realizes; None: just the depth.
+    offset_k: float | None = None
 
     @property
     def direction(self) -> str | None:
         return self.mode if self.mode in COMPRESSOR_DIRECTIONS else None
+
+    @property
+    def hold_offset_k(self) -> float:
+        """What the next hold command is compared against."""
+        return float(self.depth_k if self.offset_k is None else self.offset_k)
 
     @property
     def frozen(self) -> bool:

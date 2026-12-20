@@ -100,8 +100,8 @@ def in_flight(
     Only a change toward the wanted outcome is worth waiting for: a recent
     command in another direction never suppresses a stop.
     """
-    mode = state.zone_last_cmd_mode.get(zid)
-    if mode not in toward or now - state.zone_last_cmd.get(zid, 0.0) >= CONFIRM_WINDOW_S:
+    mode = state.zone(zid).last_cmd_mode
+    if mode not in toward or now - (state.zone(zid).last_cmd or 0.0) >= CONFIRM_WINDOW_S:
         return False
     return any(h.available and h.selected_mode != mode for h in heads)
 
@@ -115,7 +115,7 @@ def unresolved_lost(
     remembered compatible selection is no evidence once we asked for
     something incompatible. The command's age never clears it.
     """
-    mode = state.zone_last_cmd_mode.get(zid)
+    mode = state.zone(zid).last_cmd_mode
     if mode is None or mode in (MODE_OFF, MODE_FAN, direction):
         return set()
     return {h.entity_id for h in heads if not h.available}
@@ -123,7 +123,7 @@ def unresolved_lost(
 
 def stop_guard(state: ControllerState, zid: str, limits: GuardLimits, now: float) -> GuardResult:
     """Legality of stopping this zone; re-asserting off is not a transition."""
-    if not state.zone_on.get(zid, False):
+    if not state.zone(zid).on:
         return GuardResult.ok()
     return check_stop(zone_clock(state, zid), limits, now)
 
@@ -247,9 +247,9 @@ def _needs_off(
         zone.is_on
         or zone.head_state in _LEGACY_ACTION  # conditioning or fan reported
         or heads[0].selected_mode != MODE_OFF  # legacy head_mode
-        or state.zone_on.get(zid, False)
-        or state.zone_fan.get(zid, False)
-        or zid in state.zone_parked_since
+        or state.zone(zid).on
+        or state.zone(zid).fan
+        or state.zone(zid).parked_since is not None
     )
 
 
@@ -268,14 +268,14 @@ def hub_off(zones: Sequence[ZoneSnapshot], state: ControllerState, now: float) -
         send = _needs_off(zone, state, heads) and not in_flight(state, zid, heads, now, (MODE_OFF,))
         if zone.heads and not any(h.available for h in heads):
             send = False
-        if state.zone_on.get(zid, False):
+        if state.zone(zid).on:
             record_transition(state, zid, now, False)
         release_hold(state, zid, now, zone)
-        state.zone_fan.pop(zid, None)
-        state.zone_fan_ref.pop(zid, None)
-        state.zone_track_delta.pop(zid, None)
-        state.zone_last_setpoint.pop(zid, None)
+        state.zone(zid).fan = None
+        state.zone(zid).fan_ref = None
+        state.zone(zid).track_delta = None
+        state.zone(zid).last_setpoint = None
         if send:
             commands.append(Command(zid, MODE_OFF, None, "hub_off"))
-            state.zone_last_cmd[zid] = now
+            state.zone(zid).last_cmd = now
     return commands

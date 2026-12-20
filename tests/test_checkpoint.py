@@ -73,7 +73,7 @@ async def test_invalid_sections_do_not_destroy_good_settings_or_guards(hass):
     assert rt.settings.band_k == 0.7
     assert rt.settings.min_on_min == 15
     assert rt.t_rm is None
-    assert rt.controller_state.zone_since == {"room": 500}
+    assert rt.controller_state.zone_values("since") == {"room": 500}
     assert rt.zones["room"].model.moisture.sources_kg_h == 0
 
 
@@ -84,7 +84,7 @@ async def test_mapping_change_invalidates_only_dependent_history(hass):
     samples = zone.model.fit_samples(True)
     assert samples > 0
     rt.settings.zone_offsets["room"] = 0.5
-    rt.controller_state.zone_since["room"] = 500
+    rt.controller_state.zone("room").since = 500
     state = rt._persist()
     same = runtime(hass)
     same._restore(state)
@@ -92,7 +92,7 @@ async def test_mapping_change_invalidates_only_dependent_history(hass):
     changed = runtime(hass, "sensor.replaced")
     changed._restore(state)
     assert changed.zones["room"].model.fit_samples(True) == 0
-    assert changed.controller_state.zone_since["room"] == 500
+    assert changed.controller_state.zone("room").since == 500
     assert changed.settings.zone_offsets == {"room": 0.5}
 
 

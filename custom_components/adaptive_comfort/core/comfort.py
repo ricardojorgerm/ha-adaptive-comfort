@@ -487,9 +487,9 @@ def _mode_trajectory(zone: ZoneSnapshot, horizon_h: float = MODE_HORIZON_H) -> t
 
 def _zone_positive_hold(state: ControllerState, zid: str) -> bool:
     """True when this zone is in a frozen positive-depth (park) hold."""
-    if zid in state.zone_parked_since:
+    if state.zone(zid).parked_since is not None:
         return True
-    depth = state.zone_head_depth_k.get(zid)
+    depth = state.zone(zid).head_depth_k
     return depth is not None and float(depth) > 0.0
 
 
@@ -516,9 +516,9 @@ def excursion_manufactured(
         return False
     if state.mode == direction and _zone_positive_hold(state, zone.zone_id):
         return True
-    clock = state.zone_last_cool if cold else state.zone_last_heat
-    last = clock.get(zone.zone_id, 0.0)
-    return last > 0.0 and now_ts - last < MANUFACTURED_SKIP_S
+    room = state.zone(zone.zone_id)
+    last = room.last_cool if cold else room.last_heat
+    return last is not None and last > 0.0 and now_ts - last < MANUFACTURED_SKIP_S
 
 
 @dataclass(frozen=True, slots=True)

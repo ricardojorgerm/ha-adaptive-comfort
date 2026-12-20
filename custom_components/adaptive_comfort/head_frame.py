@@ -15,7 +15,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 
-from .core.controller import quantize_setpoint
+from .core.head_depth import quantize_setpoint
 from .core.heads import HeadObservation, HeadTarget
 from .core.response import ZoneLimits
 from .core.types import MODE_COOL, MODE_FAN, MODE_HEAT, MODE_OFF, Command
@@ -81,12 +81,11 @@ def translate(
     depth = command_depth(command)
     internal = obs.internal_c
     if depth is not None and depth > 0.0:
-        trim = float(command.hold_trim_k)
+        offset = depth if command.hold_offset_k is None else float(command.hold_offset_k)
         if frozen is not None and frozen.frozen and frozen.mode == mode:
-            # A trim shifts the frozen setpoint like a depth step, without
-            # changing the depth: the hold follows the head's reading as its
-            # output falls, one decided step at a time.
-            step = depth - float(frozen.depth_k) + trim - frozen.trim_k
+            # One number moves the frozen setpoint, whether the controller
+            # changed the depth or only shifted the hold.
+            step = offset - frozen.hold_offset_k
             if step == 0.0:
                 return frozen
             raw = float(frozen.device_sp_c) + frozen.rounding_k
@@ -102,8 +101,9 @@ def translate(
         # A clipped hold keeps the part the device could not express in its
         # carry, so stepping back starts from the intended reference rather
         # than the range edge. A fresh anchor already sits on the live
-        # reading: adopt the trim as its baseline so only later trims move it.
-        return HeadTarget(mode, sp, depth, clipped, raw - sp, trim)
+        # reading: adopt the asked offset as its baseline so only later
+        # changes move it.
+        return HeadTarget(mode, sp, depth, clipped, raw - sp, offset)
     elif depth is not None and internal is not None:
         return _live_target(mode, internal, depth, limits)
     else:

@@ -146,15 +146,16 @@ def controller_state(data: Any, now: float) -> ControllerState:
     state = section({"controller": raw}, "controller", ControllerState.from_dict, None)
     if state is None:
         state = ControllerState()
-        state.zone_on = {
-            k: v for k, v in mapping(raw.get("zone_on")).items() if isinstance(v, bool)
-        }
+        for zid, on in mapping(raw.get("zone_on")).items():
+            if isinstance(on, bool):
+                state.zone(zid).on = on
     # A clock jump may extend a lock by at most its configured duration.
-    state.zone_since = {
-        k: min(now, t)
-        for k, v in mapping(raw.get("zone_since")).items()
-        if (t := bounded(v, 0, math.inf)) is not None and math.isfinite(t)
-    }
+    for room in state.zones.values():
+        room.since = None
+    for zid, value in mapping(raw.get("zone_since")).items():
+        since = bounded(value, 0, math.inf)
+        if since is not None and math.isfinite(since):
+            state.zone(zid).since = min(now, since)
     state.plant_compress_since = bounded(raw.get("plant_compress_since"), 0, now) or 0
     return state
 

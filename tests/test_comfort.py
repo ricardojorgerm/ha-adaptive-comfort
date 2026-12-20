@@ -4,6 +4,7 @@ from custom_components.adaptive_comfort.core.types import (
     MODE_HEAT,
     MODE_OFF,
     ControllerState,
+    HeadSetting,
     HouseSnapshot,
     Settings,
     ZoneSnapshot,
@@ -430,10 +431,10 @@ def test_recently_cooled_zone_skips_cold_after_idle():
     bands = {"west": (21.8, 23.2)}
     state = ControllerState()
     state.mode = MODE_COOL
-    state.zone_last_cool["west"] = now - 600.0
+    state.zone("west").last_cool = now - 600.0
     _warm, cold = comfort.demand_integrals([zone], bands, state=state, now_ts=now)
     assert cold == 0.0
-    state.zone_last_cool["west"] = now - 7200.0
+    state.zone("west").last_cool = now - 7200.0
     _w2, cold2 = comfort.demand_integrals([zone], bands, state=state, now_ts=now)
     assert cold2 > 0.0
 
@@ -459,6 +460,6 @@ def test_skip_manufactured_leftover_positive_depth_without_session():
     zone = make_zone(zone_id="west", temp=21.0, head_mode=None)
     state = ControllerState()
     state.mode = MODE_COOL
-    state.zone_head_depth_k["west"] = 1.5
+    state.zone("west").setting = HeadSetting(1.5)
     assert comfort.excursion_manufactured(zone, cold=True, state=state, now_ts=1_000_000.0)
     assert not comfort.excursion_manufactured(zone, cold=False, state=state, now_ts=1_000_000.0)

@@ -70,13 +70,13 @@ def held_state(
     st = ControllerState()
     st.mode = mode
     st.mode_since = now - 86400.0
-    st.zone_on[zid] = True
-    st.zone_since[zid] = now - 7200.0
-    st.zone_parked_since[zid] = now - 3600.0
-    HeadDepth(st, zid).sync(depth, now)
-    st.zone_depth_changed_ts[zid] = now - 3600.0
-    st.zone_park_preferred[zid] = max(depth, 0.5)
-    st.zone_last_cmd[zid] = now - 3600.0
+    st.zone(zid).on = True
+    st.zone(zid).since = now - 7200.0
+    st.zone(zid).parked_since = now - 3600.0
+    HeadDepth(st, zid).sync(depth)
+    st.zone(zid).depth_changed_ts = now - 3600.0
+    st.zone(zid).park_preferred = max(depth, 0.5)
+    st.zone(zid).last_cmd = now - 3600.0
     if anchor:
         st.anchor_zone = zid
         st.anchor_since = now - 3600.0
@@ -102,7 +102,7 @@ class Loop:
         for zid, z in self.templates.items():
             self.evidence.setdefault(zid, RoomEvidence())
             self.on.setdefault(zid, z.is_on)
-            depth = self.state.zone_head_depth_k.get(zid)
+            depth = self.state.zone(zid).head_depth_k
             self.issued.setdefault(zid, depth)
             self.initial[zid] = depth
 
@@ -170,7 +170,7 @@ class Loop:
         return decision
 
     def depth(self, zid: str) -> float | None:
-        return self.state.zone_head_depth_k.get(zid)
+        return self.state.zone(zid).head_depth_k
 
     def commands(self, zid: str) -> list[tuple[float, object]]:
         return [(ts, c) for ts, d in self.log for c in d.commands if c.zone_id == zid]
@@ -193,7 +193,7 @@ class Loop:
 
 def check_issued(loop: Loop) -> None:
     """State never reports a depth the heads were not asked for."""
-    for zid, depth in loop.state.zone_head_depth_k.items():
+    for zid, depth in loop.state.zone_values("head_depth_k").items():
         issued = loop.issued.get(zid)
         assert issued is not None and abs(depth - issued) < 1e-9, (
             f"{zid}: state depth {depth} but last issued {issued}"

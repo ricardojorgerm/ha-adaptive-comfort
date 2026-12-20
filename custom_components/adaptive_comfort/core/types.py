@@ -262,7 +262,7 @@ class Settings:
     # Opt-in: keep already-loaded heads parked instead of releasing to off
     # so the compressor keeps running for house standing load when every
     # zone is in-band. N≥2 stay as a pack; N=1 elects a leftover anchor.
-    # See controller._update_anchor / _pack_residual_ids.
+    # See anchor._update_anchor / selection._pack_residual_ids.
     prefer_continuous: bool = False
     # Per-open-head electrical fan floor (W). Gate = 20 + this * heads.
     fan_floor_per_head_w: float = 55.0
@@ -487,10 +487,168 @@ class Command:
     # positive = frozen hysteresis residual hold. HA/COP still call that
     # hold "park"; this command no longer carries a separate park flag.
     head_depth_k: float | None = None
-    # Positive holds only: cumulative shift (K) of each head's frozen setpoint
-    # toward less output, on top of the depth steps. Lets a hold follow the
-    # head's own reading down as its output falls (controller ``_seek_lower``).
-    hold_trim_k: float = 0.0
+    # Positive holds only: total distance (K) the frozen setpoint is asked to
+    # sit from its anchor, when that differs from the depth
+    # (``HeadSetting.offset_k``).
+    hold_offset_k: float | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class HeadSetting:
+    """How far a room's heads are set from their own readings: the one setpoint value.
+
+    ``depth_k`` is the signed depth (negative chases, positive holds) that
+    learning, limits and entities use. ``trim_k`` shifts a positive hold
+    further toward less output without changing its depth, so the hold can
+    follow a head's falling reading. The two always change together; heads
+    act only on their sum, ``offset_k``.
+    """
+
+    depth_k: float
+    trim_k: float = 0.0
+
+    @property
+    def offset_k(self) -> float:
+        return self.depth_k + self.trim_k
+
+
+@dataclass(slots=True)
+class SeekProbe:
+    """A lower-output step waiting for proof that the compressor kept running."""
+
+    ts: float
+    before: HeadSetting  # exact setting to restore
+    # K between the head's reading and its setpoint the step asked for; None
+    # when a head did not report it.
+    gap_k: float | None = None
+
+
+@dataclass(slots=True)
+class ZoneState:
+    """Controller memory of one room. ``None`` means never set or dropped.
+
+    ``setting`` is written only through ``head_depth.HeadDepth`` and
+    ``head_depth.release_hold``. Fields in ``_STORED`` survive a restart.
+    """
+
+    on: bool | None = None
+    since: float | None = None  # last on/off transition
+    last_cmd: float | None = None
+    last_setpoint: float | None = None
+    # Recent start / direction-change timestamps (plant start budget).
+    mode_changes: list[float] | None = None
+    last_heat: float | None = None  # warm-coil / residual clock
+    last_cool: float | None = None  # coil-wet lockout
+    # Last commanded mode, so direction and hub-Off reconciliation re-assert
+    # on intent change, not on a stale pre-restart assumption.
+    last_cmd_mode: str | None = None
+
+    fan: bool | None = None  # fan-assist active
+    # Fan-assist session: (start ts, opposite deviation K at start) to check
+    # the predicted effect appears; cancelled fans back off from this ts.
+    fan_ref: tuple[float, float] | None = None
+    fan_backoff: float | None = None
+
+    window_since: float | None = None
+    # Last time the zone left the window-suggest pool; the grace clock is kept
+    # across brief disqualification until this ages past WINDOW_GRACE_S.
+    window_out_since: float | None = None
+
+    setting: HeadSetting | None = None
+    track_delta: float | None = None  # chase floor (K), kept through holds
+    parked_since: float | None = None  # kept-loaded session start
+    park_ref: float | None = None  # room temp at the last applied depth change
+    # Working copy of the learned hold depth; synced to ParkEstimator each tick.
+    park_preferred: float | None = None
+    last_park_probe: float | None = None  # consumed-probe spacing
+    last_park_abort: float | None = None  # stillborn-probe retry spacing
+    park_probe_entry: int | None = None  # park_samples at probe entry
+    # When the setting last changed by an issued command. Modulation waits a
+    # response time after it and judges only evidence that arrived since;
+    # after a restart it is adopted at the first tick (re-observe first).
+    depth_changed_ts: float | None = None
+
+    # "Seek lower" probe of a steady hold: the pending step, when the hold last
+    # had to give output back (the probe then rests), where a probe last
+    # stopped the compressor as (mode, when, gap K), and when this hold was
+    # first and last seen (an inherited response clock cannot start a probe).
+    seek: SeekProbe | None = None
+    seek_backoff_ts: float | None = None
+    seek_cutoff: tuple[str, float, float] | None = None
+    seek_hold_ts: float | None = None
+    seek_seen_ts: float | None = None
+
+    @property
+    def head_depth_k(self) -> float | None:
+        return None if self.setting is None else self.setting.depth_k
+
+    @property
+    def park_margin(self) -> float | None:
+        """The depth while it is positive (a hold), else None."""
+        depth = self.head_depth_k
+        return depth if depth is not None and depth > 0.0 else None
+
+    @property
+    def holding(self) -> bool:
+        return self.park_margin is not None
+
+    def clamp_future(self, now: float) -> None:
+        for name in _ZONE_CLOCKS:
+            stamp = getattr(self, name)
+            if stamp is not None and stamp > now:
+                setattr(self, name, now)
+        if self.seek is not None:
+            self.seek.ts = min(self.seek.ts, now)
+        if self.mode_changes is not None:
+            self.mode_changes = [min(t, now) for t in self.mode_changes]
+        if self.fan_ref is not None and self.fan_ref[0] > now:
+            self.fan_ref = (now, self.fan_ref[1])
+
+
+# Timestamps guarded against a backward clock jump (``clamp_future``).
+_ZONE_CLOCKS = (
+    "since",
+    "last_cmd",
+    "parked_since",
+    "last_park_probe",
+    "last_park_abort",
+    "last_cool",
+    "last_heat",
+    "fan_backoff",
+    "window_since",
+    "window_out_since",
+    "depth_changed_ts",
+    "seek_backoff_ts",
+    "seek_hold_ts",
+    "seek_seen_ts",
+)
+
+
+def _raw(value):
+    return value
+
+
+# Stored key -> (field, restore). The store keeps one map per field, as every
+# released version reads and writes it; ``setting`` is restored separately.
+_STORED = {
+    "zone_on": ("on", _raw),
+    "zone_since": ("since", _raw),
+    "zone_track_delta": ("track_delta", float),
+    "zone_parked_since": ("parked_since", float),
+    "zone_last_park_probe": ("last_park_probe", float),
+    "zone_park_probe_entry": ("park_probe_entry", int),
+    "zone_last_park_abort": ("last_park_abort", float),
+    "zone_park_ref": ("park_ref", float),
+    "zone_park_preferred": ("park_preferred", float),
+    "zone_fan": ("fan", bool),
+    "zone_fan_ref": ("fan_ref", lambda v: (float(v[0]), float(v[1]))),
+    "zone_fan_backoff": ("fan_backoff", float),
+    "zone_last_cool": ("last_cool", float),
+    "zone_last_heat": ("last_heat", float),
+    "zone_mode_changes": ("mode_changes", lambda v: [float(t) for t in v]),
+    "window_suggest_since": ("window_since", float),
+    "window_suggest_out_since": ("window_out_since", float),
+}
 
 
 @dataclass
@@ -512,47 +670,11 @@ class ControllerState:
     override_zone: str | None = None
     # A proposed reversal must be justified continuously. Restart breaks continuity.
     planning_reversal: dict = field(default_factory=dict)
-    zone_on: dict[str, bool] = field(default_factory=dict)
-    zone_since: dict[str, float] = field(default_factory=dict)  # last on/off transition
-    zone_last_cmd: dict[str, float] = field(default_factory=dict)
-    zone_last_setpoint: dict[str, float] = field(default_factory=dict)
-    # Recent start / direction-change timestamps (plant start budget).
-    zone_mode_changes: dict[str, list[float]] = field(default_factory=dict)
-    zone_fan: dict[str, bool] = field(default_factory=dict)  # fan-assist active
-    # Fan-assist session: (start ts, opposite deviation K at start) to check
-    # the predicted effect appears; cancelled fans back off from this ts.
-    zone_fan_ref: dict[str, tuple[float, float]] = field(default_factory=dict)
-    zone_fan_backoff: dict[str, float] = field(default_factory=dict)
-    zone_last_heat: dict[str, float] = field(default_factory=dict)  # warm-coil / residual clock
-    zone_last_cool: dict[str, float] = field(default_factory=dict)  # coil-wet lockout
-    window_suggest_since: dict[str, float] = field(default_factory=dict)
-    # Last time the zone left the window-suggest pool; grace clock is kept
-    # across brief disqualification until this ages past WINDOW_GRACE_S.
-    window_suggest_out_since: dict[str, float] = field(default_factory=dict)
-    zone_track_delta: dict[str, float] = field(default_factory=dict)  # tracking-control depth (K)
-    zone_parked_since: dict[str, float] = field(default_factory=dict)  # parked-state entry time
-    zone_last_park_probe: dict[str, float] = field(default_factory=dict)  # consumed-probe spacing
-    zone_last_park_abort: dict[str, float] = field(
-        default_factory=dict
-    )  # stillborn-probe retry spacing
-    zone_park_probe_entry: dict[str, int] = field(
-        default_factory=dict
-    )  # park_samples at probe entry
+    # One record per room. Read through ``zone``, which creates it.
+    zones: dict[str, ZoneState] = field(default_factory=dict)
     regime: str = "cycling"  # 'ventilate' | 'continuous' | 'cycling'
     regime_since: float = 0.0
     regime_mode: str | None = None  # direction the regime dwell belongs to
-    zone_park_margin: dict[str, float] = field(
-        default_factory=dict
-    )  # adaptive margin above internal (K)
-    zone_park_ref: dict[str, float] = field(
-        default_factory=dict
-    )  # room temp at last margin decision
-    # Working copy of learned park depth; synced to ParkEstimator after each tick.
-    zone_park_preferred: dict[str, float] = field(default_factory=dict)
-    # Signed head depth continuum (K): cool SP = internal + depth.
-    zone_head_depth_k: dict[str, float] = field(default_factory=dict)
-    # Deprecated: kept for persistence round-trip of older saves.
-    zone_force_chase_until: dict[str, float] = field(default_factory=dict)
     shed: dict[str, float] = field(default_factory=dict)  # zone_id -> shed ts
     last_shed_action: float = 0.0
     # prefer_continuous leftover when the pack has drained to N=1
@@ -585,54 +707,6 @@ class ControllerState:
     # recover inside the unwidened far-edge buffer.
     tevap_blocked: bool = False
     tevap_active: set[str] = field(default_factory=set)
-    # Transient (never persisted): last commanded mode per zone, so direction
-    # and hub-Off reconciliation re-assert on intent change, not on a stale
-    # pre-restart assumption about what the heads are doing.
-    zone_last_cmd_mode: dict[str, str] = field(default_factory=dict)
-    # Transient (never persisted): when each zone's signed depth last changed
-    # by an issued command. Modulation waits a response time after it and
-    # judges only evidence that arrived since; after a restart the clock is
-    # adopted at the first tick (re-observe before stepping).
-    zone_depth_changed_ts: dict[str, float] = field(default_factory=dict)
-    # Transient (never persisted): the "seek lower" probe of a steady hold.
-    # ``zone_hold_trim_k`` is the cumulative frozen-setpoint shift it has
-    # issued, ``zone_seek_ts`` its last step (awaiting proof the compressor
-    # kept running) and ``zone_seek_backoff_ts`` the last time the hold had
-    # to give output back, after which the probe rests.
-    zone_hold_trim_k: dict[str, float] = field(default_factory=dict)
-    zone_seek_ts: dict[str, float] = field(default_factory=dict)
-    zone_seek_backoff_ts: dict[str, float] = field(default_factory=dict)
-    # Exact (depth, trim) before the pending probe, for an exact rollback,
-    # and when the current hold was first seen (``zone_seek_seen_ts`` its
-    # latest tick) so an inherited response clock cannot start a probe.
-    zone_seek_prev: dict[str, tuple[float, float]] = field(default_factory=dict)
-    # What the pending probe asked of the head (K between its reading and its
-    # setpoint), and where such a probe last stopped the compressor:
-    # (mode, when, gap).
-    zone_seek_gap_k: dict[str, float] = field(default_factory=dict)
-    zone_seek_cutoff: dict[str, tuple[str, float, float]] = field(default_factory=dict)
-    zone_seek_hold_ts: dict[str, float] = field(default_factory=dict)
-    zone_seek_seen_ts: dict[str, float] = field(default_factory=dict)
-
-    # Timestamp fields guarded against clock discontinuities (see clamp_future).
-    _TS_MAPS = (
-        "zone_since",
-        "zone_last_cmd",
-        "zone_parked_since",
-        "zone_last_park_probe",
-        "zone_last_park_abort",
-        "zone_last_cool",
-        "zone_last_heat",
-        "zone_fan_backoff",
-        "window_suggest_since",
-        "window_suggest_out_since",
-        "shed",
-        "zone_depth_changed_ts",
-        "zone_seek_ts",
-        "zone_seek_backoff_ts",
-        "zone_seek_hold_ts",
-        "zone_seek_seen_ts",
-    )
     _TS_SCALARS = (
         "mode_since",
         "last_auto_since",
@@ -651,19 +725,27 @@ class ControllerState:
         the size of the jump. Forward jumps need nothing: elapsed time only
         satisfies guards sooner.
         """
-        for name in self._TS_MAPS:
-            stamps = getattr(self, name)
-            for key, ts in stamps.items():
-                if ts > now:
-                    stamps[key] = now
+        for zone in self.zones.values():
+            zone.clamp_future(now)
+        self.shed = {zid: min(ts, now) for zid, ts in self.shed.items()}
         for name in self._TS_SCALARS:
             if getattr(self, name) > now:
                 setattr(self, name, now)
-        for key, starts in self.zone_mode_changes.items():
-            self.zone_mode_changes[key] = [min(t, now) for t in starts]
-        for key, (since, dev) in self.zone_fan_ref.items():
-            if since > now:
-                self.zone_fan_ref[key] = (now, dev)
+
+    def zone(self, zone_id: str) -> ZoneState:
+        """This room's record, created empty on first use."""
+        zone = self.zones.get(zone_id)
+        if zone is None:
+            zone = self.zones[zone_id] = ZoneState()
+        return zone
+
+    def zone_values(self, name: str) -> dict:
+        """One field across rooms, only where it is set."""
+        return {
+            zid: value
+            for zid, zone in self.zones.items()
+            if (value := getattr(zone, name)) is not None
+        }
 
     def to_dict(self) -> dict:
         return {
@@ -672,26 +754,10 @@ class ControllerState:
             "mode_source": self.mode_source,
             "last_auto_mode": self.last_auto_mode,
             "last_auto_since": self.last_auto_since,
-            "zone_on": dict(self.zone_on),
-            "zone_since": dict(self.zone_since),
-            "zone_track_delta": dict(self.zone_track_delta),
-            "zone_parked_since": dict(self.zone_parked_since),
-            "zone_last_park_probe": dict(self.zone_last_park_probe),
-            "zone_park_probe_entry": dict(self.zone_park_probe_entry),
-            "zone_park_margin": dict(self.zone_park_margin),
-            "zone_last_park_abort": dict(self.zone_last_park_abort),
-            "zone_park_ref": dict(self.zone_park_ref),
-            "zone_park_preferred": dict(self.zone_park_preferred),
-            "zone_head_depth_k": dict(self.zone_head_depth_k),
-            "zone_force_chase_until": dict(self.zone_force_chase_until),
-            "zone_fan": dict(self.zone_fan),
-            "zone_fan_ref": {k: list(v) for k, v in self.zone_fan_ref.items()},
-            "zone_fan_backoff": dict(self.zone_fan_backoff),
-            "zone_last_cool": dict(self.zone_last_cool),
-            "zone_last_heat": dict(self.zone_last_heat),
-            "zone_mode_changes": {k: list(v) for k, v in self.zone_mode_changes.items()},
-            "window_suggest_since": dict(self.window_suggest_since),
-            "window_suggest_out_since": dict(self.window_suggest_out_since),
+            **{key: self.zone_values(name) for key, (name, _) in _STORED.items()},
+            "zone_head_depth_k": self.zone_values("head_depth_k"),
+            "zone_park_margin": self.zone_values("park_margin"),
+            "zone_force_chase_until": {},  # unused; older versions expect the key
             "regime": self.regime,
             "regime_since": self.regime_since,
             "regime_mode": self.regime_mode,
@@ -724,54 +790,9 @@ class ControllerState:
         if auto_mode in (MODE_COOL, MODE_HEAT) and auto_since is not None:
             st.last_auto_mode = auto_mode
             st.last_auto_since = auto_since
-        st.zone_on = dict(data.get("zone_on", {}))
-        st.zone_since = dict(data.get("zone_since", {}))
-        st.zone_track_delta = {
-            str(k): float(v) for k, v in data.get("zone_track_delta", {}).items()
-        }
-        st.zone_parked_since = {
-            str(k): float(v) for k, v in data.get("zone_parked_since", {}).items()
-        }
-        st.zone_last_park_probe = {
-            str(k): float(v) for k, v in data.get("zone_last_park_probe", {}).items()
-        }
-        st.zone_park_probe_entry = {
-            str(k): int(v) for k, v in data.get("zone_park_probe_entry", {}).items()
-        }
-        st.zone_park_margin = {
-            str(k): float(v) for k, v in data.get("zone_park_margin", {}).items()
-        }
-        st.zone_last_park_abort = {
-            str(k): float(v) for k, v in data.get("zone_last_park_abort", {}).items()
-        }
-        st.zone_park_ref = {str(k): float(v) for k, v in data.get("zone_park_ref", {}).items()}
-        st.zone_park_preferred = {
-            str(k): float(v) for k, v in data.get("zone_park_preferred", {}).items()
-        }
-        st.zone_head_depth_k = {
-            str(k): float(v) for k, v in data.get("zone_head_depth_k", {}).items()
-        }
-        st.zone_force_chase_until = {
-            str(k): float(v) for k, v in data.get("zone_force_chase_until", {}).items()
-        }
-        st.zone_fan = {str(k): bool(v) for k, v in data.get("zone_fan", {}).items()}
-        st.zone_fan_ref = {
-            str(k): (float(v[0]), float(v[1])) for k, v in data.get("zone_fan_ref", {}).items()
-        }
-        st.zone_fan_backoff = {
-            str(k): float(v) for k, v in data.get("zone_fan_backoff", {}).items()
-        }
-        st.zone_last_cool = {str(k): float(v) for k, v in data.get("zone_last_cool", {}).items()}
-        st.zone_last_heat = {str(k): float(v) for k, v in data.get("zone_last_heat", {}).items()}
-        st.zone_mode_changes = {
-            str(k): [float(t) for t in v] for k, v in data.get("zone_mode_changes", {}).items()
-        }
-        st.window_suggest_since = {
-            str(k): float(v) for k, v in data.get("window_suggest_since", {}).items()
-        }
-        st.window_suggest_out_since = {
-            str(k): float(v) for k, v in data.get("window_suggest_out_since", {}).items()
-        }
+        for key, (name, restore) in _STORED.items():
+            for zid, value in data.get(key, {}).items():
+                setattr(st.zone(str(zid)), name, restore(value))
         st.regime = str(data.get("regime", "cycling"))
         st.regime_since = float(data.get("regime_since", 0.0))
         rmode = data.get("regime_mode")
@@ -810,9 +831,9 @@ class ControllerState:
             if entry:
                 st.sibling_sustain[str(rider)] = entry
         # Local import: head_depth depends on this module.
-        from .head_depth import canonicalize_depths
+        from .head_depth import restore_depths
 
-        canonicalize_depths(st)
+        restore_depths(st, data.get("zone_head_depth_k", {}), data.get("zone_park_margin", {}))
         return st
 
 

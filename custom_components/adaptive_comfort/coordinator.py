@@ -63,6 +63,7 @@ from .const import (
     SUBENTRY_ZONE,
 )
 from .core import comfort, controller, cop, daily, park, planning, power, psychro, source
+from .core import shedding as shedding_module
 from .core.ambient import (
     AmbientEstimate,
     AmbientEstimator,
@@ -560,7 +561,7 @@ class AdaptiveComfortRuntime:
 
         Must not compare shed_needed to bool(state.shed): start (0.88) and restore
         (0.75) differ, so the hysteresis band would re-enter tick every meter event
-        with no state change and saturate zone_track_delta.
+        with no state change.
         """
         needed = self._shed_needed_now()
         shedding = bool(self.controller_state.shed)
@@ -569,9 +570,9 @@ class AdaptiveComfortRuntime:
             if not shedding:
                 return True
             spacing = (
-                controller.SHED_URGENT_SPACING_S
+                shedding_module.SHED_URGENT_SPACING_S
                 if self.shed_urgent
-                else controller.SHED_ACTION_SPACING_S
+                else shedding_module.SHED_ACTION_SPACING_S
             )
             if now_ts - self.controller_state.last_shed_action < spacing:
                 return False
@@ -715,9 +716,9 @@ class AdaptiveComfortRuntime:
         # so a restart cannot forget a learned margin.
         for zid, zone in self.zones.items():
             persisted = zone.park.preferred_margin_k
-            working = self.controller_state.zone_park_preferred.get(zid)
+            working = self.controller_state.zone(zid).park_preferred
             best = max(persisted, working) if working is not None else persisted
-            self.controller_state.zone_park_preferred[zid] = best
+            self.controller_state.zone(zid).park_preferred = best
             zone.park.preferred_margin_k = best
         # Qualified ledgers restore; legacy tables stay readable for audit only.
         # (Zone COP history is versioned by the thermal model's own schema.)
@@ -1289,7 +1290,6 @@ class AdaptiveComfortRuntime:
 
     def _head_activities(self, now_ts: float) -> list[power.HeadActivity]:
         """This sample's head activity per zone, shared by evidence, starts and COP."""
-        parked = self.controller_state.zone_parked_since
         return [
             power.HeadActivity(
                 zone_id=zid,
@@ -1297,7 +1297,7 @@ class AdaptiveComfortRuntime:
                 action=zone.head_state,
                 off_for_s=None if zone.all_off_since is None else now_ts - zone.all_off_since,
                 depth_k=self._zone_head_depth_k(zid),
-                parked=zid in parked,
+                parked=self.controller_state.zone(zid).parked_since is not None,
             )
             for zid, zone in self.zones.items()
         ]
@@ -1626,15 +1626,11 @@ class AdaptiveComfortRuntime:
             self.cop.file(window)
 
     def _zone_head_depth_k(self, zid: str) -> float | None:
-        """Live signed head depth, with park_margin / track_delta mirrors as fallback."""
-        st = self.controller_state
-        if zid in st.zone_head_depth_k:
-            return float(st.zone_head_depth_k[zid])
-        if zid in st.zone_park_margin:
-            return float(st.zone_park_margin[zid])
-        if zid in st.zone_track_delta:
-            return -float(st.zone_track_delta[zid])
-        return None
+        """Live signed head depth, else the remembered chase floor."""
+        room = self.controller_state.zone(zid)
+        if room.setting is not None:
+            return room.setting.depth_k
+        return None if room.track_delta is None else -room.track_delta
 
     def _update_zone_estimators(
         self,
@@ -1705,7 +1701,7 @@ class AdaptiveComfortRuntime:
         zone.latent_w = delivery.latent_w or 0.0  # undefended latent is published as none
         zone.sensible_start_ts = result.closed.start_ts
         zone.sensible_ts = result.closed.end_ts
-        parked = zone.config.zone_id in self.controller_state.zone_parked_since
+        parked = self.controller_state.zone(zone.config.zone_id).parked_since is not None
         if observation.outcome.kind is IntervalKind.DELIVERY and not parked:
             zone.last_on_sensible_w = delivery.sensible_w
 
@@ -1832,13 +1828,17 @@ class AdaptiveComfortRuntime:
         if st.mode in (MODE_COOL, MODE_HEAT):
             for zid, zone in self.zones.items():
                 if zone.parks.select(st.mode):
-                    st.zone_park_preferred[zid] = zone.park.preferred_margin_k
+                    st.zone(zid).park_preferred = zone.park.preferred_margin_k
         settled = self.electrical_at(now_ts).settled_above
-        holding = {zid for zid, z in self.zones.items() if z.is_on or zid in st.zone_parked_since}
+        holding = {
+            zid for zid, z in self.zones.items() if z.is_on or st.zone(zid).parked_since is not None
+        }
         for zid, zone in self.zones.items():
             applied = self._applied_hold(zid)
             if applied is None:
-                zone.park_sample = "no_confirmed_hold" if zid in st.zone_park_margin else "none"
+                zone.park_sample = (
+                    "no_confirmed_hold" if st.zone(zid).park_margin is not None else "none"
+                )
                 continue
             margin, since = applied
             if now_ts - since < PARK_OBS_DELAY_S:
@@ -1884,10 +1884,12 @@ class AdaptiveComfortRuntime:
         (or a hold with no delivery record) makes the depth unattributable.
         """
         st = self.controller_state
-        margin = st.zone_park_margin.get(zid)
+        margin = st.zone(zid).park_margin
         if margin is None or margin <= 0.0:
             return None
-        since = st.zone_depth_changed_ts.get(zid, st.zone_parked_since.get(zid))
+        since = st.zone(zid).depth_changed_ts
+        if since is None:
+            since = st.zone(zid).parked_since
         if since is None:
             return None
         actuator = getattr(self, "actuator", None)
@@ -1953,7 +1955,7 @@ class AdaptiveComfortRuntime:
                     park_residual_max_margin_k=zone.park.residual_max_margin_k(),
                     park_residual_edge_k=zone.park.residual_edge_k(),
                     park_current_is_fan_type=zone.park.current_is_fan_type(
-                        self.controller_state.zone_park_margin.get(zone.config.zone_id)
+                        self.controller_state.zone(zone.config.zone_id).park_margin
                     ),
                     park_margin_bins={k: list(v) for k, v in zone.park.margin_bins.items()},
                     park_samples=zone.park.samples,
@@ -2055,7 +2057,8 @@ class AdaptiveComfortRuntime:
 
     def reset_track_deltas(self) -> None:
         """Clear sticky tracking depth (Manual enter / house vacant→occupied)."""
-        self.controller_state.zone_track_delta.clear()
+        for room in self.controller_state.zones.values():
+            room.track_delta = None
 
     # -- user intent (plan A1, section 4) --------------------------------------
 
@@ -2247,7 +2250,7 @@ class AdaptiveComfortRuntime:
         self.cold_deficit_kh = decision.diag.get("cold_deficit_kh")
         self.window_suggestions = decision.window_suggestions
         # Persist learned park depth onto each zone's ParkEstimator (survives restart).
-        for zid, preferred in decision.state.zone_park_preferred.items():
+        for zid, preferred in decision.state.zone_values("park_preferred").items():
             zone = self.zones.get(zid)
             if zone is not None:
                 zone.park.preferred_margin_k = preferred
@@ -2305,9 +2308,9 @@ class AdaptiveComfortRuntime:
         st = self.controller_state
         if zid in st.shed:
             return "shed"
-        if zid in st.zone_parked_since:
+        if st.zone(zid).parked_since is not None:
             return "park"
-        if st.zone_fan.get(zid):
+        if st.zone(zid).fan:
             return "fan_assist"
         if zone.last_control_reason == "runout":
             return "runout"
@@ -2317,7 +2320,7 @@ class AdaptiveComfortRuntime:
             return "demand"
         if zid in helpers:
             return "helper"
-        if st.zone_on.get(zid) or zone.is_on:
+        if st.zone(zid).on or zone.is_on:
             return "conditioning"
         return "off"
 
@@ -2325,9 +2328,9 @@ class AdaptiveComfortRuntime:
         """Detail for the control_state sensor — replaces separate reason/parked entities."""
         zid = zone.config.zone_id
         st = self.controller_state
-        parked = zid in st.zone_parked_since
+        parked = st.zone(zid).parked_since is not None
         head_depth = self._zone_head_depth_k(zid)
-        track = st.zone_track_delta.get(zid)
+        track = st.zone(zid).track_delta
         attrs: dict = {
             "last_reason": zone.last_control_reason or "none",
             "parked": parked,
@@ -2356,9 +2359,11 @@ class AdaptiveComfortRuntime:
             attrs["delivery"] = actuator.zone_delivery(zid)
         attrs["park_sample"] = zone.park_sample
         if parked:
-            attrs["park_margin_k"] = st.zone_park_margin.get(zid)
-            attrs["park_preferred_margin_k"] = st.zone_park_preferred.get(
-                zid, zone.park.preferred_margin_k
+            attrs["park_margin_k"] = st.zone(zid).park_margin
+            attrs["park_preferred_margin_k"] = (
+                zone.park.preferred_margin_k
+                if st.zone(zid).park_preferred is None
+                else st.zone(zid).park_preferred
             )
             attrs["park_classification"] = zone.park.classification
             attrs["park_extraction_w"] = (
@@ -2374,7 +2379,7 @@ class AdaptiveComfortRuntime:
             attrs["park_residual_max_margin_k"] = zone.park.residual_max_margin_k()
             attrs["park_residual_edge_k"] = zone.park.residual_edge_k()
             attrs["park_current_is_fan_type"] = zone.park.current_is_fan_type(
-                st.zone_park_margin.get(zid)
+                st.zone(zid).park_margin
             )
         return attrs
 
@@ -2547,7 +2552,7 @@ class AdaptiveComfortRuntime:
                         "park_residual_max_margin_k": z.park.residual_max_margin_k(),
                         "park_residual_edge_k": z.park.residual_edge_k(),
                         "park_current_is_fan_type": z.park.current_is_fan_type(
-                            self.controller_state.zone_park_margin.get(zid)
+                            self.controller_state.zone(zid).park_margin
                         ),
                     },
                     "confidence": z.model.confidence(z.door_open),

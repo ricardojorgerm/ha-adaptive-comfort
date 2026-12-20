@@ -45,8 +45,8 @@ def warm_house_mixing(temp, house_c=25.5, coupling_w_per_k=40.0):
 def warmed_state(zones):
     state = ControllerState()
     for zone in zones:
-        state.zone_since[zone.zone_id] = NOW - 7200.0
-        state.zone_on[zone.zone_id] = zone.is_on
+        state.zone(zone.zone_id).since = NOW - 7200.0
+        state.zone(zone.zone_id).on = zone.is_on
     state.mode_since = NOW - 24 * 3600.0
     return state
 
@@ -70,7 +70,7 @@ def test_fan_assist_blocked_by_wet_coil():
     cold = make_zone("cold", 21.0, occupied=True, **warm_house_mixing(21.0))
     snap = make_snapshot([hot, cold])
     state = warmed_state([hot, cold])
-    state.zone_last_cool["cold"] = NOW - 300.0  # cooled 5 min ago: coil wet
+    state.zone("cold").last_cool = NOW - 300.0  # cooled 5 min ago: coil wet
     decision = controller.tick(snap, state)
     by_zone = {c.zone_id: c for c in decision.commands}
     assert "cold" not in by_zone or by_zone["cold"].hvac_mode != MODE_FAN
@@ -92,13 +92,13 @@ def test_fan_stops_when_zone_recovers():
     cold = make_zone("cold", 22.4, occupied=True)  # back in band
     snap = make_snapshot([hot, cold])
     state = warmed_state([hot, cold])
-    state.zone_fan["cold"] = True
+    state.zone("cold").fan = True
     decision = controller.tick(snap, state)
     by_zone = {c.zone_id: c for c in decision.commands}
     # Recovered in-band room joins the pack as an extra coil (not fan-only).
     assert by_zone["cold"].hvac_mode == MODE_COOL
     assert by_zone["cold"].reason == "helper"
-    assert not state.zone_fan.get("cold")
+    assert not state.zone("cold").fan
 
 
 def test_wet_coil_tracked_from_head_state():
@@ -106,7 +106,7 @@ def test_wet_coil_tracked_from_head_state():
     snap = make_snapshot([zone], Settings(hvac_mode=MODE_COOL))
     state = warmed_state([zone])
     controller.tick(snap, state)
-    assert state.zone_last_cool["bed"] == NOW
+    assert state.zone("bed").last_cool == NOW
 
 
 def test_window_suggested_and_cooling_delayed_when_option_on():
@@ -135,7 +135,7 @@ def test_window_grace_expires_then_cools():
     zone = make_zone("bed", 25.5, occupied=True)
     snap = make_snapshot([zone], settings, t_out=18.0)
     state = warmed_state([zone])
-    state.window_suggest_since["bed"] = NOW - 1000.0  # grace (900 s) expired
+    state.zone("bed").window_since = NOW - 1000.0  # grace (900 s) expired
     decision = controller.tick(snap, state)
     by_zone = {c.zone_id: c for c in decision.commands}
     assert by_zone["bed"].hvac_mode == MODE_COOL

@@ -118,8 +118,8 @@ def test_lost_opposing_sibling_blocks_with_reason(direction):
 def test_our_incompatible_command_makes_a_lost_head_unresolved(direction):
     zones = _house(direction, lost("a", "off"))
     state = warmed_state(zones)
-    state.zone_last_cmd_mode["A"] = OPPOSITE[direction]
-    state.zone_last_cmd["A"] = NOW - 86400.0  # age never resolves it
+    state.zone("A").last_cmd_mode = OPPOSITE[direction]
+    state.zone("A").last_cmd = NOW - 86400.0  # age never resolves it
     decision, _ = _tick(direction, lost("a", "off"), state)
     assert decision.commands == []
     assert decision.direction.blockers == ("a:unresolved",)

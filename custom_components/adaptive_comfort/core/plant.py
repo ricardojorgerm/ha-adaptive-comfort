@@ -119,18 +119,18 @@ def after_transition(clock: ZoneClock, now: float, on: bool) -> ZoneClock:
 def zone_clock(state: ControllerState, zid: str, *, on: bool | None = None) -> ZoneClock:
     """Read-only view of one zone's guard clocks from live state."""
     return ZoneClock(
-        on=state.zone_on.get(zid, False) if on is None else on,
-        since=state.zone_since.get(zid, 0.0),
-        starts=tuple(state.zone_mode_changes.get(zid, ())),
+        on=bool(state.zone(zid).on) if on is None else on,
+        since=(state.zone(zid).since or 0.0),
+        starts=tuple(state.zone(zid).mode_changes or ()),
     )
 
 
 def record_transition(state: ControllerState, zid: str, now: float, on: bool) -> None:
     """Commit one transition to live state (the only writer of zone clocks)."""
     clock = after_transition(zone_clock(state, zid), now, on)
-    state.zone_on[zid] = clock.on
-    state.zone_since[zid] = clock.since
-    state.zone_mode_changes[zid] = list(clock.starts)
+    state.zone(zid).on = clock.on
+    state.zone(zid).since = clock.since
+    state.zone(zid).mode_changes = list(clock.starts)
 
 
 def transition_allowed(

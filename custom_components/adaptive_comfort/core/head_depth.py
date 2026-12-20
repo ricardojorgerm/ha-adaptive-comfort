@@ -5,24 +5,24 @@ chases (active demand), zero holds at the live internal reading, positive
 is a reduced-output (frozen) hold. Crossing zero is **not** an on/off
 transition and never ends a session by itself.
 
-``zone_parked_since`` (legacy name) marks a *kept-loaded* session: a head
+``ZoneState.parked_since`` (legacy name) marks a *kept-loaded* session: a head
 nobody wants on that stays running (anchor, pack, probe, run-out, sibling
 exploit). It starts and ends explicitly (``_start_hold`` in the controller,
 :meth:`HeadDepth.end_session`, :func:`release_hold`), whatever the sign.
 
-``zone_park_margin`` is the only redundant mirror: it exists exactly while
-depth is positive and equals it (an observational view kept for entities,
-diagnostics and saved state). Chase floor (``zone_track_delta``), hold_ref
-(room reading at the last applied change), and probe / abort clocks stay
-separate. Every write goes through :meth:`HeadDepth.sync`,
-:func:`release_hold` or (on restore) :func:`canonicalize_depths`, so the
-mirror cannot drift from depth.
+The setting (``types.HeadSetting``: depth plus a hold's trim) has one writer:
+:meth:`HeadDepth.sync`, :func:`release_hold` or, on restore,
+:func:`restore_depths`. "Park margin" is only a view of a positive depth.
+Chase floor (``track_delta``), hold_ref (room reading at the last applied
+change), and probe / abort clocks stay separate.
 """
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+
 from .park import MARGIN_BIN_K, MARGIN_MAX_K, MARGIN_MIN_K
-from .types import ControllerState, ZoneSnapshot
+from .types import ControllerState, HeadSetting, ZoneSnapshot
 
 PARK_MARGIN_K = MARGIN_MIN_K
 PARK_MARGIN_MAX_K = MARGIN_MAX_K
@@ -30,7 +30,6 @@ PARK_MARGIN_STEP_K = MARGIN_BIN_K
 
 TRACK_DELTA_MIN_K = 0.5
 TRACK_DELTA_MAX_K = 2.5
-TRACK_DELTA_STEP_K = 0.5
 TRACK_DELTA_DEFAULT_K = 0.5
 
 DEPTH_STEP_K = PARK_MARGIN_STEP_K
@@ -44,91 +43,78 @@ HOLD_MIN_K = DEPTH_STEP_K
 
 
 class HeadDepth:
-    """Per-zone view over ControllerState depth / hold / probe fields."""
+    """One room's setting and hold session; the only writer of ``ZoneState.setting``."""
 
     def __init__(self, state: ControllerState, zid: str) -> None:
-        self.state = state
-        self.zid = zid
+        self.zone = state.zone(zid)
 
     @property
     def current(self) -> float | None:
-        return self.state.zone_head_depth_k.get(self.zid)
+        return self.zone.head_depth_k
+
+    @property
+    def trim_k(self) -> float:
+        return 0.0 if self.zone.setting is None else self.zone.setting.trim_k
 
     @property
     def chase_floor(self) -> float:
-        chase = self.state.zone_track_delta.get(self.zid, TRACK_DELTA_DEFAULT_K)
-        chase = min(max(float(chase), TRACK_DELTA_MIN_K), TRACK_DELTA_MAX_K)
-        return -quantize_depth(chase)
+        chase = self.zone.track_delta
+        chase = TRACK_DELTA_DEFAULT_K if chase is None else float(chase)
+        return -quantize_depth(min(max(chase, TRACK_DELTA_MIN_K), TRACK_DELTA_MAX_K))
 
     @property
     def hold_since(self) -> float | None:
-        return self.state.zone_parked_since.get(self.zid)
+        return self.zone.parked_since
 
     @property
     def hold_ref(self) -> float | None:
-        return self.state.zone_park_ref.get(self.zid)
+        return self.zone.park_ref
 
-    def sync(
-        self,
-        depth_k: float,
-        now: float,
-        *,
-        lo: float | None = None,
-        hi: float | None = None,
-        zone: ZoneSnapshot | None = None,
-    ) -> float:
-        """Persist signed depth and mirror the park_margin / track_delta views.
+    def sync(self, depth_k: float, *, trim_k: float | None = None) -> float:
+        """Set the signed depth (and trim; None keeps it) and the chase floor.
 
         Sessions are untouched: a kept-loaded head may step through zero into
-        a gentle chase and back without ending (or starting) its session.
-        ``now`` and ``zone`` are kept for call-site symmetry.
+        a gentle chase and back without ending (or starting) its session. A
+        trim exists only on a positive hold, so leaving one drops it.
         """
-        del now, zone
-        depth = clamp_depth(depth_k, lo, hi)
-        zid = self.zid
-        state = self.state
-        state.zone_head_depth_k[zid] = depth
+        depth = clamp_depth(depth_k)
+        zone = self.zone
         if depth > 0.0:
-            state.zone_park_margin[zid] = depth
-            state.zone_track_delta[zid] = max(
-                state.zone_track_delta.get(zid, TRACK_DELTA_DEFAULT_K), TRACK_DELTA_MIN_K
+            zone.setting = HeadSetting(depth, self.trim_k if trim_k is None else trim_k)
+            zone.track_delta = max(
+                TRACK_DELTA_DEFAULT_K if zone.track_delta is None else zone.track_delta,
+                TRACK_DELTA_MIN_K,
             )
         else:
-            state.zone_park_margin.pop(zid, None)
-            state.zone_track_delta[zid] = abs(depth) if depth < 0.0 else TRACK_DELTA_MIN_K
+            zone.setting = HeadSetting(depth)
+            zone.track_delta = abs(depth) if depth < 0.0 else TRACK_DELTA_MIN_K
         return depth
 
-    def end_session(self, zone: ZoneSnapshot | None = None, now: float = 0.0) -> None:
-        """End the kept-loaded session (probe bookkeeping) but keep the depth.
+    def end_session(self, snapshot: ZoneSnapshot | None = None, now: float = 0.0) -> None:
+        """End the kept-loaded session (probe bookkeeping) but keep the setting.
 
         A held head that is wanted again continues from its live depth; the
         demand path modulates it from there instead of jumping.
         """
-        self._charge_probe(zone, now)
-        self.state.zone_parked_since.pop(self.zid, None)
+        self._charge_probe(snapshot, now)
+        self.zone.parked_since = None
 
-    def _charge_probe(self, zone: ZoneSnapshot | None, now: float) -> None:
-        zid = self.zid
-        state = self.state
-        entry_samples = state.zone_park_probe_entry.pop(zid, None)
-        if entry_samples is not None:
-            if zone is not None and zone.park_samples > entry_samples:
-                state.zone_last_park_probe[zid] = now
-                state.zone_last_park_abort.pop(zid, None)
-            else:
-                state.zone_last_park_abort[zid] = now
-                state.zone_last_park_probe.pop(zid, None)
+    def _charge_probe(self, snapshot: ZoneSnapshot | None, now: float) -> None:
+        zone = self.zone
+        entry_samples, zone.park_probe_entry = zone.park_probe_entry, None
+        if entry_samples is None:
+            return
+        if snapshot is not None and snapshot.park_samples > entry_samples:
+            zone.last_park_probe, zone.last_park_abort = now, None
+        else:
+            zone.last_park_probe, zone.last_park_abort = None, now
 
-    def clear_hold(self, zone: ZoneSnapshot | None = None, now: float = 0.0) -> None:
-        """Drop the session and the depth itself (the head is being released)."""
-        zid = self.zid
-        state = self.state
-        self._charge_probe(zone, now)
-        state.zone_parked_since.pop(zid, None)
-        state.zone_park_ref.pop(zid, None)
-        state.zone_park_margin.pop(zid, None)
-        state.zone_head_depth_k.pop(zid, None)
-        state.zone_depth_changed_ts.pop(zid, None)
+    def clear_hold(self, snapshot: ZoneSnapshot | None = None, now: float = 0.0) -> None:
+        """Drop the session and the setting itself (the head is being released)."""
+        self.end_session(snapshot, now)
+        self.zone.park_ref = None
+        self.zone.setting = None
+        self.zone.depth_changed_ts = None
 
 
 def quantize_depth(depth_k: float) -> float:
@@ -155,8 +141,10 @@ def release_hold(
     HeadDepth(state, zid).clear_hold(zone, now)
 
 
-def canonicalize_depths(state: ControllerState) -> None:
-    """Restore invariant: margin exists exactly for positive depth.
+def restore_depths(
+    state: ControllerState, depths: Mapping[str, float], margins: Mapping[str, float]
+) -> None:
+    """Restore each room's setting from the stored depth and hold-margin maps.
 
     Older saves carried a margin without depth (pre signed depth), a margin
     beside a negative depth (session timestamp lost), or off-grid depths.
@@ -165,18 +153,29 @@ def canonicalize_depths(state: ControllerState) -> None:
     floor, probe and abort clocks are left alone except that a negative
     depth is its own chase floor.
     """
-    for zid in set(state.zone_park_margin) | set(state.zone_head_depth_k):
-        raw = state.zone_head_depth_k.get(zid)
-        if raw is None and zid in state.zone_parked_since:
-            raw = state.zone_park_margin[zid]
+    for zid in margins.keys() | depths.keys():
+        zone = state.zone(str(zid))
+        raw = depths.get(zid)
+        if raw is None and zone.parked_since is not None:
+            raw = margins.get(zid)
         if raw is None:
-            state.zone_park_margin.pop(zid, None)
             continue
-        depth = clamp_depth(raw)
-        state.zone_head_depth_k[zid] = depth
-        if depth > 0.0:
-            state.zone_park_margin[zid] = depth
-            continue
-        state.zone_park_margin.pop(zid, None)
+        depth = clamp_depth(float(raw))
+        zone.setting = HeadSetting(depth)
         if depth < 0.0:
-            state.zone_track_delta[zid] = abs(depth)
+            zone.track_delta = abs(depth)
+
+
+def quantize_setpoint(
+    value: float,
+    minimum: float = 16.0,
+    maximum: float = 30.0,
+    step: float = 0.5,
+) -> float:
+    """Round to the device's temperature step, clamped to device limits."""
+    step = 0.5 if step is None or step <= 0.0 else float(step)
+    rounded = round(value / step) * step
+    # Avoid binary float dust (e.g. 22.0000000002) before HA serialises.
+    decimals = max(0, min(4, len(f"{step:.4f}".rstrip("0").split(".")[-1])))
+    rounded = round(rounded, decimals)
+    return min(max(rounded, minimum), maximum)

@@ -77,20 +77,20 @@ async def test_room_confirmation_changes_auto_away_once_without_changing_user_pr
     hass.states.async_set("person.resident", "not_home")
     hass.states.async_set("binary_sensor.room", "on")
     rt.settings.preset = "eco"
-    rt.controller_state.zone_track_delta["room"] = 1.0
+    rt.controller_state.zone("room").track_delta = 1.0
     rt._sample_house(1000, 12)
     assert zone.occupied and rt.effective_preset == "away"
-    assert rt.controller_state.zone_track_delta
+    assert rt.controller_state.zone_values("track_delta")
     rt._sample_house(1060, 12)
     assert rt.effective_preset == "eco"
-    assert not rt.controller_state.zone_track_delta
+    assert not rt.controller_state.zone_values("track_delta")
     occupied = HouseOccupiedSensor(rt)
     assert occupied.is_on
     assert occupied.extra_state_attributes["source"] == "confirmed_room"
-    rt.controller_state.zone_track_delta["room"] = 1.0
+    rt.controller_state.zone("room").track_delta = 1.0
     hass.states.async_set("binary_sensor.room", "off")
     rt._sample_house(1300, 12)
-    assert rt.controller_state.zone_track_delta and rt.house_occupied
+    assert rt.controller_state.zone_values("track_delta") and rt.house_occupied
     rt._sample_house(1360, 12)
     assert not rt.house_occupied and rt.effective_preset == "away"
     hass.states.async_set("person.resident", "home")

@@ -31,13 +31,14 @@ def test_fallback_ignores_own_overshoot_even_after_dwell(mode, temp, age):
 
 def test_fallback_skips_recent_cooling_per_zone_until_it_expires():
     state = ControllerState(mode=MODE_COOL, mode_since=NOW - 86400)
-    state.zone_last_cool["z"] = NOW
+    state.zone("z").last_cool = NOW
     overshoot = make_zone("z", 19.0, free_float_trusted=False)
     assert elect(state, [overshoot]).mode == MODE_COOL
     assert state.override_zone is None
     other = make_zone("other", 21.5, free_float_trusted=False)
     assert elect(state, [overshoot, other]).mode == MODE_HEAT
-    state = ControllerState(mode=MODE_COOL, zone_last_cool={"z": NOW})
+    state = ControllerState(mode=MODE_COOL)
+    state.zone("z").last_cool = NOW
     assert elect(state, [overshoot], comfort.MANUFACTURED_SKIP_S).mode == MODE_HEAT
 
 

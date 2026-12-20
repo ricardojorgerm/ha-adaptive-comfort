@@ -185,7 +185,7 @@ def test_hold_trim_shifts_the_frozen_setpoint_without_changing_depth(mode, sign)
     """A trim follows the head's reading toward less output; replays are idempotent."""
     limits = DeviceLimits()
     first = translate(hold(mode, 2.0), obs(26.0, mode), None, limits, 0.0)
-    cmd = Command("z", mode, None, "park", head_depth_k=2.0, hold_trim_k=0.5)
+    cmd = Command("z", mode, None, "park", head_depth_k=2.0, hold_offset_k=2.5)
     trimmed = translate(cmd, obs(25.0, mode), first, limits, 0.0)
     assert trimmed.device_sp_c == pytest.approx(first.device_sp_c + sign * 0.5)
     assert trimmed.depth_k == 2.0

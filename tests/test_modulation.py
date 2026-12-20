@@ -13,7 +13,13 @@ from itertools import pairwise
 
 import pytest
 
-from custom_components.adaptive_comfort.core import controller, power
+from custom_components.adaptive_comfort.core import (
+    controller,
+    head_depth,
+    modulation,
+    power,
+    tick_context,
+)
 from custom_components.adaptive_comfort.core.head_depth import HeadDepth
 from custom_components.adaptive_comfort.core.types import (
     MODE_COOL,
@@ -21,11 +27,12 @@ from custom_components.adaptive_comfort.core.types import (
     MODE_OFF,
     PRESET_MANUAL,
     ControllerState,
+    HeadSetting,
     ModeInputs,
 )
 from tests.modulation_support import MINUTE, NOW, Loop, held_state, settings, zone
 
-WAIT = controller.RESPONSE_WAIT_DEFAULT_S
+WAIT = modulation.RESPONSE_WAIT_DEFAULT_S
 RESIDUAL_1K = dict(
     park_residuals=True,
     park_margin_bins={"1.0": [150.0, 0.8, 12.0]},
@@ -108,7 +115,7 @@ def test_repro3_falling_room_never_switches_the_lone_anchor_off():
     assert loop.offs("z") == []
     assert loop.depth("z") >= 0.5
     assert loop.state.anchor_zone == "z"
-    assert "z" in loop.state.zone_parked_since
+    assert loop.state.zone("z").parked_since is not None
 
 
 def _drive(loop: Loop, start: float, rate_k_h: float, minutes: int) -> float:
@@ -124,14 +131,14 @@ def test_extra_heat_step_is_paced_capped_and_reversible(mapped):
     kw = dict(park_residual_max_margin_k=3.0, park_residuals=True) if mapped else {}
     loop = heat_anchor(depth=3.0, **kw)
     loop.seed("z", [22.55 + 0.02 * i for i in range(12)], start=NOW - 12 * MINUTE)
-    loop.state.zone_depth_changed_ts["z"] = NOW - WAIT + MINUTE
+    loop.state.zone("z").depth_changed_ts = NOW - WAIT + MINUTE
     loop.tick({"z": 22.79})
     assert loop.depth("z") == 3.0
     value = _drive(loop, 22.79, 1.2, 12)
     assert [d for _, d in loop.depth_changes("z")] == [3.5]
-    assert loop.state.zone_park_preferred["z"] == 3.0
+    assert loop.state.zone("z").park_preferred == 3.0
     restored = ControllerState.from_dict(loop.state.to_dict())
-    assert restored.zone_head_depth_k["z"] == restored.zone_park_margin["z"] == 3.5
+    assert restored.zone("z").head_depth_k == restored.zone("z").park_margin == 3.5
     _drive(loop, value, -1.8, 24)
     changes = loop.depth_changes("z")
     assert [d for _, d in changes][:2] == [3.5, 3.0]
@@ -178,9 +185,9 @@ def test_helper_can_ease_one_extra_step_only_on_excess_warming():
     loop.report("z", 22.79)
     room = loop.snapshot().zones[0]
     args = (loop.state, room, 21.8, 23.2, MODE_HEAT, NOW)
-    assert controller._helper_walk_depth(*args, adapt=False) == 3.0
-    assert controller._helper_walk_depth(*args) == 3.5
-    assert controller._helper_walk_depth(*args, max_depth_k=0.5) == 0.5
+    assert modulation._helper_walk_depth(*args, adapt=False) == 3.0
+    assert modulation._helper_walk_depth(*args) == 3.5
+    assert modulation._helper_walk_depth(*args, max_depth_k=0.5) == 0.5
 
 
 def test_excess_cooling_still_stops_at_three():
@@ -198,7 +205,7 @@ def test_anchor_eases_through_zero_into_gentle_chase_and_back_heat():
     assert [d for _t, d in down][-3:] == [0.5, 0.0, -0.5], down
     assert_paced(down)
     assert loop.offs("z") == []
-    assert loop.state.zone_on["z"] is True
+    assert loop.state.zone("z").on is True
     # Load eases off: the same head climbs back through zero, still loaded.
     _drive(loop, value, +1.2, 40)
     changes = loop.depth_changes("z")
@@ -296,8 +303,8 @@ def demand_loop(mode: str, temp: float) -> Loop:
     st = ControllerState()
     st.mode = mode
     st.mode_since = NOW - 86400.0
-    st.zone_on["z"] = False
-    st.zone_since["z"] = NOW - 7200.0
+    st.zone("z").on = False
+    st.zone("z").since = NOW - 7200.0
     return Loop(settings(mode, prefer_continuous=False), st, {"z": zone("z", temp, mode, on=False)})
 
 
@@ -313,7 +320,7 @@ def test_gentle_start_holds_while_recovering(mode, temp, sign):
     assert first.hvac_mode == mode and first.head_depth_k == -0.5 and first.track_delta == 0.5
     _drive(loop, temp, -sign * 3.0, 25)  # recovering well, still out of band
     assert [d for _t, d in loop.depth_changes("z")] == [-0.5]
-    assert loop.state.zone_track_delta["z"] == 0.5
+    assert loop.state.zone("z").track_delta == 0.5
     assert loop.log[-1][1].diag["modulation"]["z"]["reason"] == "recovering"
 
 
@@ -331,7 +338,7 @@ def test_stalled_recovery_steps_up_one_step_per_wait(mode, temp):
 
 def test_start_aligns_with_planner_start_action():
     loop = demand_loop(MODE_COOL, 23.6)
-    loop.state.zone_track_delta["z"] = 2.0  # leftover from an earlier run
+    loop.state.zone("z").track_delta = 2.0  # leftover from an earlier run
     loop.seed("z", [23.6] * 10, start=NOW - 10 * MINUTE)
     loop.tick({"z": 23.6})
     assert loop.commands("z")[0][1].head_depth_k == -0.5
@@ -344,7 +351,7 @@ def test_held_head_wanted_again_continues_from_its_depth():
     loop.seed("z", [21.6] * 10, start=NOW - 10 * MINUTE)
     decision = loop.tick({"z": 21.6})
     assert "hold_to_demand" in decision.diag
-    assert "z" not in loop.state.zone_parked_since
+    assert loop.state.zone("z").parked_since is None
     assert loop.depth("z") == 0.5  # one paced step from +1, issued
 
 
@@ -375,10 +382,10 @@ def _dropout_loop(*, sibling: bool) -> Loop:
         zones["s"] = zone("s", 22.0, MODE_HEAT)
     loop = Loop(settings(MODE_HEAT), held_state("z", 0.0, MODE_HEAT), zones)
     if sibling:
-        loop.state.zone_on["s"] = True
-        loop.state.zone_since["s"] = NOW - 7200.0
+        loop.state.zone("s").on = True
+        loop.state.zone("s").since = NOW - 7200.0
         loop.seed("s", [22.0] * 15, start=NOW - 15 * MINUTE)
-    loop.state.zone_depth_changed_ts["z"] = NOW - 10 * MINUTE
+    loop.state.zone("z").depth_changed_ts = NOW - 10 * MINUTE
     loop.seed("z", [22.15] * 15, start=NOW - 15 * MINUTE)
     return loop
 
@@ -456,8 +463,8 @@ def cool_idle_loop(temp: float = 22.6) -> Loop:
     st = ControllerState()
     st.mode = MODE_COOL
     st.mode_since = NOW - 86400.0
-    st.zone_on["z"] = False
-    st.zone_since["z"] = NOW - 7200.0
+    st.zone("z").on = False
+    st.zone("z").since = NOW - 7200.0
     loop = Loop(
         settings(MODE_COOL, prefer_continuous=False),
         st,
@@ -559,7 +566,7 @@ def test_min_on_runout_holds_without_unissued_changes():
     for _ in range(5):
         loop.tick({"z": 22.4})
     assert loop.offs("z") == []
-    assert "z" in loop.state.zone_parked_since  # run-out hold, issued
+    assert loop.state.zone("z").parked_since is not None  # run-out hold, issued
 
 
 def test_shed_releases_a_held_head():
@@ -605,13 +612,14 @@ def test_no_depth_ratchet_from_one_standing_report(mode, temp):
 @pytest.mark.parametrize("depth", [-0.5, 0.0, 0.5])
 def test_satisfied_anchor_preserves_live_equilibrium_and_response_clock(depth):
     loop = heat_anchor(depth)
-    loop.state.zone_parked_since.clear()
-    changed = loop.state.zone_depth_changed_ts["z"]
+    for room in loop.state.zones.values():
+        room.parked_since = None
+    changed = loop.state.zone("z").depth_changed_ts
     loop.seed("z", [22.1] * 10, start=NOW - 10 * MINUTE)
     for _ in range(15):
         loop.tick({"z": 22.1})
-    assert "z" in loop.state.zone_parked_since
-    assert loop.state.zone_depth_changed_ts["z"] == changed
+    assert loop.state.zone("z").parked_since is not None
+    assert loop.state.zone("z").depth_changed_ts == changed
     assert loop.depth("z") == depth
     assert not loop.offs("z")
 
@@ -628,7 +636,7 @@ def test_suspect_cannot_start_via_forecast():
 def test_wet_fan_type_hold_eases_to_neutral_without_dropping_the_anchor():
     loop = cool_anchor(0.5, park_current_is_fan_type=True)
     loop.seed("z", [22.7] * 10, start=NOW - 10 * MINUTE)
-    loop.state.zone_last_cool["z"] = NOW - MINUTE
+    loop.state.zone("z").last_cool = NOW - MINUTE
     loop.tick({"z": 22.7}, adapt=False)
     assert loop.depth("z") == 0.5
     decision = loop.tick({"z": 22.7})
@@ -674,7 +682,7 @@ def test_steady_hold_seeks_lower_output_slowly():
     changes = loop.depth_changes("z")
     assert [d for _, d in changes][:3] == [1.5, 2.0, 2.5]
     for (t0, _), (t1, _) in pairwise(changes):
-        assert t1 - t0 >= controller.PERSISTENT_WAITS * WAIT - 1e-6
+        assert t1 - t0 >= modulation.PERSISTENT_WAITS * WAIT - 1e-6
     assert not loop.offs("z")
 
 
@@ -682,7 +690,7 @@ def test_seek_follows_the_heads_reading_past_the_depth_range():
     """Output fell and the head's reading with it: shift the frozen setpoint, keep depth."""
     loop = _seek_loop(depth=2.0, heads=(_head(1.0),))
     _steady(loop, 100)
-    trims = [c.hold_trim_k for _, c in loop.commands("z")]
+    trims = [c.hold_offset_k - c.head_depth_k for _, c in loop.commands("z")]
     assert trims[:2] == [0.5, 1.0]
     assert loop.depth("z") == 2.0 and not loop.depth_changes("z")
 
@@ -720,7 +728,7 @@ def test_a_probe_never_starts_on_a_response_clock_inherited_from_before_the_hold
     while not loop.depth_changes("z"):
         _steady(loop, 1)
     first = loop.depth_changes("z")[0][0]
-    assert first - start >= controller.PERSISTENT_WAITS * WAIT - MINUTE
+    assert first - start >= modulation.PERSISTENT_WAITS * WAIT - MINUTE
 
 
 def test_a_lost_mirror_prevents_probing():
@@ -730,18 +738,18 @@ def test_a_lost_mirror_prevents_probing():
     loop = _seek_loop(heads=(_head(None), lost))
     _steady(loop, 150)
     assert not loop.depth_changes("z")
-    assert all(c.hold_trim_k == 0.0 for _, c in loop.commands("z"))
+    assert all(c.hold_offset_k is None for _, c in loop.commands("z"))
 
 
 def test_an_undone_follow_probe_restores_exactly_the_trim_it_changed():
     loop = _seek_loop(depth=2.0, heads=(_head(1.0),))
     while not loop.commands("z"):
         _steady(loop, 1)
-    assert loop.state.zone_hold_trim_k["z"] == 0.5
+    assert loop.state.zone("z").setting.trim_k == 0.5
     _steady(loop, 2, watts=None)
-    assert loop.state.zone_hold_trim_k.get("z", 0.0) == 0.0
+    assert loop.state.zone("z").setting.trim_k == 0.0
     assert loop.depth("z") == 2.0  # a trim-only probe never moves the depth back
-    assert "z" not in loop.state.zone_seek_ts
+    assert loop.state.zone("z").seek is None
 
 
 @pytest.mark.parametrize("change", ["off", "manual"])
@@ -749,14 +757,13 @@ def test_hub_off_or_manual_cancels_a_pending_probe(change):
     loop = _seek_loop()
     while not loop.depth_changes("z"):
         _steady(loop, 1)
-    assert "z" in loop.state.zone_seek_ts
+    assert loop.state.zone("z").seek is not None
     if change == "off":
         loop.settings = replace(loop.settings, hvac_mode=MODE_OFF)
     else:
         loop.settings = replace(loop.settings, preset=PRESET_MANUAL)
     _steady(loop, 1)
-    assert "z" not in loop.state.zone_seek_ts
-    assert "z" not in loop.state.zone_seek_prev
+    assert loop.state.zone("z").seek is None
 
 
 def test_a_hold_that_inherits_a_deep_chase_eases_toward_its_floor_at_the_response_pace():
@@ -768,7 +775,7 @@ def test_a_hold_that_inherits_a_deep_chase_eases_toward_its_floor_at_the_respons
     for (t0, d0), (t1, d1) in pairwise(changes):
         assert d1 - d0 == pytest.approx(0.5)
         assert t1 - t0 >= WAIT - 1e-6
-    assert loop.depth("z") >= -controller.TRACK_DELTA_MIN_K - 1e-9
+    assert loop.depth("z") >= -head_depth.TRACK_DELTA_MIN_K - 1e-9
 
 
 @pytest.mark.parametrize("failed", [False, True])
@@ -776,14 +783,14 @@ def test_a_hold_is_re_requested_on_spacing_only_after_a_failed_send(failed):
     head = replace(_head(None), delivery_failed=failed)
     loop = heat_anchor(depth=1.0, heads=(head,))
     loop.seed("z", [22.6] * 15, start=NOW - 15 * MINUTE)
-    loop.state.zone_seek_backoff_ts["z"] = NOW  # keep the probe out of this test
+    loop.state.zone("z").seek_backoff_ts = NOW  # keep the probe out of this test
     _steady(loop, 10)
     sent = loop.commands("z")
     assert bool(sent) is failed
     if failed:
         assert all(c.head_depth_k == 1.0 for _, c in sent)
         for (t0, _), (t1, _) in pairwise(sent):
-            assert t1 - t0 >= controller.COMMAND_SPACING_S - 1e-6
+            assert t1 - t0 >= tick_context.COMMAND_SPACING_S - 1e-6
 
 
 def test_failed_hold_retries_slow_down_but_never_stop():
@@ -791,43 +798,43 @@ def test_failed_hold_retries_slow_down_but_never_stop():
         head = replace(_head(None), delivery_failed=True, delivery_attempts=attempts)
         loop = heat_anchor(depth=1.0, heads=(head,))
         loop.seed("z", [22.6] * 15, start=NOW - 15 * MINUTE)
-        loop.state.zone_seek_backoff_ts["z"] = NOW
+        loop.state.zone("z").seek_backoff_ts = NOW
         _steady(loop, 75)
         return [t for t, _ in loop.commands("z")]
 
     counts = [len(sends(n)) for n in (1, 2, 3, 50)]
     assert counts[0] > counts[1] > counts[2] > counts[3] >= 2
     deaf = sends(50)
-    assert all(b - a <= controller.HOLD_RETRY_MAX_S + MINUTE for a, b in pairwise(deaf))
+    assert all(b - a <= tick_context.HOLD_RETRY_MAX_S + MINUTE for a, b in pairwise(deaf))
 
 
 def test_undo_never_jumps_past_a_later_ordinary_step():
     loop = _seek_loop()
     while not loop.depth_changes("z"):
         _steady(loop, 1)
-    assert loop.state.zone_seek_prev["z"] == (1.0, 0.0)
-    HeadDepth(loop.state, "z").sync(2.0, loop.now)  # an ordinary step deepened the hold
+    assert loop.state.zone("z").seek.before == HeadSetting(1.0)
+    HeadDepth(loop.state, "z").sync(2.0)  # an ordinary step deepened the hold
     loop.issued["z"] = 2.0
-    loop.state.zone_depth_changed_ts["z"] = loop.now
+    loop.state.zone("z").depth_changed_ts = loop.now
     _steady(loop, 1, watts=None)
     assert loop.depth("z") == 2.0
-    assert "z" not in loop.state.zone_seek_prev
+    assert loop.state.zone("z").seek is None
 
 
 def test_hold_to_demand_ends_the_probe_but_keeps_the_issued_shift():
     loop = _seek_loop(depth=2.0, heads=(_head(1.0),))
     while not loop.commands("z"):
         _steady(loop, 1)
-    assert loop.state.zone_hold_trim_k["z"] == 0.5
+    assert loop.state.zone("z").setting.trim_k == 0.5
     for _ in range(30):  # the room falls out of the band: the hold becomes demand
         loop.tick({"z": 21.2}, electrical=_running(loop.now))
-        if "z" not in loop.state.zone_parked_since:
+        if loop.state.zone("z").parked_since is None:
             break
-    assert "z" not in loop.state.zone_parked_since
-    assert "z" not in loop.state.zone_seek_prev and "z" not in loop.state.zone_seek_ts
-    assert "z" not in loop.state.zone_seek_hold_ts
+    assert loop.state.zone("z").parked_since is None
+    assert loop.state.zone("z").seek is None
+    assert loop.state.zone("z").seek_hold_ts is None
     if (loop.depth("z") or 0.0) > 0.0:
-        assert loop.state.zone_hold_trim_k["z"] == 0.5
+        assert loop.state.zone("z").setting.trim_k == 0.5
 
 
 def test_no_probe_while_a_send_is_failing():
@@ -842,7 +849,7 @@ def test_the_gap_that_stopped_the_compressor_is_not_tried_again_the_same_day():
         _steady(loop, 1)
     _steady(loop, 2, watts=None)
     assert loop.depth("z") == 1.0
-    mode, _, gap = loop.state.zone_seek_cutoff["z"]
+    mode, _, gap = loop.state.zone("z").seek_cutoff
     assert mode == MODE_HEAT and gap == pytest.approx(1.3)
     before = len(loop.depth_changes("z"))
     _steady(loop, 8 * 60)  # well past the rest; the head still reads as close
@@ -850,7 +857,7 @@ def test_the_gap_that_stopped_the_compressor_is_not_tried_again_the_same_day():
     # The head has moved well clear of its cutoff: lower output may be tried.
     loop.templates["z"] = replace(loop.templates["z"], heads=(_head(0.3),))
     _steady(loop, 60)
-    assert loop.state.zone_hold_trim_k.get("z", 0.0) > 0.0 or loop.depth("z") > 1.0
+    assert loop.state.zone("z").setting.trim_k > 0.0 or loop.depth("z") > 1.0
 
 
 def test_a_deep_chase_is_not_eased_while_the_room_needs_more():

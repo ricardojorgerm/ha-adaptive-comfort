@@ -32,6 +32,7 @@ from custom_components.adaptive_comfort.core.types import (
     STATE_HEATING,
     STATE_STANDBY,
     ControllerState,
+    HeadSetting,
     RoomConfig,
     Settings,
     ZoneConfig,
@@ -172,7 +173,7 @@ def test_compression_floor_counts_fan_only_and_parked_heads():
     fan = zone("fan", state=STATE_FAN_ONLY)
     held = zone("held", n_rooms=2)
     rt = runtime({}, {}, [zone("a", state=STATE_COOLING), fan, held])
-    rt.controller_state.zone_parked_since["held"] = NOW - 600.0
+    rt.controller_state.zone("held").parked_since = NOW - 600.0
     floor = rt._compression_floor_w(rt._head_activities(NOW))
     assert floor == park.fan_floor_w(4, per_head_w=rt.settings.fan_floor_per_head_w)
 
@@ -203,9 +204,8 @@ def _park_rt(*zones: ZoneRuntime, margin: float = 1.0) -> AdaptiveComfortRuntime
     # Held long enough that a fresh fit's whole interval (ending NOW - 60 s)
     # ran at this depth and the settle delay has passed.
     since = NOW - max(PARK_OBS_DELAY_S, FIT_STEP_S + 60.0) - 10.0
-    rt.controller_state.zone_parked_since["p"] = since
-    rt.controller_state.zone_park_margin["p"] = margin
-    rt.controller_state.zone_head_depth_k["p"] = margin
+    rt.controller_state.zone("p").parked_since = since
+    rt.controller_state.zone("p").setting = HeadSetting(margin)
     return rt
 
 
@@ -281,13 +281,13 @@ def test_park_evidence_follows_the_house_direction():
     parked.head_state = STATE_HEATING
     rt = _park_rt(parked)
     parked.park.preferred_margin_k = 2.5  # cool estimator's learned depth
-    rt.controller_state.zone_park_preferred["p"] = 2.5
+    rt.controller_state.zone("p").park_preferred = 2.5
     rt.controller_state.mode = MODE_HEAT
     _settle(rt, 600.0)
     rt._update_park_learners(NOW)
     assert parked.parks.active_mode == MODE_HEAT
     heat_default = park.ParkEstimator().preferred_margin_k
-    assert rt.controller_state.zone_park_preferred["p"] == heat_default
+    assert rt.controller_state.zone("p").park_preferred == heat_default
     assert parked.parks.by_mode[MODE_HEAT].extraction_w == 400.0
     assert parked.parks.by_mode[MODE_COOL].samples == 0
     # A head still running the other direction is not this ledger's evidence.
@@ -310,8 +310,8 @@ def test_one_fit_is_attributed_once_and_never_across_a_depth_change():
     assert parked.park_sample == "no_attributable_evidence"
     # Step to +1.5 K: the same (and any older) interval is not its evidence.
     st = rt.controller_state
-    st.zone_park_margin["p"] = st.zone_head_depth_k["p"] = 1.5
-    st.zone_depth_changed_ts["p"] = NOW + 60.0
+    st.zone("p").setting = HeadSetting(1.5)
+    st.zone("p").depth_changed_ts = NOW + 60.0
     for i in range(2, 5):
         rt._update_park_learners(NOW + 60.0 * i)
     assert parked.park.samples == 1
@@ -356,8 +356,8 @@ def test_zero_or_chase_depth_is_not_park_evidence():
     parked = _parked("p", sensible_w=-50.0, fresh=True)
     rt = _park_rt(parked)
     st = rt.controller_state
-    st.zone_park_margin.pop("p")
-    st.zone_head_depth_k["p"] = 0.0
+    st.zone("p").setting = None
+    st.zone("p").setting = HeadSetting(0.0)
     _settle(rt, 10.0)
     rt._update_park_learners(NOW)
     assert parked.park.samples == 0 and parked.park_sample == "none"
@@ -388,7 +388,7 @@ def test_house_cop_files_each_delivery_once_and_scales_mirrored_heads():
     mirrored = zone("m", n_rooms=2, state=STATE_HEATING)
     rt = runtime({}, {}, [mirrored])
     rt.controller_state.mode = MODE_HEAT
-    rt.controller_state.zone_head_depth_k["m"] = 0.5
+    rt.controller_state.zone("m").setting = HeadSetting(0.5)
     for i in range(16):
         ts = NOW + 60.0 * i
         if i in (10, 15):  # the zone keeps its latest observation between closes

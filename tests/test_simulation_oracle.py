@@ -23,7 +23,7 @@ from pathlib import Path
 
 import pytest
 
-from custom_components.adaptive_comfort.core import controller, simulator
+from custom_components.adaptive_comfort.core import modulation, simulator
 from custom_components.adaptive_comfort.core.simulator import (
     COOL,
     HEAT,
@@ -769,7 +769,7 @@ def test_scorecard_integrates_exactly_against_the_contemporaneous_band():
 def _steady_day(season: str, probe: bool, monkeypatch) -> ClosedLoop:
     """A heavy room at constant weather whose load one head carries without pause."""
     if not probe:
-        monkeypatch.setattr(controller, "SEEK_HEADROOM_K", 99.0)
+        monkeypatch.setattr(modulation, "SEEK_HEADROOM_K", 99.0)
     room = _room("living", 22.0, k=1.3, volume=59.0)
     room.mass_wh_per_k = 25.0 * room.c_eff_wh_per_k
     room.mass_ua_w_per_k = 10.0 * room.c_eff_wh_per_k
@@ -812,7 +812,7 @@ def test_probe_finds_the_cutoff_once_and_does_not_make_the_plant_cycle(season, m
     stops = [t for t, reason in steps if reason == "seek_stopped_compressor"]
     score = loop.score()
     assert probes, "the meter evidence never let the probe run"
-    assert all(b - a >= controller.PERSISTENT_WAITS * 300.0 for a, b in itertools.pairwise(probes))
+    assert all(b - a >= modulation.PERSISTENT_WAITS * 300.0 for a, b in itertools.pairwise(probes))
     # One stop teaches the head's own cutoff; it is not approached again that day.
     assert len(stops) <= 1
     assert score.compressor_starts <= quiet.compressor_starts + 2

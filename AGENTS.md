@@ -71,7 +71,17 @@ and test both disruption and recovery.
 | `core/rls.py`, `core/series.py`, `core/psychro.py` | RLS + box-ridge solver; time-series ring buffer; psychrometrics. |
 | `core/persisted.py` | Section-wise decode helpers for learner state. |
 | **core: planner layer** | |
-| `core/controller.py` | `tick(snapshot, state, planner=None) → Decision`, orchestrating phases: `_settle_context` (bands, `_confirm_crossings`, election) → `_select_zones` → `_consult_planner` → Manual / Off exits → regime, windows, fan assist, shedding → `_reconcile_direction` → `_emit_zone`. Signed-depth modulation (`_response`, `_demand_step`, `_hold_step`, `_apply_step`) is one path for demand, holds, helpers and walks. |
+| `core/controller.py` | `tick(snapshot, state, planner=None) → Decision`: phase order only. `_settle_context` → `_select_zones` → `_consult_planner` → Manual / Off exits → regime, windows, fan assist, shedding → `_reconcile_direction` → `_emit_zone`. Also `enter_manual`, `disable_zone`. Import every other name from the module that owns it; nothing is re-exported here. |
+| `core/election.py` | Comfort bands, `_confirm_crossings`, house direction election (`_settle_context`). |
+| `core/selection.py` | Who runs: demand, helpers, pack, coil-loading (Tevap) extras, COP consolidation, `energy_wait`. |
+| `core/demand.py` | Whether one room wants conditioning, now or by a trusted forecast. |
+| `core/plan_seam.py` | Where `planning.py` may replace the first run / stop action. |
+| `core/anchor.py`, `core/free_ride.py`, `core/quiet_night.py` | Prefer-continuous anchor; rooms carried by a sibling; quiet-night cover and bank. |
+| `core/fan_assist.py`, `core/shedding.py` | Fan assist and window suggestions; contracted-power shedding. |
+| `core/conditioning.py` | Emission for wanted rooms: target, depth bounds, command. |
+| `core/holds.py`, `core/hold_limits.py` | Kept-loaded holds: enter, keep, release; learned depth ceilings and entry estimates. |
+| `core/modulation.py` | Signed-depth modulation (`_response`, `_demand_step`, `_hold_step`, `_seek_lower`, `_apply_step`): one path for demand, holds, helpers and walks. |
+| `core/tick_context.py`, `core/band_edges.py` | `_Context` / `_Selection` / `_Plan` passed between phases and the `_Dispatch` command collector; pure band predicates. |
 | `core/planning.py` | Receding-horizon planner over `model.forecast` (`PlanReview`); gates `skill_gate` / `passive_gate` / `zone_gates` / `enabled_stages`; never mutates state. |
 | `core/comfort.py` | Bands, presets, envelope, demand setpoints, `effective_zone_occupied`, `forecast_trusted`, mode arbitration (`dominant_mode`). |
 | `core/cop_timing.py` | COP-timed efficiency-band widen (center fixed): band COP vs forecast, hysteretic `cop_widen_k`, Boost stretches only the conditioning edge. |
@@ -82,13 +92,13 @@ and test both disruption and recovery.
 | `core/plant.py` | The one owner of timing guards: plant run clock / `plant_min_on`, per-zone start / stop legality. |
 | `core/heads.py` | `house_action`, the `Delivery` state machine (waiting → pending → confirmed / mismatch / timed_out / rejected), `direction_interlock`. |
 | `core/direction.py` | Shared-compressor direction reconciliation (switch / stop / hold) and `hub_off`. |
-| `core/head_depth.py` | `HeadDepth`: signed depth plus distinct chase floor, hold_since (kept-loaded session), hold_ref, probe clocks. `sync` sets depth only; sessions start/end explicitly (`end_session`, `clear_hold`). `zone_park_margin` is the redundant d>0 mirror. |
+| `core/head_depth.py` | `HeadDepth`: signed depth plus distinct chase floor, hold_since (kept-loaded session), hold_ref, probe clocks. `sync` is the only writer of a room's `HeadSetting` (depth + trim); sessions start/end explicitly (`end_session`, `clear_hold`). |
 | `core/assessment.py` | `PassiveAssessment`: read-only equipment assessment → findings. |
 | `core/assessment_segment.py` | Episode segmentation from shared electrical evidence. |
 | `core/assessment_match.py` | Covariate matching vs reference episodes, day-block bootstrap. |
 | `core/assessment_integrity.py` | Meter counter / telemetry cross-checks. |
 | `core/assessment_types.py`, `core/assessment_codec.py` | Assessment records and their validating JSON codec. |
-| `core/types.py` | Shared dataclasses: `Settings`, `ZoneSnapshot`, `ModeInputs`, `HouseSnapshot`, `Command` (signed `head_depth_k` only — HA/COP still use the token `"park"` for d>0), `ControllerState` (+ persistence), `HeadObservation`, `Decision`. |
+| `core/types.py` | Shared dataclasses: `Settings`, `ZoneSnapshot`, `ModeInputs`, `HouseSnapshot`, `Command` (signed `head_depth_k` only — HA/COP still use the token `"park"` for d>0), `ZoneState` (one room's controller memory, incl. its `HeadSetting`), `ControllerState` (house-wide + `zones`, persistence), `HeadObservation`, `Decision`. |
 | `core/numeric.py` | Finite-number guards; the one owner for every layer. |
 | `core/simulator.py` | Test-only `SimHouse` (1R1C truth) and `OracleHouse` (closed-loop oracle). |
 | **adapter** | |
@@ -264,7 +274,9 @@ and test both disruption and recovery.
 - **Persistence**: everything that must survive a restart goes through `coordinator._persist()`
   / `_restore` and the `to_dict`/`from_dict` pairs; restore is per section
   (`checkpoint.section`, `persisted.decode`), so one corrupt section resets alone. New
-  controller state: dataclass + `to_dict` + `from_dict`. New setting: the `Settings` field
+  per-room controller state: a `ZoneState` field (`state.zone(zid)`), plus a `_STORED` row in
+  `core/types.py` if it must survive a restart (stored as per-field `zone_*` maps). New
+  house-wide state: `ControllerState` field + `to_dict` + `from_dict`. New setting: the `Settings` field
   persists automatically (`checkpoint.settings_dict`), but `checkpoint.restore_settings` only
   restores bools, `_RANGES` numbers and named cases — add a validator or it silently resets —
   plus the switch/number/select entity if user-facing. A changed config fingerprint
@@ -283,7 +295,7 @@ and test both disruption and recovery.
   not a session**: crossing zero never stops a head, never clears a useful
   anchor and is never a reason to jump. On/off stays explicit (selection,
   guards, releases). "Parking" survives only as a *kept-loaded session*
-  (`zone_parked_since`): a running head nobody wants on that is kept
+  (`ZoneState.parked_since`): a running head nobody wants on that is kept
   (prefer-continuous anchor, pack, probe, sibling exploit, run-out). Being
   wanted again ends the session (`hold_to_demand`). Changing between
   demand and hold in either direction keeps the live depth and response
@@ -317,7 +329,7 @@ and test both disruption and recovery.
   settled no-compression solo plant makes a need-ward point trend credible
   (`no_delivery`); with siblings only the room trend counts (a sibling's
   compression proves nothing about this head). An acknowledged setpoint is not
-  proof of delivery. The pacing clock (`zone_depth_changed_ts`) is transient:
+  proof of delivery. The pacing clock (`ZoneState.depth_changed_ts`) is transient:
   after a restart a running depth is adopted and re-observed for one wait.
   Failed hold sends retry on spacing that doubles per failure up to
   `HOLD_RETRY_MAX_S`, never stopping; a confirmation resets it.
@@ -331,8 +343,8 @@ and test both disruption and recovery.
   and `SEEK_HEADROOM_K` inside the need edge, give up one half step: when
   every head's `achieved_depth_k` has shrunk at least a step below the
   commanded depth (its reading followed the falling output), raise the
-  transient `hold_trim_k` — `head_frame.translate` shifts each frozen
-  setpoint by the trim delta, depth unchanged — else deepen within the
+  transient `HeadSetting.trim_k`, depth unchanged (`Command.hold_offset_k` = depth + trim
+  is the one offset `head_frame.translate` steps each frozen setpoint by) — else deepen within the
   ceiling. Rest within `SEEK_DRAW_MARGIN` of the owner's minimum draw, for
   `SEEK_BACKOFF_S` after any hold `more` step, and without electrical proof.
   The probe clock starts at the later of the hold's first tick and the last
@@ -507,7 +519,7 @@ and test both disruption and recovery.
   (including while conditioning — `free_float` is the counterfactual) over `MODE_HORIZON_H`
   (8 h), with flat temperature persistence for untrusted zones (for mixed houses).
   Manufactured-side skip is **per-zone and symmetric** (`excursion_manufactured`: head in
-  that direction, positive hold, or `zone_last_cool`/`zone_last_heat` within
+  that direction, positive hold, or `ZoneState.last_cool`/`last_heat` within
   `MANUFACTURED_SKIP_S`) — not a house-wide `state.mode` blank. A cooling head does
   not add cold (overshoot ≠ heat demand); a heating head does not add warm. Seasonal
   present-excess, emergency override and the indoor-deviation fallback skip the

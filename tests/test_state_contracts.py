@@ -2,7 +2,7 @@
 
 import pytest
 
-from custom_components.adaptive_comfort.core import controller, cop_timing, head_depth
+from custom_components.adaptive_comfort.core import controller, cop_timing, election, head_depth
 from custom_components.adaptive_comfort.core.head_depth import HeadDepth
 from custom_components.adaptive_comfort.core.types import (
     MODE_AUTO,
@@ -10,6 +10,7 @@ from custom_components.adaptive_comfort.core.types import (
     MODE_HEAT,
     STATE_COOLING,
     ControllerState,
+    HeadSetting,
     ModeInputs,
     Settings,
 )
@@ -37,7 +38,7 @@ def _inputs():
 def test_forced_reversal_resolves_inputs_for_new_direction(mode):
     zone = make_zone("z", 22.5, standing_load_w=999.0)
     snap = make_snapshot([zone], Settings(hvac_mode=mode), mode_inputs=_inputs())
-    resolved = controller.resolve_mode_inputs(snap, mode)
+    resolved = election.resolve_mode_inputs(snap, mode)
     assert resolved.cop_by_head_count_banded == _inputs()[mode].cop_by_head_count_banded
     assert resolved.cop_by_band_mode == mode
     assert resolved.zones[0].standing_load_w == _inputs()[mode].standing_load_w["z"]
@@ -47,7 +48,7 @@ def test_thin_ledger_for_direction_uses_no_other_season():
     zone = make_zone("z", 22.5, standing_load_w=999.0)
     inputs = {MODE_COOL: _inputs()[MODE_COOL]}
     snap = make_snapshot([zone], mode_inputs=inputs)
-    resolved = controller.resolve_mode_inputs(snap, MODE_HEAT)
+    resolved = election.resolve_mode_inputs(snap, MODE_HEAT)
     assert resolved.cop_by_head_count_banded == {}
     assert resolved.cop_by_band == {}
     assert resolved.zones[0].standing_load_w is None
@@ -61,11 +62,11 @@ def test_legacy_flat_inputs_tagged_for_other_mode_are_not_reused():
         cop_by_band={"mild": 4.0},
         cop_by_band_mode=MODE_COOL,
     )
-    heat = controller.resolve_mode_inputs(snap, MODE_HEAT)
+    heat = election.resolve_mode_inputs(snap, MODE_HEAT)
     assert heat.cop_by_head_count_banded == {}
     assert heat.cop_by_depth == {}
     assert heat.cop_by_band == {}
-    cool = controller.resolve_mode_inputs(snap, MODE_COOL)
+    cool = election.resolve_mode_inputs(snap, MODE_COOL)
     assert cool.cop_by_head_count_banded == {1: 3.0}
 
 
@@ -93,11 +94,11 @@ def test_automatic_reversal_uses_elected_mode_inputs():
 
 def test_sync_to_chase_drops_orphan_margin_without_session():
     state = ControllerState()
-    state.zone_park_margin["z"] = 1.0
-    HeadDepth(state, "z").sync(-0.5, NOW)
-    assert state.zone_head_depth_k == {"z": -0.5}
-    assert state.zone_park_margin == {}
-    assert state.zone_track_delta["z"] == 0.5
+    state.zone("z").setting = HeadSetting(1.0)
+    HeadDepth(state, "z").sync(-0.5)
+    assert state.zone_values("head_depth_k") == {"z": -0.5}
+    assert state.zone_values("park_margin") == {}
+    assert state.zone("z").track_delta == 0.5
 
 
 @pytest.mark.parametrize(
@@ -112,14 +113,14 @@ def test_sync_to_chase_drops_orphan_margin_without_session():
 def test_restore_canonicalizes_depth_views(raw, expected_depth, expected_margin):
     raw = {**raw, "zone_track_delta": {"z": 1.5}, "zone_last_park_probe": {"z": 5.0}}
     state = ControllerState.from_dict(raw)
-    assert state.zone_head_depth_k.get("z") == expected_depth
-    assert state.zone_park_margin.get("z") == expected_margin
+    assert state.zone("z").head_depth_k == expected_depth
+    assert state.zone("z").park_margin == expected_margin
     # Distinct chase floor and probe clocks survive canonicalization.
-    assert state.zone_last_park_probe == {"z": 5.0}
+    assert state.zone_values("last_park_probe") == {"z": 5.0}
     if expected_depth < 0:
-        assert state.zone_track_delta["z"] == 0.5
+        assert state.zone("z").track_delta == 0.5
     else:
-        assert state.zone_track_delta["z"] == 1.5
+        assert state.zone("z").track_delta == 1.5
 
 
 def test_margin_mirrors_positive_depth_after_every_tick():
@@ -134,7 +135,7 @@ def test_margin_mirrors_positive_depth_after_every_tick():
     )
     state = warmed_state([hot])
     state.mode = MODE_COOL
-    state.zone_park_margin["z"] = 2.0  # orphan from an older save
+    state.zone("z").setting = HeadSetting(2.0)  # orphan from an older save
     for minute in range(10):
         temp = 22.6 - 0.05 * minute
         zone = make_zone(
@@ -149,9 +150,9 @@ def test_margin_mirrors_positive_depth_after_every_tick():
         controller.tick(
             make_snapshot([zone], Settings(hvac_mode=MODE_COOL), now=NOW + 60 * minute), state
         )
-        positive = {k for k, v in state.zone_head_depth_k.items() if v > 0}
-        assert set(state.zone_park_margin) == positive
-        assert all(state.zone_park_margin[k] == state.zone_head_depth_k[k] for k in positive)
+        positive = {k for k, v in state.zone_values("head_depth_k").items() if v > 0}
+        assert set(state.zone_values("park_margin")) == positive
+        assert all(state.zone(k).park_margin == state.zone(k).head_depth_k for k in positive)
 
 
 # --- adapt: same-sample callbacks do not learn twice ---------------------------
@@ -165,17 +166,17 @@ def test_same_sample_callback_does_not_step_tracking_or_learning():
     settings = Settings(hvac_mode=MODE_COOL)
     controller.tick(make_snapshot([hot, rider], settings), state)
     after_first = (
-        dict(state.zone_track_delta),
+        dict(state.zone_values("track_delta")),
         {k: dict(v) for k, v in state.sibling_sustain.items()},
-        dict(state.zone_head_depth_k),
-        dict(state.zone_park_preferred),
+        dict(state.zone_values("head_depth_k")),
+        dict(state.zone_values("park_preferred")),
     )
     controller.tick(make_snapshot([hot, rider], settings, adapt=False), state)
     after_second = (
-        dict(state.zone_track_delta),
+        dict(state.zone_values("track_delta")),
         {k: dict(v) for k, v in state.sibling_sustain.items()},
-        dict(state.zone_head_depth_k),
-        dict(state.zone_park_preferred),
+        dict(state.zone_values("head_depth_k")),
+        dict(state.zone_values("park_preferred")),
     )
     assert after_second == after_first
 
@@ -198,40 +199,40 @@ def test_adapt_false_still_commits_guarded_actions():
 
 def test_enter_manual_releases_holds_and_adaptive_bookkeeping():
     state = ControllerState()
-    HeadDepth(state, "a").sync(1.0, NOW)
-    HeadDepth(state, "b").sync(-1.0, NOW)
-    state.zone_fan["c"] = True
+    HeadDepth(state, "a").sync(1.0)
+    HeadDepth(state, "b").sync(-1.0)
+    state.zone("c").fan = True
     state.shed["a"] = NOW
     state.override_zone, state.override_mode, state.override_since = "a", MODE_HEAT, NOW
     controller.enter_manual(state, NOW)
-    assert state.zone_head_depth_k == {}
-    assert state.zone_parked_since == {}
-    assert state.zone_park_margin == {}
-    assert state.zone_track_delta == {}
-    assert state.zone_fan == {}
+    assert state.zone_values("head_depth_k") == {}
+    assert state.zone_values("parked_since") == {}
+    assert state.zone_values("park_margin") == {}
+    assert state.zone_values("track_delta") == {}
+    assert state.zone_values("fan") == {}
     assert state.shed == {}
     assert state.override_zone is None
 
 
 def test_release_hold_is_the_public_cleanup():
     state = ControllerState()
-    HeadDepth(state, "z").sync(1.0, NOW)
-    state.zone_park_probe_entry["z"] = 3
+    HeadDepth(state, "z").sync(1.0)
+    state.zone("z").park_probe_entry = 3
     head_depth.release_hold(state, "z", NOW)
-    assert "z" not in state.zone_parked_since
-    assert "z" not in state.zone_head_depth_k
-    assert state.zone_last_park_abort["z"] == NOW
+    assert state.zone("z").parked_since is None
+    assert state.zone("z").head_depth_k is None
+    assert state.zone("z").last_park_abort == NOW
 
 
 def test_disable_zone_clears_zone_bookkeeping_only():
     state = ControllerState()
-    HeadDepth(state, "a").sync(1.0, NOW)
-    HeadDepth(state, "b").sync(1.0, NOW)
-    state.zone_fan["a"] = True
+    HeadDepth(state, "a").sync(1.0)
+    HeadDepth(state, "b").sync(1.0)
+    state.zone("a").fan = True
     state.override_zone, state.override_mode, state.override_since = "b", MODE_HEAT, NOW
     controller.disable_zone(state, "a", NOW)
-    assert "a" not in state.zone_head_depth_k and "a" not in state.zone_fan
-    assert state.zone_head_depth_k["b"] == 1.0
+    assert state.zone("a").head_depth_k is None and state.zone("a").fan is None
+    assert state.zone("b").head_depth_k == 1.0
     assert state.override_zone == "b"
     controller.disable_zone(state, "b", NOW)
     assert (state.override_zone, state.override_mode) == (None, None)
@@ -244,21 +245,21 @@ def test_new_controller_fields_round_trip_and_intent_is_not_persisted():
     state = ControllerState()
     state.mode_source = "override"
     state.override_zone, state.override_mode, state.override_since = "z", MODE_HEAT, NOW
-    state.zone_last_heat["z"] = NOW - 60
-    state.zone_fan_ref["z"] = (NOW - 120, 0.8)
-    state.zone_fan_backoff["z"] = NOW - 30
+    state.zone("z").last_heat = NOW - 60
+    state.zone("z").fan_ref = (NOW - 120, 0.8)
+    state.zone("z").fan_backoff = NOW - 30
     state.regime_mode = MODE_COOL
-    state.zone_last_cmd_mode["z"] = MODE_HEAT
+    state.zone("z").last_cmd_mode = MODE_HEAT
     restored = ControllerState.from_dict(state.to_dict())
     assert restored.mode_source == "override"
     assert (restored.override_zone, restored.override_mode) == ("z", MODE_HEAT)
     assert restored.override_since == NOW
-    assert restored.zone_last_heat == {"z": NOW - 60}
-    assert restored.zone_fan_ref == {"z": (NOW - 120, 0.8)}
-    assert restored.zone_fan_backoff == {"z": NOW - 30}
+    assert restored.zone_values("last_heat") == {"z": NOW - 60}
+    assert restored.zone_values("fan_ref") == {"z": (NOW - 120, 0.8)}
+    assert restored.zone_values("fan_backoff") == {"z": NOW - 30}
     assert restored.regime_mode == MODE_COOL
     # No stale direction assumption survives a restart (plan A2).
-    assert restored.zone_last_cmd_mode == {}
+    assert restored.zone_values("last_cmd_mode") == {}
 
 
 # --- saturated heads --------------------------------------
@@ -282,6 +283,6 @@ def test_saturated_head_does_not_deepen_chase(mode, temp, state_name):
     zone = make_zone("z", temp, is_on=True, head_mode=mode, heads=(head,))
     state = warmed_state([zone])
     state.mode = mode
-    state.zone_track_delta["z"] = 1.0
+    state.zone("z").track_delta = 1.0
     controller.tick(make_snapshot([zone], Settings(hvac_mode=mode)), state)
-    assert state.zone_track_delta["z"] == 1.0
+    assert state.zone("z").track_delta == 1.0

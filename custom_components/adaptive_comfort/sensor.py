@@ -44,6 +44,12 @@ class ZoneSensorDescription(SensorEntityDescription):
     attr_fn: Callable[[ZoneRuntime, AdaptiveComfortRuntime], dict | None] = lambda _z, _r: None
 
 
+def _park_preferred(zone, runtime) -> float:
+    """The controller's working hold depth, else the learned one."""
+    working = runtime.controller_state.zone(zone.config.zone_id).park_preferred
+    return zone.park.preferred_margin_k if working is None else working
+
+
 def _round(value: float | None, digits: int = 2) -> float | None:
     return None if value is None else round(value, digits)
 
@@ -201,11 +207,11 @@ HOUSE_SENSORS: tuple[HouseSensorDescription, ...] = (
         translation_key="parked_zones",
         state_class=SensorStateClass.MEASUREMENT,
         entity_category=EntityCategory.DIAGNOSTIC,
-        value_fn=lambda r: len(r.controller_state.zone_parked_since),
+        value_fn=lambda r: len(r.controller_state.zone_values("parked_since")),
         attr_fn=lambda r: {
             "zones": sorted(
                 r.zones[zid].config.name
-                for zid in r.controller_state.zone_parked_since
+                for zid in r.controller_state.zone_values("parked_since")
                 if zid in r.zones
             )
         },
@@ -527,7 +533,7 @@ ZONE_SENSORS: tuple[ZoneSensorDescription, ...] = (
         attr_fn=lambda z, r: {
             "device_setpoints": {h.entity_id: h.device_sp_c for h in z.heads},
             "room_temp": None if z.temp is None else round(z.temp, 2),
-            "track_delta_k": r.controller_state.zone_track_delta.get(z.config.zone_id),
+            "track_delta_k": r.controller_state.zone(z.config.zone_id).track_delta,
         },
     ),
     ZoneSensorDescription(
@@ -563,7 +569,7 @@ ZONE_SENSORS: tuple[ZoneSensorDescription, ...] = (
         native_unit_of_measurement="K",
         state_class=SensorStateClass.MEASUREMENT,
         entity_category=EntityCategory.DIAGNOSTIC,
-        value_fn=lambda z, r: _round(r.controller_state.zone_track_delta.get(z.config.zone_id), 2),
+        value_fn=lambda z, r: _round(r.controller_state.zone(z.config.zone_id).track_delta, 2),
     ),
     ZoneSensorDescription(
         key="park_classification",
@@ -574,9 +580,7 @@ ZONE_SENSORS: tuple[ZoneSensorDescription, ...] = (
         value_fn=lambda z, r: z.park.classification,
         attr_fn=lambda z, r: {
             "park_samples": z.park.samples,
-            "park_preferred_margin_k": r.controller_state.zone_park_preferred.get(
-                z.config.zone_id, z.park.preferred_margin_k
-            ),
+            "park_preferred_margin_k": _park_preferred(z, r),
             "park_active_ratio": (
                 None if z.park.active_ratio is None else round(z.park.active_ratio, 3)
             ),
@@ -587,7 +591,7 @@ ZONE_SENSORS: tuple[ZoneSensorDescription, ...] = (
             "park_residual_max_margin_k": z.park.residual_max_margin_k(),
             "park_residual_edge_k": z.park.residual_edge_k(),
             "park_current_is_fan_type": z.park.current_is_fan_type(
-                r.controller_state.zone_park_margin.get(z.config.zone_id)
+                r.controller_state.zone(z.config.zone_id).park_margin
             ),
             "park_margin_bins": z.park.margin_bins,
         },
@@ -598,16 +602,14 @@ ZONE_SENSORS: tuple[ZoneSensorDescription, ...] = (
         native_unit_of_measurement="K",
         state_class=SensorStateClass.MEASUREMENT,
         entity_category=EntityCategory.DIAGNOSTIC,
-        value_fn=lambda z, r: _round(r.controller_state.zone_park_margin.get(z.config.zone_id), 2),
+        value_fn=lambda z, r: _round(r.controller_state.zone(z.config.zone_id).park_margin, 2),
         attr_fn=lambda z, r: {
-            "park_preferred_margin_k": r.controller_state.zone_park_preferred.get(
-                z.config.zone_id, z.park.preferred_margin_k
-            ),
+            "park_preferred_margin_k": _park_preferred(z, r),
             "park_fan_type_min_margin_k": z.park.fan_type_min_margin_k(),
             "park_residual_max_margin_k": z.park.residual_max_margin_k(),
             "park_residual_edge_k": z.park.residual_edge_k(),
             "park_current_is_fan_type": z.park.current_is_fan_type(
-                r.controller_state.zone_park_margin.get(z.config.zone_id)
+                r.controller_state.zone(z.config.zone_id).park_margin
             ),
         },
     ),

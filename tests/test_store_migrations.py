@@ -93,7 +93,11 @@ def assert_user_state(rt) -> None:
     assert s.zone_offsets == {"room": 0.5}
     assert s.zone_enabled == {"room": True}
     cs = rt.controller_state
-    assert (cs.mode, cs.zone_on, cs.zone_since) == ("cool", {"room": True}, {"room": GUARD_TS})
+    assert (cs.mode, cs.zone_values("on"), cs.zone_values("since")) == (
+        "cool",
+        {"room": True},
+        {"room": GUARD_TS},
+    )
     assert rt.t_rm == 19.25
 
 
@@ -294,7 +298,7 @@ async def test_future_checkpoint_falls_back_to_previous_and_keeps_latest_setting
     }
     rt = restored(hass, await store.async_load())
     assert (rt.settings.target, rt.manual_control, rt.settings.band_k) == (23.0, True, 1.0)
-    assert rt.controller_state.zone_since == {"room": GUARD_TS}
+    assert rt.controller_state.zone_values("since") == {"room": GUARD_TS}
     assert rt.actuator.links[HEAD].frozen == HeadTarget(MODE_COOL, 24.0, 1.0)
     assert rt.zones["room"].model.fits[True].prior_source == PRIOR_LEGACY
     assert rt.cop.tables["heads"]["cool|2"] == LedgerEntry(900.0, 300.0, 6, GUARD_TS)

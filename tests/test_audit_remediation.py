@@ -8,14 +8,11 @@ import time
 import pytest
 
 from custom_components.adaptive_comfort.core import controller, power
-from custom_components.adaptive_comfort.core.controller import (
-    WINDOW_GRACE_S,
-    _select_regime,
-    _window_would_help,
-    quantize_setpoint,
-)
+from custom_components.adaptive_comfort.core.fan_assist import WINDOW_GRACE_S, _window_would_help
+from custom_components.adaptive_comfort.core.head_depth import quantize_setpoint
 from custom_components.adaptive_comfort.core.moisture import MoistureBaseline
 from custom_components.adaptive_comfort.core.passive_fit import PRIOR_CONFIGURED, PassiveFit
+from custom_components.adaptive_comfort.core.regime import _select_regime
 from custom_components.adaptive_comfort.core.rls import RLS
 from custom_components.adaptive_comfort.core.thermal import ThermalModel
 from custom_components.adaptive_comfort.core.types import (
@@ -96,21 +93,21 @@ def test_window_grace_survives_brief_disqualification():
     hot = make_zone("bed", 25.5, occupied=True)
     state = warmed_state([hot])
     controller.tick(make_snapshot([hot], settings, t_out=18.0), state)
-    since = state.window_suggest_since["bed"]
+    since = state.zone("bed").window_since
     # Leave suggest pool by entering the comfort band.
     cool_enough = make_zone("bed", 22.5, occupied=True)
     controller.tick(
         make_snapshot([cool_enough], settings, t_out=18.0, now=NOW + 60.0),
         state,
     )
-    assert state.window_suggest_since["bed"] == since
-    assert "bed" in state.window_suggest_out_since
+    assert state.zone("bed").window_since == since
+    assert state.zone("bed").window_out_since is not None
     # Hot again: same since (no re-arm); still inside grace → no cool.
     decision = controller.tick(
         make_snapshot([hot], settings, t_out=18.0, now=NOW + 120.0),
         state,
     )
-    assert state.window_suggest_since["bed"] == since
+    assert state.zone("bed").window_since == since
     assert not any(c.hvac_mode == MODE_COOL for c in decision.commands)
 
 
@@ -122,33 +119,33 @@ def test_window_grace_rearms_after_sustained_out():
     cool_enough = make_zone("bed", 22.5, occupied=True)
     t_leave = NOW + 60.0
     controller.tick(make_snapshot([cool_enough], settings, t_out=18.0, now=t_leave), state)
-    assert "bed" in state.window_suggest_out_since
+    assert state.zone("bed").window_out_since is not None
     t_clear = t_leave + WINDOW_GRACE_S + 1.0
     controller.tick(make_snapshot([cool_enough], settings, t_out=18.0, now=t_clear), state)
-    assert "bed" not in state.window_suggest_since
+    assert state.zone("bed").window_since is None
     t2 = t_clear + 60.0
     controller.tick(make_snapshot([hot], settings, t_out=18.0, now=t2), state)
-    assert abs(state.window_suggest_since["bed"] - t2) < 1e-6
+    assert abs(state.zone("bed").window_since - t2) < 1e-6
 
 
 def test_controller_state_persists_restart_fields():
     st = ControllerState()
-    st.zone_last_cool["a"] = 123.0
-    st.zone_mode_changes["a"] = [1.0, 2.0]
-    st.zone_park_ref["a"] = 24.0
-    st.zone_fan["a"] = True
-    st.window_suggest_since["a"] = 50.0
-    st.window_suggest_out_since["a"] = 60.0
+    st.zone("a").last_cool = 123.0
+    st.zone("a").mode_changes = [1.0, 2.0]
+    st.zone("a").park_ref = 24.0
+    st.zone("a").fan = True
+    st.zone("a").window_since = 50.0
+    st.zone("a").window_out_since = 60.0
     st.override_mode = MODE_HEAT
     st.override_since = 999.0
     st.override_zone = "a"
     restored = ControllerState.from_dict(st.to_dict())
-    assert restored.zone_last_cool["a"] == 123.0
-    assert restored.zone_mode_changes["a"] == [1.0, 2.0]
-    assert restored.zone_park_ref["a"] == 24.0
-    assert restored.zone_fan["a"] is True
-    assert restored.window_suggest_since["a"] == 50.0
-    assert restored.window_suggest_out_since["a"] == 60.0
+    assert restored.zone("a").last_cool == 123.0
+    assert restored.zone("a").mode_changes == [1.0, 2.0]
+    assert restored.zone("a").park_ref == 24.0
+    assert restored.zone("a").fan is True
+    assert restored.zone("a").window_since == 50.0
+    assert restored.zone("a").window_out_since == 60.0
     assert restored.override_mode == MODE_HEAT
     assert restored.override_since == 999.0
     assert restored.override_zone == "a"
@@ -251,11 +248,11 @@ def test_clear_park_unexpressible_charges_abort():
     from custom_components.adaptive_comfort.core.types import ControllerState
 
     state = ControllerState()
-    state.zone_parked_since["z"] = NOW
-    state.zone_park_probe_entry["z"] = 0
+    state.zone("z").parked_since = NOW
+    state.zone("z").park_probe_entry = 0
     release_hold(state, "z", NOW + 10.0)
-    assert "z" not in state.zone_parked_since
-    assert state.zone_last_park_abort.get("z") == NOW + 10.0
+    assert state.zone("z").parked_since is None
+    assert state.zone("z").last_park_abort == NOW + 10.0
 
 
 def test_honest_pac_positive_without_active_heads():

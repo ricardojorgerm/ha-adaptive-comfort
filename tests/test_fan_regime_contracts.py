@@ -1,6 +1,6 @@
 """Fans, window advice and regime are separate actuators/advice (plan A7)."""
 
-from custom_components.adaptive_comfort.core import controller, regime
+from custom_components.adaptive_comfort.core import controller, fan_assist, regime
 from custom_components.adaptive_comfort.core.types import (
     MODE_AUTO,
     MODE_COOL,
@@ -61,7 +61,7 @@ def test_no_recirculation_fans_for_two_cold_rooms():
     settings = Settings(hvac_mode=MODE_COOL, target=22.0, band_k=0.6)
     state = warmed_state([west, east])
     state.mode = MODE_COOL
-    state.zone_fan = {"W": True, "E": True}
+    state.zone("W").fan = state.zone("E").fan = True
     decision = controller.tick(make_snapshot([west, east], settings, t_out=16.5), state)
     assert decision.diag["fan_assist"] == []
     assert sorted((c.zone_id, c.hvac_mode) for c in decision.commands) == [
@@ -99,7 +99,7 @@ def test_warm_coil_is_a_useful_source_for_a_cold_room():
     cold = make_zone("z", 20.5, True)
     hot = make_zone("hot", 25.0)
     state = warmed_state([cold, hot])
-    state.zone_last_heat["z"] = NOW - 300.0
+    state.zone("z").last_heat = NOW - 300.0
     decision = controller.tick(make_snapshot([cold, hot]), state)
     assert "z" in decision.diag["fan_assist"]
 
@@ -111,7 +111,7 @@ def test_fan_cancelled_when_predicted_effect_fails():
     decision = controller.tick(make_snapshot([hot, cold]), state)
     assert _fans(decision) == ["cold"]
     still = make_zone("cold", 21.0, occupied=True, head_state=STATE_FAN_ONLY, **_mixing(21.0, 25.5))
-    later = NOW + controller.FAN_EFFECT_WINDOW_S
+    later = NOW + fan_assist.FAN_EFFECT_WINDOW_S
     decision = controller.tick(make_snapshot([hot, still], now=later), state)
     assert "cold" not in decision.diag["fan_assist"]
     assert ("cold", MODE_OFF) in [(c.zone_id, c.hvac_mode) for c in decision.commands]
@@ -128,6 +128,6 @@ def test_fan_kept_while_effect_appears():
     better = make_zone(
         "cold", 21.3, occupied=True, head_state=STATE_FAN_ONLY, **_mixing(21.3, 25.5)
     )
-    later = NOW + controller.FAN_EFFECT_WINDOW_S
+    later = NOW + fan_assist.FAN_EFFECT_WINDOW_S
     decision = controller.tick(make_snapshot([hot, better], now=later), state)
     assert "cold" in decision.diag["fan_assist"]

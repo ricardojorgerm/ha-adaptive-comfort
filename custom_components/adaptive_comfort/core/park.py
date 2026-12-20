@@ -84,7 +84,7 @@ OVERALL = "overall"  # ``seen`` key of the all-depth extraction class
 FAN_FLOOR_BASE_W = 20.0
 FAN_FLOOR_PER_HEAD_W = 55.0
 MARGIN_BIN_K = 0.5
-# Default / bounds re-exported as controller.PARK_MARGIN_* from MARGIN_*.
+# Default / bounds; head_depth exposes them as PARK_MARGIN_*.
 DEFAULT_MARGIN_K = 1.0
 MARGIN_MIN_K = 1.0
 MARGIN_MAX_K = 3.0
@@ -101,7 +101,7 @@ RESIDUAL_HOLD_DUTY_MIN = 0.3
 EDGE_STEP_K = 0.25
 # Fraction of per-head standing load a residual bin must cover to be
 # eligible as a hysteresis (positive) depth. Kept in sync with
-# controller.PARK_LOAD_COVER_FRACTION.
+# hold_limits.PARK_LOAD_COVER_FRACTION.
 LOAD_COVER_FRACTION = 0.6
 
 

@@ -3,6 +3,7 @@
 import pytest
 
 from custom_components.adaptive_comfort.core import controller
+from custom_components.adaptive_comfort.core import regime as regime_module
 from custom_components.adaptive_comfort.core.types import (
     MODE_COOL,
     ControllerState,
@@ -39,8 +40,8 @@ def snap(zones, t_out, settings=None, now=NOW):
 def warmed(zones, now=NOW):
     st = ControllerState()
     for z in zones:
-        st.zone_since[z.zone_id] = now - 7200.0
-        st.zone_on[z.zone_id] = z.is_on
+        st.zone(z.zone_id).since = now - 7200.0
+        st.zone(z.zone_id).on = z.is_on
     st.mode_since = now - 24 * 3600.0
     return st
 
@@ -85,7 +86,7 @@ def test_regime_dwell_hysteresis():
     small = [make_zone("z1", 26.0, standing_load_w=100.0)]
     controller.tick(snap(small, t_out=30.0, now=NOW + 120.0), st)
     assert st.regime == "continuous"
-    controller.tick(snap(small, t_out=30.0, now=NOW + controller.REGIME_DWELL_S + 60.0), st)
+    controller.tick(snap(small, t_out=30.0, now=NOW + regime_module.REGIME_DWELL_S + 60.0), st)
     assert st.regime == "cycling"
 
 
@@ -105,7 +106,7 @@ def test_continuous_regime_parks_without_sibling():
     assert st.regime == "continuous"
     cmd = next((c for c in d.commands if c.zone_id == "sat"), None)
     assert cmd is not None and cmd.head_depth_k is not None and cmd.head_depth_k > 0
-    assert "sat" in st.zone_parked_since
+    assert st.zone("sat").parked_since is not None
 
 
 def test_continuous_regime_in_heat():
@@ -138,7 +139,7 @@ def test_night_ventilate_forces_ventilate_at_target():
     assert d.diag["regime"] == "continuous"
     # Overnight with the switch on: outdoor at the coolest target → ventilate.
     night = HouseSnapshot(
-        now_ts=NOW + controller.REGIME_DWELL_S + 60.0,
+        now_ts=NOW + regime_module.REGIME_DWELL_S + 60.0,
         local_hour=2.0,
         settings=settings,
         zones=zones,

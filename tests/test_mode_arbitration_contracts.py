@@ -2,7 +2,7 @@
 
 import pytest
 
-from custom_components.adaptive_comfort.core import comfort, controller
+from custom_components.adaptive_comfort.core import comfort, controller, demand
 from custom_components.adaptive_comfort.core.types import (
     MODE_AUTO,
     MODE_COOL,
@@ -12,6 +12,7 @@ from custom_components.adaptive_comfort.core.types import (
     STATE_FAN_ONLY,
     STATE_HEATING,
     ControllerState,
+    HeadSetting,
     Settings,
 )
 from tests.test_controller import NOW, make_snapshot, make_zone, warmed_state
@@ -141,7 +142,7 @@ def test_real_cold_snap_in_summer_latch_reverses_to_heat():
 def test_override_ignores_manufactured_undershoot():
     """A room our own cooling made cold is not an emergency heat request."""
     state = _settled(MODE_COOL, since=LATCHED)
-    state.zone_last_cool["z"] = NOW - 300.0
+    state.zone("z").last_cool = NOW - 300.0
     cold = make_zone("z", 19.0, True, free_float=[19.0] * 24)
     for t in (0.0, SUSTAIN):
         decision = _arbitrate([cold], state, NOW + t)
@@ -201,10 +202,10 @@ def test_manual_suspends_override_bookkeeping():
 def test_recent_heating_is_not_warm_demand():
     zone = make_zone("z", 24.0, free_float=[24.0] * 24)
     state = ControllerState()
-    state.zone_last_heat["z"] = NOW - 600.0
+    state.zone("z").last_heat = NOW - 600.0
     warm, _cold = comfort.demand_integrals([zone], _bands([zone]), state=state, now_ts=NOW)
     assert warm == 0.0
-    state.zone_last_heat["z"] = NOW - comfort.MANUFACTURED_SKIP_S - 1
+    state.zone("z").last_heat = NOW - comfort.MANUFACTURED_SKIP_S - 1
     warm, _cold = comfort.demand_integrals([zone], _bands([zone]), state=state, now_ts=NOW)
     assert warm > 0.0
 
@@ -213,14 +214,14 @@ def test_heating_clock_recorded_from_head_action():
     zone = make_zone("z", 21.0, is_on=True, head_mode=MODE_HEAT, head_state=STATE_HEATING)
     state = warmed_state([zone])
     controller.tick(make_snapshot([zone], Settings(hvac_mode=MODE_HEAT)), state)
-    assert state.zone_last_heat["z"] == NOW
+    assert state.zone("z").last_heat == NOW
 
 
 def test_heat_hold_leftover_is_manufactured_warmth():
     zone = make_zone("z", 24.0, head_mode=None)
     state = ControllerState()
     state.mode = MODE_HEAT
-    state.zone_head_depth_k["z"] = 1.0
+    state.zone("z").setting = HeadSetting(1.0)
     assert comfort.excursion_manufactured(zone, cold=False, state=state, now_ts=NOW)
     assert not comfort.excursion_manufactured(zone, cold=True, state=state, now_ts=NOW)
 
@@ -274,10 +275,10 @@ def test_remote_peak_with_tiny_near_term_breach_does_not_start(mode):
     edge = hi if mode == MODE_COOL else lo
     path = [edge - sign * 0.3, edge + sign * 0.02] + [edge + sign * 2.0] * 10
     zone = make_zone("z", path[0], free_float=path)
-    assert not controller._prediction_justifies_run(zone, lo, hi, mode, 20.0)
+    assert not demand._prediction_justifies_run(zone, lo, hi, mode, 20.0)
     # The same peak inside the horizon does justify the run.
     near = make_zone("z", path[0], free_float=[path[0], edge + sign * 2.0, *path[2:]])
-    assert controller._prediction_justifies_run(near, lo, hi, mode, 20.0)
+    assert demand._prediction_justifies_run(near, lo, hi, mode, 20.0)
 
 
 @pytest.mark.parametrize("mode", [MODE_COOL, MODE_HEAT])
@@ -289,6 +290,6 @@ def test_handoff_duration_integrates_inside_the_run_horizon(mode):
     zone = make_zone(
         "z", edge - sign * 0.5, free_float=[edge - sign * 0.5] + [edge + sign * 0.5] * 11
     )
-    assert controller._predicted_oob_s(zone, lo, hi, mode, 1.0) == pytest.approx(1800.0)
+    assert demand._predicted_oob_s(zone, lo, hi, mode, 1.0) == pytest.approx(1800.0)
     untrusted = make_zone("z", zone.temp, free_float=zone.free_float, free_float_trusted=False)
-    assert controller._predicted_oob_s(untrusted, lo, hi, mode, 1.0) == 0.0
+    assert demand._predicted_oob_s(untrusted, lo, hi, mode, 1.0) == 0.0

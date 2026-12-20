@@ -28,9 +28,9 @@ LIMITS = GuardLimits(min_on_s=900.0, min_off_s=1800.0)
 def test_ordinary_stop_is_legal_after_three_transitions():
     """Plan 13.1 probe: three transitions in an hour, last 600 s ago."""
     state = ControllerState()
-    state.zone_mode_changes["z"] = [NOW - 1200, NOW - 900, NOW - 600]
-    state.zone_since["z"] = NOW - 600
-    state.zone_on["z"] = True
+    state.zone("z").mode_changes = [NOW - 1200, NOW - 900, NOW - 600]
+    state.zone("z").since = NOW - 600
+    state.zone("z").on = True
     assert plant.transition_allowed(state, "z", NOW, False, Settings()).allowed
 
 
@@ -74,19 +74,19 @@ def test_starts_are_recorded_stops_are_not():
     state = ControllerState()
     plant.record_transition(state, "z", NOW, True)
     plant.record_transition(state, "z", NOW + 900, False)
-    assert state.zone_mode_changes["z"] == [NOW]
-    assert state.zone_since["z"] == NOW + 900
-    assert state.zone_on["z"] is False
+    assert state.zone("z").mode_changes == [NOW]
+    assert state.zone("z").since == NOW + 900
+    assert state.zone("z").on is False
 
 
 def test_backward_clock_jump_waits_one_guard_from_detection():
     """A future-stamped clock never traps a zone beyond one guard length."""
     zone = make_zone("z", 26.0)
     state = warmed_state([zone])
-    state.zone_since["z"] = NOW + 7200.0  # saved before the clock moved back
+    state.zone("z").since = NOW + 7200.0  # saved before the clock moved back
     settings = Settings(hvac_mode=MODE_COOL)
     decision = controller.tick(make_snapshot([zone], settings), state)
-    assert state.zone_since["z"] == NOW
+    assert state.zone("z").since == NOW
     assert decision.diag["blocked"]["z"] == {
         "guard": plant.GUARD_MIN_OFF,
         "release_ts": NOW + settings.min_off_min * 60.0,
@@ -100,7 +100,7 @@ def test_backward_clock_jump_waits_one_guard_from_detection():
 def test_blocked_start_is_explained_with_release():
     zone = make_zone("z", 26.0)
     state = warmed_state([zone])
-    state.zone_since["z"] = NOW - 60.0
+    state.zone("z").since = NOW - 60.0
     settings = Settings(hvac_mode=MODE_COOL, min_off_min=30.0)
     decision = controller.tick(make_snapshot([zone], settings), state)
     assert decision.commands == []
@@ -111,7 +111,7 @@ def test_blocked_start_is_explained_with_release():
 def test_forced_off_bypasses_chatter():
     zone = make_zone("z", 25.0, is_on=True, head_state=STATE_COOLING, head_mode=MODE_COOL)
     state = warmed_state([zone])
-    state.zone_since["z"] = NOW - 10.0
+    state.zone("z").since = NOW - 10.0
     decision = controller.tick(make_snapshot([zone], Settings(hvac_mode=MODE_OFF)), state)
     assert [c.hvac_mode for c in decision.commands] == [MODE_OFF]
 
