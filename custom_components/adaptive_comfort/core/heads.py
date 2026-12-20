@@ -104,6 +104,8 @@ class HeadTarget:
     # Sub-step remainder for the next frozen hold. A restart takes the
     # persisted physical setpoint as the new reference.
     rounding_k: float = 0.0
+    # The command's cumulative hold trim this setpoint already includes.
+    trim_k: float = 0.0
 
     @property
     def direction(self) -> str | None:

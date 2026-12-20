@@ -299,6 +299,19 @@ and test both disruption and recovery.
   compression proves nothing about this head). An acknowledged setpoint is not
   proof of delivery. The pacing clock (`zone_depth_changed_ts`) is transient:
   after a restart a running depth is adopted and re-observed for one wait.
+  **Seek lower** (`_seek_lower`, holds only): a heavy room holds its
+  temperature at almost any output, so `equilibrium` is not minimum power.
+  After `PERSISTENT_WAITS` steady waits with qualified, settled compression
+  and `SEEK_HEADROOM_K` inside the need edge, give up one half step: when
+  every head's `achieved_depth_k` has shrunk at least a step below the
+  commanded depth (its reading followed the falling output), raise the
+  transient `hold_trim_k` — `head_frame.translate` shifts each frozen
+  setpoint by the trim delta, depth unchanged — else deepen within the
+  ceiling. Rest within `SEEK_DRAW_MARGIN` of the owner's minimum draw, for
+  `SEEK_BACKOFF_S` after any hold `more` step, and without electrical proof.
+  A probe followed by a settled solo no-compression reading is undone on
+  that tick (`seek_stopped_compressor`). Trim only ever moves toward less
+  output; it is dropped with the positive hold and after a restart.
   Coil-wet fan-type holds step down rather than hard-release. Shed zones never
   hold. Overcorrection release sits `PARK_OVERCOOL_BUFFER_K` below the floor
   (cool).

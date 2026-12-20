@@ -81,8 +81,12 @@ def translate(
     depth = command_depth(command)
     internal = obs.internal_c
     if depth is not None and depth > 0.0:
+        trim = float(command.hold_trim_k)
         if frozen is not None and frozen.frozen and frozen.mode == mode:
-            step = depth - float(frozen.depth_k)
+            # A trim shifts the frozen setpoint like a depth step, without
+            # changing the depth: the hold follows the head's reading as its
+            # output falls, one decided step at a time.
+            step = depth - float(frozen.depth_k) + trim - frozen.trim_k
             if step == 0.0:
                 return frozen
             raw = float(frozen.device_sp_c) + frozen.rounding_k
@@ -95,7 +99,9 @@ def translate(
         # whole degree can otherwise leave the device at that value forever.
         sp = limits.quantize(raw)
         clipped = limits.saturates(raw)
-        return HeadTarget(mode, sp, depth, clipped, 0.0 if clipped else raw - sp)
+        # A fresh anchor already sits on the live reading: adopt the trim
+        # as its baseline so only later trims move it.
+        return HeadTarget(mode, sp, depth, clipped, 0.0 if clipped else raw - sp, trim)
     elif depth is not None and internal is not None:
         return _live_target(mode, internal, depth, limits)
     else:

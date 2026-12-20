@@ -478,6 +478,10 @@ class Command:
     # positive = frozen hysteresis residual hold. HA/COP still call that
     # hold "park"; this command no longer carries a separate park flag.
     head_depth_k: float | None = None
+    # Positive holds only: cumulative shift (K) of each head's frozen setpoint
+    # toward less output, on top of the depth steps. Lets a hold follow the
+    # head's own reading down as its output falls (controller ``_seek_lower``).
+    hold_trim_k: float = 0.0
 
 
 @dataclass
@@ -578,6 +582,14 @@ class ControllerState:
     # judges only evidence that arrived since; after a restart the clock is
     # adopted at the first tick (re-observe before stepping).
     zone_depth_changed_ts: dict[str, float] = field(default_factory=dict)
+    # Transient (never persisted): the "seek lower" probe of a steady hold.
+    # ``zone_hold_trim_k`` is the cumulative frozen-setpoint shift it has
+    # issued, ``zone_seek_ts`` its last step (awaiting proof the compressor
+    # kept running) and ``zone_seek_backoff_ts`` the last time the hold had
+    # to give output back, after which the probe rests.
+    zone_hold_trim_k: dict[str, float] = field(default_factory=dict)
+    zone_seek_ts: dict[str, float] = field(default_factory=dict)
+    zone_seek_backoff_ts: dict[str, float] = field(default_factory=dict)
 
     # Timestamp fields guarded against clock discontinuities (see clamp_future).
     _TS_MAPS = (
@@ -593,6 +605,8 @@ class ControllerState:
         "window_suggest_out_since",
         "shed",
         "zone_depth_changed_ts",
+        "zone_seek_ts",
+        "zone_seek_backoff_ts",
     )
     _TS_SCALARS = (
         "mode_since",

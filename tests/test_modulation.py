@@ -635,3 +635,78 @@ def test_wet_fan_type_hold_eases_to_neutral_without_dropping_the_anchor():
     assert [cmd.head_depth_k for cmd in decision.commands] == [0.0]
     assert loop.offs("z") == []
     assert loop.state.anchor_zone == "z"
+
+
+# -- seek lower: a steady hold probes for less output ---------------------------------
+
+
+def _running(now: float, watts: float = 700.0) -> power.ElectricalEvidence:
+    return power.ElectricalEvidence(
+        now, p_ac_w=watts, compressing=True, settled_above=True, load_w=watts + 300.0
+    )
+
+
+def _head(achieved: float | None):
+    from custom_components.adaptive_comfort.core.types import HeadObservation
+
+    return HeadObservation(
+        "climate.z", True, MODE_HEAT, "heating", NOW, NOW - 7200.0, achieved_depth_k=achieved
+    )
+
+
+def _steady(loop: Loop, minutes: int, temp: float = 22.6, watts: float | None = 700.0) -> None:
+    for i in range(minutes):
+        ev = _quiet(loop.now) if watts is None else _running(loop.now, watts)
+        loop.tick({"z": round(temp + JITTER[i % len(JITTER)] / 4, 2)}, electrical=ev)
+
+
+def _seek_loop(depth: float = 1.0, temp: float = 22.6, **kw) -> Loop:
+    loop = heat_anchor(depth=depth, **kw)
+    loop.seed("z", [temp] * 15, start=NOW - 15 * MINUTE)
+    return loop
+
+
+def test_steady_hold_seeks_lower_output_slowly():
+    """Steady is not minimal: with the compressor running, give up half a step at a time."""
+    loop = _seek_loop()
+    _steady(loop, 150)
+    changes = loop.depth_changes("z")
+    assert [d for _, d in changes][:3] == [1.5, 2.0, 2.5]
+    for (t0, _), (t1, _) in pairwise(changes):
+        assert t1 - t0 >= controller.PERSISTENT_WAITS * WAIT - 1e-6
+    assert not loop.offs("z")
+
+
+def test_seek_follows_the_heads_reading_past_the_depth_range():
+    """Output fell and the head's reading with it: shift the frozen setpoint, keep depth."""
+    loop = _seek_loop(depth=2.0, heads=(_head(1.0),))
+    _steady(loop, 100)
+    trims = [c.hold_trim_k for _, c in loop.commands("z")]
+    assert trims[:2] == [0.5, 1.0]
+    assert loop.depth("z") == 2.0 and not loop.depth_changes("z")
+
+
+def test_seek_rests_at_the_minimum_draw_and_near_the_need_edge():
+    at_floor = _seek_loop()
+    at_floor.settings = replace(at_floor.settings, min_heat_draw_w=250.0)
+    _steady(at_floor, 90, watts=265.0)
+    assert not at_floor.commands("z")
+    near_edge = _seek_loop(temp=22.0)  # band floor 21.8: no headroom to give output away
+    _steady(near_edge, 90, temp=22.0)
+    assert not near_edge.depth_changes("z")
+    unproven = _seek_loop()  # no electrical evidence: never probe blind
+    for _ in range(90):
+        unproven.tick({"z": 22.6})
+    assert not unproven.depth_changes("z")
+
+
+def test_a_probe_that_stops_the_compressor_is_undone_at_once_and_rests():
+    loop = _seek_loop()
+    while not loop.depth_changes("z"):
+        _steady(loop, 1)
+    assert loop.depth("z") == 1.5
+    _steady(loop, 2, watts=None)  # alone on the plant and it went quiet
+    assert loop.depth("z") == 1.0
+    _steady(loop, 120)  # running again: no new probe inside the backoff
+    assert loop.depth("z") == 1.0
+    assert not loop.offs("z")

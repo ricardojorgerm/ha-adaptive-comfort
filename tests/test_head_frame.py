@@ -178,3 +178,21 @@ def test_whole_degree_frozen_steps_accumulate_and_reverse(mode, sign):
             assert target.device_sp_c == original + sign * (depth - 1.0)
     chase = translate(hold(mode, -0.5), obs(22.0, mode), None, coarse, 23.0)
     assert not annotate(obs(22.0, mode, chase.device_sp_c), chase, coarse).reanchor_due
+
+
+@pytest.mark.parametrize(("mode", "sign"), [("heat", -1.0), ("cool", 1.0)])
+def test_hold_trim_shifts_the_frozen_setpoint_without_changing_depth(mode, sign):
+    """A trim follows the head's reading toward less output; replays are idempotent."""
+    limits = DeviceLimits()
+    first = translate(hold(mode, 2.0), obs(26.0, mode), None, limits, 0.0)
+    cmd = Command("z", mode, None, "park", head_depth_k=2.0, hold_trim_k=0.5)
+    trimmed = translate(cmd, obs(25.0, mode), first, limits, 0.0)
+    assert trimmed.device_sp_c == pytest.approx(first.device_sp_c + sign * 0.5)
+    assert trimmed.depth_k == 2.0
+    assert translate(cmd, obs(24.0, mode), trimmed, limits, 0.0) is trimmed
+    # Undoing the trim restores the setpoint; a fresh anchor ignores old trim.
+    back = translate(hold(mode, 2.0), obs(24.0, mode), trimmed, limits, 0.0)
+    assert back.device_sp_c == pytest.approx(first.device_sp_c)
+    fresh = translate(cmd, obs(26.0, mode), None, limits, 0.0)
+    assert fresh.device_sp_c == pytest.approx(first.device_sp_c)
+    assert translate(cmd, obs(20.0, mode), fresh, limits, 0.0) is fresh

@@ -1033,6 +1033,11 @@ DRIFT_TOL_K_H = 0.15
 LEVEL_MIN_K = 0.2
 # Bounded path: after this many waits the point estimate alone may act.
 PERSISTENT_WAITS = 3.0
+# "Seek lower" probe of a steady hold (see ``_seek_lower``).
+SEEK_BACKOFF_S = 3 * 3600.0  # rest after the hold had to give output back
+SEEK_HEADROOM_K = 0.3  # room must sit this far inside its need edge
+SEEK_DRAW_MARGIN = 1.1  # within 10 % of the owner's minimum draw: nothing to gain
+SEEK_TRIM_MAX_K = 8.0  # total frozen-setpoint shift one hold may accumulate
 
 
 def _sign(mode: str) -> float:
@@ -1249,6 +1254,94 @@ def _hold_step(
         ceiling = _warming_ceiling_k(zone, mode, depth, ceiling, hi, resp, solo_idle=solo_idle)
         return _less(depth, ceiling, "output_excessive")
     return _Step(depth, "steady", "equilibrium")
+
+
+def _seek_lower(
+    plan: _Plan,
+    state: ControllerState,
+    zone: ZoneSnapshot,
+    mode: str,
+    step: _Step,
+    lo: float,
+    hi: float,
+    *,
+    floor: float,
+    ceiling: float,
+    resp: _Response,
+    solo_idle: bool,
+) -> tuple[_Step, bool]:
+    """Probe a steady hold for less output. ``(step, trim_changed)``.
+
+    A heavy room holds its temperature at almost any output, so "steady" does
+    not mean the compressor is at its lowest useful speed. After a long
+    steady wait (``resp.persistent``) with the compressor proven running,
+    give up one half step: follow the head's own reading when it has moved
+    toward the frozen setpoint (``hold_trim_k``), else deepen within the
+    ceiling. Never below the owner's minimum draw, never while the room is
+    near its need edge. If the compressor stops after a probe while this
+    head is alone, that step is undone at once and the probe rests.
+    """
+    zid = zone.zone_id
+    now = plan.ctx.now
+    depth = step.depth
+    if step.action == "more":
+        state.zone_seek_backoff_ts[zid] = now
+        state.zone_seek_ts.pop(zid, None)
+        return step, False
+    if zid in state.zone_seek_ts and solo_idle:
+        state.zone_seek_ts.pop(zid)
+        state.zone_seek_backoff_ts[zid] = now
+        trim = state.zone_hold_trim_k.get(zid, 0.0)
+        if trim > 0.0:
+            state.zone_hold_trim_k[zid] = trim - DEPTH_STEP_K
+            state.zone_depth_changed_ts[zid] = now
+            return _Step(depth, "more", "seek_stopped_compressor"), True
+        return _more(depth, max(floor, 0.0), "seek_stopped_compressor"), False
+    if (
+        step.reason != "equilibrium"
+        or mode not in (MODE_HEAT, MODE_COOL)
+        or depth <= 0.0
+        or not resp.persistent
+        or resp.rate_k_h is None
+        or zone.temp is None
+        or zid in state.shed
+        or now - state.zone_seek_backoff_ts.get(zid, -SEEK_BACKOFF_S) < SEEK_BACKOFF_S
+    ):
+        return step, False
+    snap = plan.ctx.snap
+    ev = snap.electrical
+    if ev is None or not ev.qualified or ev.compressing is not True or ev.settled_above is not True:
+        return step, False
+    state.zone_seek_ts.pop(zid, None)  # the last probe kept the compressor running
+    draw_floor = regime.min_draw_w(
+        snap.settings, mode, None if snap.t_out_synthetic else snap.t_out
+    )
+    if draw_floor is not None and ev.p_ac_w <= draw_floor * SEEK_DRAW_MARGIN:
+        return _Step(depth, "steady", "at_minimum_draw"), False
+    sign = _sign(mode)
+    u = sign * zone.temp
+    need = sign * (hi if mode == MODE_COOL else lo) - HOLD_EDGE_MARGIN_K
+    rate = resp.rate_k_h
+    if rate > DRIFT_TOL_K_H or u + max(rate, 0.0) * HOLD_HORIZON_H > need - SEEK_HEADROOM_K:
+        return step, False
+    if _depth_saturated(zone):
+        return step, False
+    achieved = [h.achieved_depth_k for h in zone.heads if h.available]
+    trim = state.zone_hold_trim_k.get(zid, 0.0)
+    if (
+        achieved
+        and all(a is not None for a in achieved)
+        and max(achieved) <= depth - DEPTH_STEP_K + 1e-9
+        and trim < SEEK_TRIM_MAX_K
+    ):
+        state.zone_hold_trim_k[zid] = trim + DEPTH_STEP_K
+        state.zone_depth_changed_ts[zid] = now
+        state.zone_seek_ts[zid] = now
+        return _Step(depth, "less", "seek_lower_follow"), True
+    if depth < ceiling - 1e-9:
+        state.zone_seek_ts[zid] = now
+        return _less(depth, ceiling, "seek_lower"), False
+    return step, False
 
 
 def _apply_step(
@@ -1954,6 +2047,14 @@ def _finish(
     review: planning.PlanReview | None = None,
 ) -> Decision:
     """Record what was dispatched and explain what was held."""
+    # A hold trim lives only while its positive hold does.
+    for zid in [z for z in state.zone_hold_trim_k if state.zone_head_depth_k.get(z, 0.0) <= 0.0]:
+        del state.zone_hold_trim_k[zid]
+        state.zone_seek_ts.pop(zid, None)
+    for i, command in enumerate(commands):
+        trim = state.zone_hold_trim_k.get(command.zone_id, 0.0)
+        if trim and command.head_depth_k is not None and command.head_depth_k > 0.0:
+            commands[i] = dataclasses.replace(command, hold_trim_k=trim)
     for command in commands:
         state.zone_last_cmd_mode[command.zone_id] = command.hvac_mode
     diag["direction"] = dataclasses.asdict(status)
@@ -3244,7 +3345,22 @@ def _manage_hold(plan: _Plan, state: ControllerState, zone: ZoneSnapshot, out: _
                 solo_idle=_solo_idle(plan, state, zid),
             )
         )
-        changed = _apply_step(state, zone, step, now, out.diag, role="hold", resp=resp)
+        trimmed = False
+        if resp is not None and not walk:
+            step, trimmed = _seek_lower(
+                plan,
+                state,
+                zone,
+                pmode,
+                step,
+                lo,
+                hi,
+                floor=floor,
+                ceiling=ceiling,
+                resp=resp,
+                solo_idle=_solo_idle(plan, state, zid),
+            )
+        changed = _apply_step(state, zone, step, now, out.diag, role="hold", resp=resp) or trimmed
         depth = HeadDepth(state, zid).current
         if changed and step.reason == "output_excessive" and not walk:
             _raise_park_preferred(state, zone, depth)
