@@ -152,6 +152,13 @@ class Delivery:
         return self.status is DeliveryStatus.PENDING
 
     @property
+    def failed_attempts(self) -> int:
+        """Sends since the last confirmation that ended in failure."""
+        if self.status in (DeliveryStatus.TIMED_OUT, DeliveryStatus.REJECTED):
+            return self.attempts
+        return 0
+
+    @property
     def ack_deadline_ts(self) -> float | None:
         if self.status is DeliveryStatus.PENDING and self.issued_ts is not None:
             return self.issued_ts + ACK_TIMEOUT_S
@@ -215,10 +222,11 @@ class Delivery:
 
         Waiting, in-flight and confirmed deliveries are deduplicated (no
         second write). A timed-out, rejected or contradicted one starts a
-        new send cycle; the attempt count carries over for diagnostics.
+        new send cycle. The attempt count paces retries: it carries over
+        until a send is confirmed.
         """
         if self.status in RESENDABLE:
-            return Delivery(self.target, reason, revision, now, attempts=self.attempts)
+            return Delivery(self.target, reason, revision, now, attempts=self.failed_attempts)
         return replace(self, reason=reason, revision=max(revision, self.revision))
 
 
@@ -251,10 +259,13 @@ def lost_compatible(obs: HeadObservation, direction: str, now: float | None) -> 
 
     Credible only for ``LOST_CARRY_S`` after the loss: an unavailable head's
     ``state_since`` is when it was lost (or, conservatively, its earlier last
-    change). An unknown or opposing selection is never carried; with no
+    change). An unknown or opposing selection is never carried, nor is a head
+    we may have turned against ``direction`` without a later report; with no
     ``now`` nothing is carried.
     """
     directions = obs.directions
+    if obs.unresolved_directions - {direction}:
+        return False
     if obs.available or now is None or directions is None or directions - {direction}:
         return False
     return 0.0 <= now - obs.state_since < LOST_CARRY_S
@@ -264,7 +275,7 @@ def _waiting_reason(obs: HeadObservation, direction: str, awaited: bool) -> str:
     """Why a head we cannot stop holds a start back (diagnostic blocker tag)."""
     directions = obs.directions
     if not obs.available:
-        if awaited:
+        if awaited or obs.unresolved_directions - {direction}:
             return "unresolved"  # a command may have reached it before it was lost
         if directions is None:
             return "unknown"

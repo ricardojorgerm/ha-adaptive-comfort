@@ -213,6 +213,11 @@ and test both disruption and recovery.
   selection was off, fan or the same direction, it was lost under
   `LOST_CARRY_S` ago, and no unconfirmed command was sent to it
   (`lost_compatible`). Planning a start and sending it apply the same gate.
+  Every directional send is also remembered on the head link
+  (`unresolved_directions`) until a later report settles it: a confirmed later
+  send, the sent direction itself, or any report `ACK_TIMEOUT_S` after it.
+  Manual, hub Off, a superseded target or a rejection drop the *request*,
+  never this memory.
 - **Door regimes**: `ThermalModel.fits[door_open]` holds separate `PassiveFit`s. A regime without
   raw samples or an active joint estimate *reports the other regime's fit* (`_fit` fallback); `fit_is_fallback()` tells you
   whether you're looking at learned or borrowed numbers. Diagnostics expose this flag —
@@ -314,6 +319,12 @@ and test both disruption and recovery.
   compression proves nothing about this head). An acknowledged setpoint is not
   proof of delivery. The pacing clock (`zone_depth_changed_ts`) is transient:
   after a restart a running depth is adopted and re-observed for one wait.
+  Failed hold sends retry on spacing that doubles per failure up to
+  `HOLD_RETRY_MAX_S`, never stopping; a confirmation resets it.
+  **Idle evidence** is judged per depth (`park.depth_is_idle`): a depth's own
+  bin, else a shallower idle bin; the all-depth class decides only without any
+  mature bin. Idle verdicts not renewed for `IDLE_EVIDENCE_MAX_AGE_S` (7 days)
+  are forgotten, because a blocked depth could never correct itself.
   **Seek lower** (`_seek_lower`, holds only): a heavy room holds its
   temperature at almost any output, so `equilibrium` is not minimum power.
   After `PERSISTENT_WAITS` steady waits with qualified, settled compression
@@ -329,8 +340,13 @@ and test both disruption and recovery.
   head must report (a lost mirror blocks), and a known fan-type shelf one step
   deeper blocks a depth probe. A probe followed by a settled solo
   no-compression reading restores exactly the depth and trim it changed
-  (`seek_stopped_compressor`); a probe with no verdict lapses after
-  `SEEK_PENDING_MAX_S`, and shed, hub Off and Manual cancel it. A hold that
+  (`seek_stopped_compressor`) and records the reading-to-setpoint gap that
+  stopped it; that gap is not approached again for `SEEK_CUTOFF_S` (24 h),
+  since simulated retries every 3 h multiplied compressor starts. A probe with
+  no verdict lapses after `SEEK_PENDING_MAX_S`; any other step that moves the
+  hold, a hold becoming demand, shed, hub Off and Manual cancel it (demand
+  keeps the trim already issued: dropping it would jump the setpoint). No
+  probe while a head's send is failing. A hold that
   inherits a chase deeper than its floor eases one paced step at a time
   (`ease_inherited_chase`). Trim only ever moves toward less
   output; it is dropped with the positive hold and after a restart.

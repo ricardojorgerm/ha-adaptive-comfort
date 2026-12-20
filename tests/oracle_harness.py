@@ -9,6 +9,10 @@ scores the oracle's *true* room air against the contemporaneous band.
 Forecasts are pluggable. ``cold_start`` gives no trajectory (fallback
 arbitration). ``OracleForecast`` is a labelled perfect-knowledge passive
 forecast from a fork of the oracle, with an optional deterministic error.
+
+``metered`` adds what the runtime derives from its meter and room sensors:
+qualified compression evidence, the mean AC draw and room-report evidence.
+The baseline is the house's true base load (a perfectly learned slot).
 """
 
 from __future__ import annotations
@@ -20,6 +24,12 @@ from dataclasses import dataclass, field
 
 from custom_components.adaptive_comfort.core import controller
 from custom_components.adaptive_comfort.core.heads import HeadObservation, HeadTarget
+from custom_components.adaptive_comfort.core.power import (
+    DrawAverage,
+    ElectricalTracker,
+    PowerSample,
+)
+from custom_components.adaptive_comfort.core.room_evidence import RoomEvidence
 from custom_components.adaptive_comfort.core.simulator import (
     COOL,
     FAN_ONLY,
@@ -31,6 +41,7 @@ from custom_components.adaptive_comfort.core.simulator import (
     OracleHouse,
     Sample,
 )
+from custom_components.adaptive_comfort.core.source import Observation, Quality, Quantity
 from custom_components.adaptive_comfort.core.types import (
     STATE_COOLING,
     STATE_FAN_ONLY,
@@ -205,6 +216,7 @@ class ClosedLoop:
         tick_s: float = 60.0,
         compression_floor_w: float = 75.0,
         adapter: CommandAdapter | None = None,
+        metered: bool = False,
     ) -> None:
         self.house = house
         self.initial = house.fork()
@@ -217,6 +229,10 @@ class ClosedLoop:
         self.adapter = adapter or CommandAdapter(
             limits={name: device_limits(head.spec) for name, head in house.heads.items()}
         )
+        self.metered = metered
+        self.electrical = ElectricalTracker()
+        self.draw = DrawAverage()
+        self.evidence = {zid: RoomEvidence() for zid in self.zones}
         self.state = ControllerState()
         self.bands: list[tuple[float, dict[str, Band]]] = []
         self.edges: dict[str, list[ZoneEdge]] = {zid: [] for zid in self.zones}
@@ -225,18 +241,42 @@ class ClosedLoop:
     def snapshot(self) -> HouseSnapshot:
         house = self.house
         forecasts = self.forecaster(house, list(self.zones.values()))
+        zones = [self._zone_snapshot(z, forecasts[z.zone_id]) for z in self.zones.values()]
         return HouseSnapshot(
             now_ts=EPOCH + house.t_s,
             local_hour=house.hour % 24.0,
             settings=self.settings,
-            zones=[self._zone_snapshot(z, forecasts[z.zone_id]) for z in self.zones.values()],
+            zones=zones,
             t_out=house.outdoor_reading(),
             t_rm=self.t_rm,
             p_grid=house.base_load_w + house.electrical_w,
             p_ac=house.electrical_w,
             compression_floor_w=self.compression_floor_w,
             forecast_hours=tuple(house.ambient_c(house.hour + h) for h in range(24)),
+            **(self._meter(zones) if self.metered else {}),
         )
+
+    def _meter(self, zones: Sequence[ZoneSnapshot]) -> dict:
+        house, now = self.house, EPOCH + self.house.t_s
+        watts = house.base_load_w + house.electrical_w
+        evidence = self.electrical.observe(
+            PowerSample(
+                ts=now,
+                grid=Observation("grid", Quantity.POWER, Quality.OK, now, watts, observed_ts=now),
+                baseline_w=house.base_load_w,
+                floor_w=self.compression_floor_w,
+                conditioning=any(z.is_on for z in zones),
+                head_modes=tuple(
+                    (h.selected_mode, h.reported_action) for z in zones for h in z.heads
+                ),
+            )
+        )
+        self.draw.observe(now, self.state.mode, evidence.p_ac_w)
+        return {
+            "electrical": evidence,
+            "compression_active": evidence.compressing,
+            "ac_draw_mean_w": self.draw.mean_w(self.state.mode),
+        }
 
     def _zone_snapshot(self, zone: SimZone, forecast: ZoneForecast) -> ZoneSnapshot:
         now_ts = EPOCH + self.house.t_s
@@ -247,11 +287,17 @@ class ClosedLoop:
         head_state = next((s for s in STATE_PRIORITY if s in states), STATE_STANDBY)
         head_mode = {STATE_COOLING: COOL, STATE_HEATING: HEAT}.get(head_state)
         free_float, free_float_trusted = forecast
+        temp, view = self.house.room_reading(zone.sensed_room), None
+        if self.metered:
+            tracker = self.evidence[zone.zone_id]
+            tracker.observe("room", now_ts, temp, 0.1, now_ts)
+            view = tracker.view()
         return ZoneSnapshot(
             zone_id=zone.zone_id,
             name=zone.zone_id,
             n_rooms=len(zone.rooms),
-            temp=self.house.room_reading(zone.sensed_room),
+            temp=temp,
+            evidence=view,
             is_on=head_mode is not None,
             head_state=head_state,
             head_mode=head_mode,

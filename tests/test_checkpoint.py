@@ -164,3 +164,14 @@ async def test_restore_shedding_preserves_start_and_reinstates_hysteresis(hass, 
     rt._restore({"settings": {"shed_start_pct": 0.6, "shed_restore_pct": restore}})
     assert rt.settings.shed_start_pct == 0.6
     assert rt.settings.shed_restore_pct == pytest.approx(0.59)
+
+
+@pytest.mark.parametrize("baseline", [None, "x", float("nan"), 999])
+async def test_corrupt_configured_baseline_keeps_the_live_target(hass, baseline):
+    rt = runtime(hass, default_target=22.0)
+    rt.settings.target = 20.5
+    saved = rt._persist()
+    saved["configured_settings"]["target"] = baseline
+    again = AdaptiveComfortRuntime(hass, rt.entry)
+    again._restore(saved)
+    assert again.settings.target == 20.5

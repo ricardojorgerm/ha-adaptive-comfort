@@ -167,7 +167,9 @@ def test_rerequest_resends_only_after_failure(status_of, resend):
         assert again.status is DeliveryStatus.WAITING and again.issued_ts is None
     else:
         assert again.status is delivery.status and again.issued_ts == delivery.issued_ts
-    assert again.attempts == delivery.attempts
+    # Failures keep counting (they pace retries) until a send is confirmed.
+    contradicted = delivery.status is DeliveryStatus.MISMATCH
+    assert again.attempts == (0 if contradicted else delivery.attempts)
     assert again.revision == 2
 
 

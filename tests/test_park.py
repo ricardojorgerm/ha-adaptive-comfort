@@ -1775,3 +1775,61 @@ def test_update_duty_skips_virgin_bin_and_keeps_thermal_n():
     assert est.margin_bins["1.5"][2] == n_before
     assert est.margin_bins["1.5"][0] == ext_before
     assert est.samples == CLASSIFY_MIN_SAMPLES
+
+
+# -- idle evidence is judged per depth and does not last forever -------------------------
+
+
+def test_idle_verdict_belongs_to_its_own_depth():
+    from custom_components.adaptive_comfort.core.park import depth_is_idle
+
+    idle, useful = [0.0, 0.0, 8], [90.0, 1.0, 8]
+    assert depth_is_idle({}, 1.0) is None
+    assert depth_is_idle({"1.0": [0.0, 0.0, 1]}, 1.0) is None  # not enough samples
+    assert depth_is_idle({"3.5": idle}, 1.0) is False  # a deeper idle proves nothing here
+    assert depth_is_idle({"1.0": idle}, 2.0) is True  # less output than an idle depth
+    assert depth_is_idle({"1.0": idle, "2.0": useful}, 2.0) is False
+
+
+def test_idle_at_one_depth_does_not_block_every_depth():
+    bins = {"3.5": [0.0, 0.0, 8]}
+    zone = make_zone("z", 22.0, is_on=True, park_residuals=False, park_margin_bins=bins)
+    assert controller._extraction_none_at_depth(zone, 3.5)
+    assert not controller._extraction_none_at_depth(zone, 1.0)
+    unmapped = replace(zone, park_margin_bins={})
+    assert controller._extraction_none_at_depth(unmapped, 1.0)
+
+
+def test_idle_evidence_expires_unless_renewed_and_useful_evidence_stays():
+    from custom_components.adaptive_comfort.core.park import IDLE_EVIDENCE_MAX_AGE_S as AGE
+
+    est = ParkEstimator()
+    for i in range(8):
+        est.update(90.0, True, 1.0, NOW + i)
+    for i in range(30):
+        est.update(0.0, False, 3.5, NOW + i)
+    assert est.residuals is False
+    est.expire_idle(NOW + AGE - 60.0)
+    assert set(est.margin_bins) == {"1.0", "3.5"}
+    renewed = ParkEstimator.from_dict(est.to_dict())
+    assert renewed.seen == est.seen
+    renewed.update(0.0, False, 3.5, NOW + AGE - 60.0)
+    est.expire_idle(NOW + AGE + 60.0)
+    renewed.expire_idle(NOW + AGE + 60.0)
+    assert set(est.margin_bins) == {"1.0"} and est.residuals is None
+    assert set(renewed.margin_bins) == {"1.0", "3.5"} and renewed.residuals is False
+
+
+def test_undated_idle_evidence_starts_ageing_when_first_seen():
+    from custom_components.adaptive_comfort.core.park import IDLE_EVIDENCE_MAX_AGE_S as AGE
+
+    est = ParkEstimator()
+    for _ in range(8):
+        est.update(0.0, False, 2.0)
+    assert "seen" not in est.to_dict()  # unchanged store until the clock starts
+    est.expire_idle(NOW)
+    assert "2.0" in est.margin_bins
+    est.seen["2.0"] = NOW + 99 * AGE  # a clock jump cannot protect it
+    est.expire_idle(NOW)
+    est.expire_idle(NOW + AGE)
+    assert "2.0" not in est.margin_bins

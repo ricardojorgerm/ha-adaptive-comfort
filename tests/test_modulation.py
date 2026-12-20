@@ -784,3 +784,78 @@ def test_a_hold_is_re_requested_on_spacing_only_after_a_failed_send(failed):
         assert all(c.head_depth_k == 1.0 for _, c in sent)
         for (t0, _), (t1, _) in pairwise(sent):
             assert t1 - t0 >= controller.COMMAND_SPACING_S - 1e-6
+
+
+def test_failed_hold_retries_slow_down_but_never_stop():
+    def sends(attempts: int) -> list[float]:
+        head = replace(_head(None), delivery_failed=True, delivery_attempts=attempts)
+        loop = heat_anchor(depth=1.0, heads=(head,))
+        loop.seed("z", [22.6] * 15, start=NOW - 15 * MINUTE)
+        loop.state.zone_seek_backoff_ts["z"] = NOW
+        _steady(loop, 75)
+        return [t for t, _ in loop.commands("z")]
+
+    counts = [len(sends(n)) for n in (1, 2, 3, 50)]
+    assert counts[0] > counts[1] > counts[2] > counts[3] >= 2
+    deaf = sends(50)
+    assert all(b - a <= controller.HOLD_RETRY_MAX_S + MINUTE for a, b in pairwise(deaf))
+
+
+def test_undo_never_jumps_past_a_later_ordinary_step():
+    loop = _seek_loop()
+    while not loop.depth_changes("z"):
+        _steady(loop, 1)
+    assert loop.state.zone_seek_prev["z"] == (1.0, 0.0)
+    HeadDepth(loop.state, "z").sync(2.0, loop.now)  # an ordinary step deepened the hold
+    loop.issued["z"] = 2.0
+    loop.state.zone_depth_changed_ts["z"] = loop.now
+    _steady(loop, 1, watts=None)
+    assert loop.depth("z") == 2.0
+    assert "z" not in loop.state.zone_seek_prev
+
+
+def test_hold_to_demand_ends_the_probe_but_keeps_the_issued_shift():
+    loop = _seek_loop(depth=2.0, heads=(_head(1.0),))
+    while not loop.commands("z"):
+        _steady(loop, 1)
+    assert loop.state.zone_hold_trim_k["z"] == 0.5
+    for _ in range(30):  # the room falls out of the band: the hold becomes demand
+        loop.tick({"z": 21.2}, electrical=_running(loop.now))
+        if "z" not in loop.state.zone_parked_since:
+            break
+    assert "z" not in loop.state.zone_parked_since
+    assert "z" not in loop.state.zone_seek_prev and "z" not in loop.state.zone_seek_ts
+    assert "z" not in loop.state.zone_seek_hold_ts
+    if (loop.depth("z") or 0.0) > 0.0:
+        assert loop.state.zone_hold_trim_k["z"] == 0.5
+
+
+def test_no_probe_while_a_send_is_failing():
+    loop = _seek_loop(heads=(replace(_head(None), delivery_failed=True, delivery_attempts=1),))
+    _steady(loop, 150)
+    assert not loop.depth_changes("z")
+
+
+def test_the_gap_that_stopped_the_compressor_is_not_tried_again_the_same_day():
+    loop = _seek_loop(depth=1.0, heads=(_head(0.8),))
+    while not loop.depth_changes("z"):
+        _steady(loop, 1)
+    _steady(loop, 2, watts=None)
+    assert loop.depth("z") == 1.0
+    mode, _, gap = loop.state.zone_seek_cutoff["z"]
+    assert mode == MODE_HEAT and gap == pytest.approx(1.3)
+    before = len(loop.depth_changes("z"))
+    _steady(loop, 8 * 60)  # well past the rest; the head still reads as close
+    assert len(loop.depth_changes("z")) == before
+    # The head has moved well clear of its cutoff: lower output may be tried.
+    loop.templates["z"] = replace(loop.templates["z"], heads=(_head(0.3),))
+    _steady(loop, 60)
+    assert loop.state.zone_hold_trim_k.get("z", 0.0) > 0.0 or loop.depth("z") > 1.0
+
+
+def test_a_deep_chase_is_not_eased_while_the_room_needs_more():
+    loop = heat_anchor(depth=-2.5, heads=(_head(None),))
+    loop.seed("z", [22.6 - 0.04 * i for i in range(15)], start=NOW - 15 * MINUTE)
+    for i in range(12):
+        loop.tick({"z": round(22.0 - 0.03 * i, 2)}, electrical=_running(loop.now))
+    assert all(d <= -2.5 for _, d in loop.depth_changes("z"))

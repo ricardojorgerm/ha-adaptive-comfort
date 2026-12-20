@@ -59,6 +59,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 
 from .delivery import along
+from .numeric import finite_float
 from .types import MODE_COOL, MODE_HEAT
 
 # Thermal extraction thresholds for ParkEstimator.classification (W of heat
@@ -71,6 +72,11 @@ from .types import MODE_COOL, MODE_HEAT
 RESIDUAL_MIN_W = 60.0
 IDLE_MAX_W = 25.0
 CLASSIFY_MIN_SAMPLES = 6
+# "No heat at this depth" stops the controller from using that depth, so
+# nothing would ever revise it. Forget it after this long without renewal and
+# let the depth be tried again. Useful depths stay in use and revise themselves.
+IDLE_EVIDENCE_MAX_AGE_S = 7 * 86400.0
+OVERALL = "overall"  # ``seen`` key of the all-depth extraction class
 # Electrical truth: below this AC draw there is no compression - just fans
 # and electronics - regardless of what hvac_action claims. Field data: one
 # indoor fan + electronics sits ~60-75 W; two-head fan-type parks ~100-130 W.
@@ -226,6 +232,31 @@ def park_observation(
     return ParkObservation(extraction_w, extraction_w > IDLE_MAX_W)
 
 
+def idle_bin(ext: float, duty: float) -> bool:
+    """No useful heat at this depth: fan-type, or compressing without moving heat."""
+    return duty < RESIDUAL_HOLD_DUTY_MIN or float(ext) <= IDLE_MAX_W
+
+
+def depth_is_idle(margin_bins: Mapping[str, list[float]], depth_k: float) -> bool | None:
+    """Does the map show that ``depth_k`` moves no useful heat? None without any evidence.
+
+    The depth's own bin decides. Otherwise a shallower idle bin implies it;
+    evidence only about deeper or useful depths does not condemn this one.
+    """
+    mature = {
+        float(key): idle_bin(ext, duty)
+        for key, (ext, duty, n) in margin_bins.items()
+        if n >= CLASSIFY_MIN_SAMPLES
+    }
+    if not mature:
+        return None
+    own = margin_bin(depth_k)
+    if own is not None and float(own) in mature:
+        return mature[float(own)]
+    shallower = [m for m in mature if m < depth_k]
+    return mature[max(shallower)] if shallower else False
+
+
 def usable_residual_bin(ext: float, duty: float, n: float) -> bool:
     """Compressing electrically and thermally residual (not idle / unknown)."""
     return n >= CLASSIFY_MIN_SAMPLES and duty >= RESIDUAL_HOLD_DUTY_MIN and ext >= RESIDUAL_MIN_W
@@ -257,12 +288,35 @@ class ParkEstimator:
         # Keep duty from before the first thermal fit without publishing a
         # bin with invented extraction. Rebuild this warm-up after restart.
         self._initial_duty: dict[str, float] = {}
+        # When each bin (and the overall class) last had supporting evidence.
+        self.seen: dict[str, float] = {}
+
+    def expire_idle(self, now: float) -> None:
+        """Forget idle verdicts nothing has renewed for ``IDLE_EVIDENCE_MAX_AGE_S``.
+
+        Evidence without a date (older stores) starts ageing now.
+        """
+
+        def stale(key: str) -> bool:
+            seen = self.seen[key] = min(self.seen.get(key, now), now)
+            return now - seen >= IDLE_EVIDENCE_MAX_AGE_S
+
+        for key, (ext, duty, _n) in list(self.margin_bins.items()):
+            if stale(key) and idle_bin(ext, duty):
+                del self.margin_bins[key], self.seen[key]
+        if self.extraction_w is not None and stale(OVERALL) and self.residuals is False:
+            self.extraction_w, self.samples = None, 0
+            del self.seen[OVERALL]
 
     def update(
-        self, extraction_w: float, action_active: bool | None, margin_k: float | None = None
+        self,
+        extraction_w: float,
+        action_active: bool | None,
+        margin_k: float | None = None,
+        now: float | None = None,
     ) -> None:
         if action_active is not None:
-            self.update_duty(action_active, margin_k)
+            self.update_duty(action_active, margin_k, now)
         x = max(0.0, extraction_w)
         b = margin_bin(margin_k)
         if b is not None:
@@ -271,13 +325,19 @@ class ParkEstimator:
                 self.margin_bins[b] = [ext + self.alpha * (x - ext), duty, n + 1]
             elif b in self._initial_duty:
                 self.margin_bins[b] = [x, self._initial_duty.pop(b), 1]
+            if now is not None and b in self.margin_bins:
+                self.seen[b] = now
+        if now is not None:
+            self.seen[OVERALL] = now
         if self.extraction_w is None:
             self.extraction_w = x
         else:
             self.extraction_w += self.alpha * (x - self.extraction_w)
         self.samples += 1
 
-    def update_duty(self, action_active: bool, margin_k: float | None = None) -> None:
+    def update_duty(
+        self, action_active: bool, margin_k: float | None = None, now: float | None = None
+    ) -> None:
         """One settled tick, independent of extraction and the thermal count."""
         a = float(action_active)
         if self.active_ratio is None:
@@ -290,16 +350,20 @@ class ParkEstimator:
         if b in self.margin_bins:
             entry = self.margin_bins[b]
             entry[1] += self.alpha * (a - entry[1])
+            if now is not None and entry[1] < RESIDUAL_HOLD_DUTY_MIN:
+                self.seen[b] = now  # duty alone renews only a fan-type verdict
         else:
             duty = self._initial_duty.get(b, a)
             self._initial_duty[b] = duty + self.alpha * (a - duty)
 
-    def observe(self, observation: ParkObservation, margin_k: float | None) -> None:
+    def observe(
+        self, observation: ParkObservation, margin_k: float | None, now: float | None = None
+    ) -> None:
         """Advance each channel only when it has its own observation."""
         if observation.extraction_w is not None:
-            self.update(observation.extraction_w, observation.compressing, margin_k=margin_k)
+            self.update(observation.extraction_w, observation.compressing, margin_k, now)
         elif observation.compressing is not None:
-            self.update_duty(observation.compressing, margin_k=margin_k)
+            self.update_duty(observation.compressing, margin_k, now)
 
     @property
     def classification(self) -> str:
@@ -394,13 +458,16 @@ class ParkEstimator:
         return cls == "residual"
 
     def to_dict(self) -> dict:
-        return {
+        data = {
             "extraction_w": self.extraction_w,
             "active_ratio": self.active_ratio,
             "samples": self.samples,
             "preferred_margin_k": self.preferred_margin_k,
             "margin_bins": {k: list(v) for k, v in self.margin_bins.items()},
         }
+        if self.seen:
+            data["seen"] = dict(self.seen)  # optional; older readers ignore it
+        return data
 
     @classmethod
     def from_dict(cls, data: dict) -> ParkEstimator:
@@ -416,6 +483,12 @@ class ParkEstimator:
             except (TypeError, ValueError, IndexError):
                 continue
             est.margin_bins[str(k)] = [ext, duty, n]
+        seen = data.get("seen")
+        if isinstance(seen, Mapping):
+            for k, v in seen.items():
+                ts = finite_float(v, low=0.0)
+                if ts is not None and (k == OVERALL or k in est.margin_bins):
+                    est.seen[str(k)] = ts
         if data.get("preferred_margin_k") is not None:
             # A learned +0.5 K hold survives a restart (one grid step minimum).
             est.preferred_margin_k = min(
@@ -458,6 +531,10 @@ class ModeParks:
             return False
         self.active_mode = mode
         return True
+
+    def expire_idle(self, now: float) -> None:
+        for estimator in self.by_mode.values():
+            estimator.expire_idle(now)
 
     def to_dict(self) -> dict:
         return {

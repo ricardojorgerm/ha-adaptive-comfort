@@ -23,6 +23,7 @@ from homeassistant.core import HomeAssistant, State
 
 from . import checkpoint
 from .core.heads import (
+    ACK_TIMEOUT_S,
     RESENDABLE,
     Delivery,
     DeliveryStatus,
@@ -74,6 +75,32 @@ class HeadLink:
     # Last issued (or already-matching) positive-depth target: the per-head
     # frozen reference a depth step moves by Δdepth (plan A9).
     frozen: HeadTarget | None = None
+    # Directions sent and not yet settled by a head report, and the last such
+    # send. Kept apart from ``delivery``: dropping a request cannot recall it.
+    unresolved: frozenset[str] = frozenset()
+    unresolved_ts: float = 0.0
+
+    def settle(self) -> None:
+        """Clear the unresolved directions once a later report proves the selection.
+
+        Proof is a confirmed later send, the head reporting the direction we
+        sent last, or any report stamped a full acknowledgement window later.
+        """
+        obs, delivery = self.observation, self.delivery
+        if not self.unresolved or not obs.available or obs.observed_ts < self.unresolved_ts:
+            return
+        confirmed = (
+            delivery is not None
+            and delivery.status is DeliveryStatus.CONFIRMED
+            and delivery.issued_ts is not None
+            and delivery.issued_ts >= self.unresolved_ts
+        )
+        if (
+            confirmed
+            or obs.directions == self.unresolved
+            or obs.observed_ts - self.unresolved_ts >= ACK_TIMEOUT_S
+        ):
+            self.unresolved = frozenset()
 
 
 def _temperature(value: Any) -> float | None:
@@ -176,11 +203,15 @@ class Actuator:
                 if after.status is not DeliveryStatus.CONFIRMED:
                     _LOGGER.debug("%s delivery %s: %s", entity_id, after.status, after.detail)
             link.delivery = after
+        link.settle()
         failed = link.delivery is not None and link.delivery.status in RESENDABLE
-        if failed != obs.delivery_failed:
-            obs = replace(obs, delivery_failed=failed)
-            link.observation = obs
-        return obs
+        link.observation = replace(
+            obs,
+            delivery_failed=failed,
+            delivery_attempts=link.delivery.failed_attempts if failed else 0,
+            unresolved_directions=link.unresolved,
+        )
+        return link.observation
 
     # -- authority and requests ---------------------------------------------------
 
@@ -247,7 +278,10 @@ class Actuator:
         if current is not None and current.target == target:
             delivery = current.rerequested(reason, revision, now)
         else:
-            delivery = Delivery(target, reason, revision, now)
+            # A rejected hold re-anchors, so its retry may be a new target: the
+            # failures still count toward the retry spacing.
+            attempts = 0 if current is None else current.failed_attempts
+            delivery = Delivery(target, reason, revision, now, attempts=attempts)
             if current is None or not current.in_flight:
                 # Nothing in flight can still change the head: a current
                 # report already in the requested state needs no write.
@@ -293,6 +327,10 @@ class Actuator:
                 continue
             link.delivery = delivery.sent(now)
             link.frozen = delivery.target if delivery.target.frozen else None
+            if (direction := delivery.target.direction) is not None:
+                link.unresolved |= {direction}
+                link.unresolved_ts = now
+                link.observation = replace(link.observation, unresolved_directions=link.unresolved)
             sent += 1
             await self._async_send(link, delivery.target)
         return sent
@@ -319,7 +357,11 @@ class Actuator:
             if other is link:
                 continue
             obs, delivery = other.observation, other.delivery
-            if delivery is not None and delivery.in_flight:
+            opposing = other.unresolved - {direction}
+            if obs.available and opposing and 0.0 <= now - other.unresolved_ts < ACK_TIMEOUT_S:
+                # Its send may still land, even if the request was dropped since.
+                obs = replace(obs, selected_mode=min(opposing))
+            elif delivery is not None and delivery.in_flight:
                 if delivery.target.direction is not None and not obs.directions:
                     obs = replace(obs, selected_mode=delivery.target.mode)
                 else:

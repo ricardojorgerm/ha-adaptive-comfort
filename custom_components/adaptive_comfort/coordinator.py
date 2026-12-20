@@ -1826,6 +1826,8 @@ class AdaptiveComfortRuntime:
         """
         if self.manual_control:
             return  # not commanding: user setpoints are not park evidence
+        for zone in self.zones.values():
+            zone.parks.expire_idle(now_ts)
         st = self.controller_state
         if st.mode in (MODE_COOL, MODE_HEAT):
             for zid, zone in self.zones.items():
@@ -1871,7 +1873,7 @@ class AdaptiveComfortRuntime:
                 continue
             if observation.extraction_w is not None and fresh:
                 zone.park_sensible_used_ts = zone.sensible_ts
-            zone.park.observe(observation, margin)
+            zone.park.observe(observation, margin, now_ts)
             zone.park_sample = "duty_only" if observation.extraction_w is None else "accepted"
 
     def _applied_hold(self, zid: str) -> tuple[float, float] | None:

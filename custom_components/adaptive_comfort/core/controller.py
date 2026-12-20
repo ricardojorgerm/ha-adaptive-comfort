@@ -95,6 +95,7 @@ PREDICT_MARGIN_K = 0.1
 SHED_ACTION_SPACING_S = 30.0
 SHED_URGENT_SPACING_S = 3.0
 COMMAND_SPACING_S = 180.0
+HOLD_RETRY_MAX_S = 1800.0  # longest wait between retries of a failed hold send
 SETPOINT_EPSILON_K = 0.25
 # Earliest re-send of a chase whose heads flag ``reanchor_due`` (the adapter
 # owns the device-frame epsilon). Positive park depth never re-anchors: a
@@ -848,6 +849,12 @@ def _depth_saturated(zone: ZoneSnapshot) -> bool:
     return any(h.available and h.saturated for h in zone.heads)
 
 
+def _retry_spacing_s(attempts: int) -> float:
+    """Double the wait after each failed send, so a deaf head is not polled forever."""
+    doublings = min(max(attempts - 1, 0), 10)
+    return min(COMMAND_SPACING_S * 2.0**doublings, HOLD_RETRY_MAX_S)
+
+
 def _depth_command_due(
     state: ControllerState,
     zid: str,
@@ -861,9 +868,10 @@ def _depth_command_due(
     """Emit a depth command on spacing (chase only), forced change, or chase drift.
 
     Positive park depth is a frozen hold: the adapter keeps each head's
-    device setpoint, so it is re-requested only on spacing after a head's
-    send timed out, was rejected or contradicted (the same frozen target is
-    retried; confirmed heads get no second write). Depth steps emit via
+    device setpoint, so it is re-requested only after a head's send timed
+    out, was rejected or contradicted, on spacing that doubles per failed
+    send (the same frozen target is retried; confirmed heads get no second
+    write). Depth steps emit via
     ``force`` (margin escalate, coil-wet walk). Chase drift comes from the
     per-head ``reanchor_due`` flags.
     """
@@ -872,7 +880,8 @@ def _depth_command_due(
     last = state.zone_last_cmd.get(zid, 0.0)
     elapsed = now - last
     if depth_k is not None and depth_k > 0.0:
-        return elapsed >= COMMAND_SPACING_S and any(h.delivery_failed for h in zone.heads)
+        failed = [h.delivery_attempts for h in zone.heads if h.delivery_failed]
+        return bool(failed) and elapsed >= _retry_spacing_s(min(failed))
     if elapsed >= COMMAND_SPACING_S:
         return True
     return (
@@ -962,17 +971,13 @@ def _extraction_none_at_depth(zone: ZoneSnapshot, depth_k: float) -> bool:
         return False
     if zone.park_current_is_fan_type is True:
         return True
-    if zone.park_residuals is False:
-        return True
-    from .park import CLASSIFY_MIN_SAMPLES, IDLE_MAX_W, RESIDUAL_HOLD_DUTY_MIN, margin_bin
+    from .park import depth_is_idle
 
-    b = margin_bin(depth_k)
-    if b is None:
-        return False
-    entry = (zone.park_margin_bins or {}).get(b)
-    if entry is None or entry[2] < CLASSIFY_MIN_SAMPLES:
-        return False
-    return entry[1] < RESIDUAL_HOLD_DUTY_MIN or float(entry[0]) <= IDLE_MAX_W
+    # Judge this depth by its own evidence, then by a shallower one (less
+    # depth means more output). The estimator's overall class mixes every
+    # depth, so it decides only when no depth has evidence of its own.
+    verdict = depth_is_idle(zone.park_margin_bins or {}, depth_k)
+    return zone.park_residuals is False if verdict is None else verdict
 
 
 def _shallower_depth_useful(
@@ -1037,6 +1042,8 @@ LEVEL_MIN_K = 0.2
 PERSISTENT_WAITS = 3.0
 # "Seek lower" probe of a steady hold (see ``_seek_lower``).
 SEEK_BACKOFF_S = 3 * 3600.0  # rest after the hold had to give output back
+SEEK_CUTOFF_S = 24 * 3600.0  # how long a point that stopped the compressor is avoided
+SEEK_CUTOFF_MARGIN_K = DEPTH_STEP_K / 2.0  # head readings wobble by a tenth or two
 SEEK_HEADROOM_K = 0.3  # room must sit this far inside its need edge
 SEEK_DRAW_MARGIN = 1.1  # within 10 % of the owner's minimum draw: nothing to gain
 SEEK_TRIM_MAX_K = 8.0  # total frozen-setpoint shift one hold may accumulate
@@ -1283,7 +1290,10 @@ def _seek_lower(
     toward the frozen setpoint (``hold_trim_k``), else deepen within the
     ceiling. Never below the owner's minimum draw, never while the room is
     near its need edge. If the compressor stops after a probe while this
-    head is alone, that step is undone at once and the probe rests.
+    head is alone, that step is undone at once and the probe rests. The gap
+    between reading and setpoint that stopped it is the head's own cutoff:
+    it is not approached again for ``SEEK_CUTOFF_S``, because a restart
+    costs more than a slightly slower compressor saves.
     """
     zid = zone.zone_id
     now = plan.ctx.now
@@ -1299,9 +1309,15 @@ def _seek_lower(
         state.zone_seek_backoff_ts[zid] = now
         _cancel_probe(state, zid)
         return step, False
+    if zid in state.zone_seek_prev:
+        before = sum(state.zone_seek_prev[zid])
+        if not 0.0 < (HeadDepth(state, zid).current or 0.0) + trim - before <= DEPTH_STEP_K + 1e-9:
+            _cancel_probe(state, zid)  # another step moved the hold: not ours to undo
     if zid in state.zone_seek_ts and solo_idle:
         # The probe stopped the compressor: restore exactly what it changed.
         prev_depth, prev_trim = state.zone_seek_prev.get(zid, (depth, trim))
+        gap = state.zone_seek_gap_k.get(zid, float("-inf"))  # unknown: avoid every probe
+        state.zone_seek_cutoff[zid] = (mode, now, gap)
         _cancel_probe(state, zid)
         state.zone_seek_backoff_ts[zid] = now
         trim_changed = abs(prev_trim - trim) > 1e-9
@@ -1331,6 +1347,10 @@ def _seek_lower(
     ev = snap.electrical
     if ev is None or not ev.qualified or ev.compressing is not True or ev.settled_above is not True:
         return step, False
+    # Every configured head must report and have taken the last step: a lost
+    # or deaf mirror could be the one the next step would stop.
+    if not zone.heads or not all(h.available and not h.delivery_failed for h in zone.heads):
+        return step, False
     _cancel_probe(state, zid)  # the last probe kept the compressor running
     draw_floor = regime.min_draw_w(
         snap.settings, mode, None if snap.t_out_synthetic else snap.t_out
@@ -1345,16 +1365,19 @@ def _seek_lower(
         return step, False
     if _depth_saturated(zone):
         return step, False
-    # Every configured head must report: a lost mirror could be the one the
-    # step would stop, and its delivery cannot be checked.
-    if not zone.heads or not all(h.available for h in zone.heads):
-        return step, False
     achieved = [h.achieved_depth_k for h in zone.heads]
+    known = all(a is not None for a in achieved)
+    gap = max(achieved) + DEPTH_STEP_K if known else None
+    cut = state.zone_seek_cutoff.get(zid)
     if (
-        all(a is not None for a in achieved)
-        and max(achieved) <= depth - DEPTH_STEP_K + 1e-9
-        and trim < SEEK_TRIM_MAX_K
+        cut is not None
+        and cut[0] == mode
+        and 0.0 <= now - cut[1] < SEEK_CUTOFF_S
+        and (gap is None or gap >= cut[2] - SEEK_CUTOFF_MARGIN_K)
     ):
+        return _Step(depth, "steady", "near_cutoff"), False
+    if known and max(achieved) <= depth - DEPTH_STEP_K + 1e-9 and trim < SEEK_TRIM_MAX_K:
+        state.zone_seek_gap_k[zid] = gap
         state.zone_seek_prev[zid] = (depth, trim)
         state.zone_hold_trim_k[zid] = trim + DEPTH_STEP_K
         state.zone_depth_changed_ts[zid] = now
@@ -1364,6 +1387,8 @@ def _seek_lower(
     if fan is not None and depth + DEPTH_STEP_K >= fan - 1e-9:
         return step, False  # the next step is a known no-compression shelf
     if depth < ceiling - 1e-9:
+        if gap is not None:
+            state.zone_seek_gap_k[zid] = gap
         state.zone_seek_prev[zid] = (depth, trim)
         state.zone_seek_ts[zid] = now
         return _less(depth, ceiling, "seek_lower"), False
@@ -1373,14 +1398,24 @@ def _seek_lower(
 def _cancel_probe(state: ControllerState, zid: str) -> None:
     state.zone_seek_ts.pop(zid, None)
     state.zone_seek_prev.pop(zid, None)
+    state.zone_seek_gap_k.pop(zid, None)
+
+
+def _end_seek_session(state: ControllerState, zid: str) -> None:
+    """The hold became demand: end its probe, keep the setpoint shift it issued.
+
+    ``hold_trim_k`` is part of the live setpoint while the depth stays
+    positive; dropping it would jump every head back by the whole shift.
+    """
+    _cancel_probe(state, zid)
+    state.zone_seek_hold_ts.pop(zid, None)
+    state.zone_seek_seen_ts.pop(zid, None)
 
 
 def _drop_seek(state: ControllerState, zid: str) -> None:
     """Forget a hold's probe history (the hold ended or control was taken)."""
-    _cancel_probe(state, zid)
+    _end_seek_session(state, zid)
     state.zone_hold_trim_k.pop(zid, None)
-    state.zone_seek_hold_ts.pop(zid, None)
-    state.zone_seek_seen_ts.pop(zid, None)
 
 
 def _apply_step(
@@ -3390,9 +3425,15 @@ def _manage_hold(plan: _Plan, state: ControllerState, zone: ZoneSnapshot, out: _
                 solo_idle=_solo_idle(plan, state, zid),
             )
         )
-        if resp is not None and resp.paced and step.depth < floor - 1e-9 and step.action != "more":
+        if (
+            resp is not None
+            and resp.paced
+            and step.depth < floor - 1e-9
+            and step.action not in ("more", "at_floor")
+        ):
             # A hold inherited a chase deeper than any hold allows: ease it
-            # toward the floor one paced step at a time, never in one jump.
+            # toward the floor one paced step at a time, never in one jump
+            # and never while the room still asks for more output.
             step = _Step(min(floor, step.depth + DEPTH_STEP_K), "less", "ease_inherited_chase")
         trimmed = False
         if resp is not None and not walk:
@@ -3982,6 +4023,7 @@ def _emit_zone(plan: _Plan, state: ControllerState, zone: ZoneSnapshot, out: _Di
             # Wanted again: the kept-loaded session ends, the depth does not.
             # Demand modulates on from the live depth (no jump to chase).
             HeadDepth(state, zid).end_session(zone, ctx.now)
+            _end_seek_session(state, zid)
             out.note("hold_to_demand", zid)
         elif _manage_hold(plan, state, zone, out):
             return

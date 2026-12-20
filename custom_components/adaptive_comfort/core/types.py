@@ -108,8 +108,13 @@ class HeadObservation:
     achieved_depth_k: float | None = None
     saturated: bool = False
     reanchor_due: bool = False
-    # The latest send to this head timed out, was rejected or contradicted.
+    # The latest send to this head timed out, was rejected or contradicted,
+    # and how many sends the same request has had.
     delivery_failed: bool = False
+    delivery_attempts: int = 0
+    # Compressor directions sent to this head that no later report settled.
+    # They outlive the delivery record (Manual, hub Off, a superseded target).
+    unresolved_directions: frozenset[str] = frozenset()
 
     @property
     def directions(self) -> frozenset[str] | None:
@@ -601,6 +606,11 @@ class ControllerState:
     # and when the current hold was first seen (``zone_seek_seen_ts`` its
     # latest tick) so an inherited response clock cannot start a probe.
     zone_seek_prev: dict[str, tuple[float, float]] = field(default_factory=dict)
+    # What the pending probe asked of the head (K between its reading and its
+    # setpoint), and where such a probe last stopped the compressor:
+    # (mode, when, gap).
+    zone_seek_gap_k: dict[str, float] = field(default_factory=dict)
+    zone_seek_cutoff: dict[str, tuple[str, float, float]] = field(default_factory=dict)
     zone_seek_hold_ts: dict[str, float] = field(default_factory=dict)
     zone_seek_seen_ts: dict[str, float] = field(default_factory=dict)
 

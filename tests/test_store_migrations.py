@@ -21,6 +21,7 @@ last one writing that store layout:
 * ``8660015`` individual shutdown checks before retaining whole trajectories.
 * ``dcc8d1e`` overlapping scorer calibration (schema 2), before configured-settings
   baselines, duplicate-counter lag and the Auto dwell record.
+* ``c3b0cf7`` undated park evidence, before idle verdicts expire.
 """
 
 import json
@@ -109,6 +110,7 @@ def test_every_released_generation_has_a_fixture():
             "46eb4cb",
             "8660015",
             "dcc8d1e",
+            "c3b0cf7",
         ]
     )
 
@@ -232,6 +234,22 @@ async def test_dcc8d1e_store_upgrades_round_trips_and_downgrades(hass):
     assert "configured_settings" in saved
     assert restored(hass, saved)._persist() == saved
     assert as_dcc8d1e(saved) == original
+
+
+async def test_c3b0cf7_store_upgrades_round_trips_and_downgrades(hass):
+    original = released("c3b0cf7")
+    rt = restored(hass, original)
+    assert_user_state(rt)
+    assert rt.actuator.links[HEAD].frozen.rounding_k == 0.25
+    heat = rt.zones["room"].parks.by_mode["heat"]
+    assert {"1.0", "3.5"} <= set(heat.margin_bins) and not heat.seen
+    assert json.loads(json.dumps(rt._persist(), allow_nan=False)) == original
+    heat.expire_idle(GUARD_TS)  # the first tick dates the evidence
+    saved = json.loads(json.dumps(rt._persist(), allow_nan=False))
+    assert restored(hass, saved)._persist() == saved
+    modes = saved["zones"]["room"]["park"]["modes"]
+    assert modes["heat"].pop("seen")  # c3b0cf7 ignores and drops the dates
+    assert saved == original
 
 
 def populated(hass):

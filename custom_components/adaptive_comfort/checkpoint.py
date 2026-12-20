@@ -88,8 +88,11 @@ def restore_settings(settings: Settings, data: Any, configured_settings: Any = N
         # live controls. Preserve those edits on unchanged or legacy entries.
         if name == "power_factor" or name not in values:
             continue
-        if name in ("target", "contracted_kva") and configured.get(name, old) != old:
-            continue
+        if name in ("target", "contracted_kva"):
+            # A corrupt baseline is no evidence that the entry was edited.
+            baseline = bounded(configured.get(name), *_RANGES[name])
+            if baseline is not None and baseline != old:
+                continue
         value = values[name]
         if name in _RANGES:
             number = bounded(value, *_RANGES[name])

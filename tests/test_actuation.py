@@ -509,3 +509,82 @@ async def test_frozen_rounding_carry_survives_restart_and_old_stores_default_to_
         actuator(hass, {"climate.a": "z"}).restore(saved).links["climate.a"].frozen.rounding_k
         == 0.0
     )
+
+
+# --- unresolved directions: a dropped request may still have reached the head ---------
+
+
+def _takeover_manual(act):
+    act.authorize(Authority.NONE)
+
+
+def _takeover_hub_off(act):
+    act.authorize(Authority.STOP_ONLY)
+    act.submit(off("B", "hub_off"), 0, time.time(), {"climate.b": 23.0})
+
+
+@pytest.mark.parametrize("takeover", [_takeover_manual, _takeover_hub_off])
+async def test_takeover_does_not_forget_an_unconfirmed_direction(hass, takeover):
+    """B was sent cool, never answered, and was lost; a heat start must still wait."""
+    devices = Devices(hass, {"climate.a": ("off", 20.0, 22.0), "climate.b": ("off", 24.0, 22.0)})
+    devices.silent.add("climate.b")
+    act = actuator(hass, {"climate.a": "A", "climate.b": "B"})
+    observe(hass, act)
+    await deliver(hass, act, chase("B", MODE_COOL))
+    assert act.links["climate.b"].observation.unresolved_directions == {"cool"}
+    devices.set("climate.b", "unavailable")
+    observe(hass, act)
+    takeover(act)
+    act.authorize(Authority.ADAPTIVE)
+    devices.calls.clear()
+    await deliver(hass, act, chase("A", MODE_HEAT))
+    assert devices.calls == []
+    assert act.links["climate.a"].delivery.status is DeliveryStatus.WAITING
+    # The head comes back, off, well after the send: the start is clear again.
+    devices.set("climate.b", "off")
+    later = time.time() + ACK_TIMEOUT_S + 1.0
+    link = act.links["climate.b"]
+    link.unresolved_ts -= ACK_TIMEOUT_S + 1.0
+    link.delivery = None
+    observe(hass, act, later)
+    assert not link.observation.unresolved_directions
+    assert await act.async_flush(later) == 1
+    await hass.async_block_till_done()
+    assert hass.states.get("climate.a").state == "heat"
+
+
+@pytest.mark.parametrize("takeover", [_takeover_manual, _takeover_hub_off])
+async def test_dropped_send_to_an_available_head_is_awaited_for_one_window(hass, takeover):
+    devices = Devices(hass, {"climate.a": ("off", 20.0, 22.0), "climate.b": ("off", 24.0, 22.0)})
+    devices.silent.add("climate.b")
+    act = actuator(hass, {"climate.a": "A", "climate.b": "B"})
+    observe(hass, act)
+    await deliver(hass, act, chase("B", MODE_COOL))
+    takeover(act)
+    act.authorize(Authority.ADAPTIVE)
+    devices.calls.clear()
+    await deliver(hass, act, chase("A", MODE_HEAT))
+    assert all(eid == "climate.b" for _, eid, _ in devices.calls)  # at most B's own stop
+    assert await act.async_flush(time.time() + ACK_TIMEOUT_S + 1.0) == 1
+
+
+async def test_confirmed_send_leaves_nothing_unresolved(hass):
+    Devices(hass, {"climate.a": ("off", 20.0, 22.0)})
+    act = actuator(hass, {"climate.a": "A"})
+    observe(hass, act)
+    await deliver(hass, act, chase("A", MODE_COOL))
+    obs = act.links["climate.a"].observation
+    assert not obs.unresolved_directions and not obs.delivery_failed
+
+
+async def test_failed_attempts_count_across_changed_targets(hass):
+    devices = Devices(hass, {"climate.a": ("cool", 20.0, 22.0)})
+    devices.reject.add("climate.a")
+    act = actuator(hass, {"climate.a": "z"})
+    observe(hass, act)
+    for attempt, depth in enumerate((1.0, 1.5, 2.5), start=1):
+        await deliver(hass, act, hold("z", MODE_COOL, depth))
+        assert act.links["climate.a"].observation.delivery_attempts == attempt
+    devices.reject.clear()
+    await deliver(hass, act, hold("z", MODE_COOL, 2.0))
+    assert act.links["climate.a"].observation.delivery_attempts == 0
