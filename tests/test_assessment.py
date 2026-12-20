@@ -849,3 +849,61 @@ def test_state_stays_bounded_over_a_long_record():
     assert len(data["history"]) <= 5
     assert len(data["tracker"]["days"]) <= 60
     assert len(json.dumps(data)) < 2_000_000
+
+
+def test_room_finding_keeps_its_reference_but_other_rooms_can_learn_and_recover():
+    assessment, feed = warmed()
+    run_days(assessment, feed, range(9, 19), health={"west": 0.5})
+    assert assessment.status().zones == ("west",)
+    (original,) = assessment.report().references
+    east = EpisodeFeed(zones=("east",))
+    east.next_id = feed.next_id
+    run_days(assessment, east, range(19, 30), heads=("e1",))
+    frozen, independent = assessment.report().references
+    assert independent.runs >= CFG.reference_runs
+    assert any(
+        c.zone_id == "east" and c.channel is T and c.verdict is U
+        for c in assessment.report().changes
+    )
+    assert frozen.version == original.version
+    assert assessment.status().state is State.ROOM_RESPONSE_CHANGE
+    assert assessment.status().stale
+    feed.next_id = east.next_id
+    run_days(assessment, feed, range(30, 40))
+    assert assessment.status().state is State.NO_DETECTED_CHANGE
+
+
+def test_room_finding_recovers_when_affected_rooms_report_on_alternate_days():
+    assessment, feed = warmed()
+    run_days(assessment, feed, range(9, 19), health={"west": 0.5, "east": 0.5})
+    assert assessment.status().zones == ("east", "west")
+    for day in range(19, 35):
+        missing = "west" if day % 2 else "east"
+        run_days(assessment, feed, [day], zone_marks={missing: frozenset({Mark.NO_FORECAST})})
+    assert assessment.status().state is State.NO_DETECTED_CHANGE
+
+
+def test_unanchored_model_delivery_is_reported_only_as_a_volume_prior_diagnostic():
+    assessment = PassiveAssessment()
+    feed = EpisodeFeed()
+    for day in range(CFG.recent_days):
+        episodes = feed.day(day, model_delivery_wh=1500.0)
+        assessment.ingest(
+            [
+                replace(
+                    ep,
+                    zones={
+                        z: replace(outcome, scale_anchored=False) for z, outcome in ep.zones.items()
+                    },
+                )
+                for ep in episodes
+            ]
+        )
+    report = assessment.report()
+    heat = report.cop[0]
+    assert heat.estimate is None and heat.measured is None
+    assert heat.prior_scaled_estimate == pytest.approx(3000.0 / 1280.0, rel=0.05)
+    assert heat.estimate_interval is not None and heat.scale_dependent
+    assert any("unanchored" in r for r in heat.estimate_reasons)
+    stale = assessment.report(report.ts + CFG.stale_after_s + 1).cop[0]
+    assert stale.prior_scaled_estimate is None and stale.historical is None

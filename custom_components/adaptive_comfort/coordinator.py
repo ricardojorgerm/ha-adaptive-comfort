@@ -290,17 +290,21 @@ class AdaptiveComfortRuntime:
         self.entry = entry
         self.operations = Operations()
         self.store = AdaptiveComfortStore(hass, entry.entry_id)
-        self.settings = Settings(
-            target=entry.data.get(CONF_DEFAULT_TARGET, DEFAULT_TARGET_C),
-            contracted_kva=entry.data.get(CONF_CONTRACTED_KVA, DEFAULT_CONTRACTED_KVA),
-            power_factor=entry.data.get(CONF_POWER_FACTOR, 1.0),
-        )
+        # HA updates the entry before unloading us. Keep the configuration
+        # that produced our settings and evidence through the final save.
+        self._configured_settings = {
+            "target": entry.data.get(CONF_DEFAULT_TARGET, DEFAULT_TARGET_C),
+            "contracted_kva": entry.data.get(CONF_CONTRACTED_KVA, DEFAULT_CONTRACTED_KVA),
+            "power_factor": entry.data.get(CONF_POWER_FACTOR, 1.0),
+        }
+        self.settings = Settings(**self._configured_settings)
         self.multisplit: bool = entry.data.get(CONF_MULTISPLIT, True)
         self.settings.coordination = self.multisplit
         self.settings.multisplit = self.multisplit
         self.zones: dict[str, ZoneRuntime] = {}
         self.rooms: list[UnconditionedRoom] = []
         self._build_zones()
+        self._fingerprints = checkpoint.fingerprints(entry, self.zones, self.rooms)
         self.actuator = Actuator(
             hass,
             {head: zid for zid, zone in self.zones.items() for head in zone.config.heads},
@@ -653,10 +657,10 @@ class AdaptiveComfortRuntime:
     def _restore(self, data: dict) -> None:
         if not data:
             return
-        data = checkpoint.compatible(
-            data, checkpoint.fingerprints(self.entry, self.zones, self.rooms)
+        data = checkpoint.compatible(data, self._fingerprints)
+        checkpoint.restore_settings(
+            self.settings, data.get("settings"), data.get("configured_settings")
         )
-        checkpoint.restore_settings(self.settings, data.get("settings"))
         # Seed so the first tick does not Off-spam zones already disabled.
         self._prev_zone_enabled = {
             zid: bool(self.settings.zone_enabled.get(zid, True)) for zid in self.zones
@@ -747,7 +751,8 @@ class AdaptiveComfortRuntime:
         return {
             **({"shutdowns": shutdowns} if shutdowns else {}),
             "settings": checkpoint.settings_dict(self.settings),
-            "fingerprints": checkpoint.fingerprints(self.entry, self.zones, self.rooms),
+            "configured_settings": self._configured_settings.copy(),
+            "fingerprints": self._fingerprints.copy(),
             "preset_before_manual": self._preset_before_manual,
             "prev_house_occupied": self._prev_house_occupied,
             "t_rm": self.t_rm,
@@ -1079,7 +1084,12 @@ class AdaptiveComfortRuntime:
                 self._sample_head_states(now_ts)
                 self._sample_power(now_ts, local_hour)
                 self._tick_electrical = self.electrical.latest
-                self.draw.observe(now_ts, self.controller_state.mode, self._tick_electrical.p_ac_w)
+                # Confirmed all-off minutes count as 0 W even without a meter sample.
+                self.draw.observe(
+                    now_ts,
+                    self.controller_state.mode,
+                    0.0 if self._all_off_since is not None else self._tick_electrical.p_ac_w,
+                )
                 counter_wh = self._sample_energy()
                 self._sample_house(now_ts, local_hour)
                 self._sample_zone_environment(now_ts, local_hour)
@@ -1850,6 +1860,11 @@ class AdaptiveComfortRuntime:
                 solo=not (holding - {zid}),
                 settled_compressing=settled,
                 extraction_w=park.extraction_w(zone.sensible_w, mode) if fresh else None,
+                interval_compressing=(
+                    self.electrical.interval_compression(zone.sensible_start_ts, zone.sensible_ts)
+                    if fresh
+                    else None
+                ),
             )
             if observation is None:
                 zone.park_sample = "no_attributable_evidence"
@@ -2108,20 +2123,25 @@ class AdaptiveComfortRuntime:
         """Controller desire for this zone (demand/helper/off) from last tick."""
         return (self.last_diag.get("want") or {}).get(zone.config.zone_id, "off")
 
-    def _zone_disable_edges(self, now_ts: float) -> list[Command]:
+    def _zone_disable_edges(
+        self, now_ts: float, state: ControllerState
+    ) -> tuple[list[Command], dict[str, bool]]:
         """Zone switched off: end its hold and stop its heads once (edge only).
 
-        The stop goes through the actuator like any command, so under Manual
-        it is refused unless the hub is Off.
+        Works on the decision's private ``state``; the caller commits the
+        returned enabled map only with an accepted decision, so a superseded
+        decision cannot consume the edge. The stop goes through the actuator
+        like any command, so under Manual it is refused unless the hub is Off.
         """
         stops: list[Command] = []
+        enabled_now: dict[str, bool] = {}
         for zid in self.zones:
             enabled = self.settings.zone_enabled.get(zid, True)
             if self._prev_zone_enabled.get(zid, True) and not enabled:
-                controller.disable_zone(self.controller_state, zid, now_ts)
+                controller.disable_zone(state, zid, now_ts)
                 stops.append(Command(zone_id=zid, hvac_mode=MODE_OFF, reason="disabled"))
-            self._prev_zone_enabled[zid] = enabled
-        return stops
+            enabled_now[zid] = enabled
+        return stops, enabled_now
 
     def _sample_lean(self, now_ts: float, local_hour: float) -> None:
         """Head and power evidence for a same-sample decision (intent, meter)."""
@@ -2168,22 +2188,22 @@ class AdaptiveComfortRuntime:
             withheld=self._planning_faults(snapshot),
         )
 
-    async def _async_decide(self, snapshot: HouseSnapshot):
+    async def _async_decide(self, snapshot: HouseSnapshot, state: ControllerState):
+        """Decide on ``state``, a private copy the caller commits only if accepted."""
         planner = self._planning_inputs(snapshot)
         if planner is None or self._interrupt.is_set():
-            return controller.tick(snapshot, self.controller_state)
+            return controller.tick(snapshot, state)
         # Planning runs on a worker under a bounded wait and can be abandoned
         # while its thread still runs, so it must decide on a private copy of
         # the controller state; only a completed, current result replaces the
         # live one (clocks and probe budgets included). The snapshot is
         # read-only to tick and is shared.
         decision = await self._bounded_job(
-            "planning", controller.tick, snapshot, deepcopy(self.controller_state), planner
+            "planning", controller.tick, snapshot, deepcopy(state), planner
         )
         if decision and not self._interrupt.is_set():
-            self.controller_state = decision.state
             return decision
-        return controller.tick(snapshot, self.controller_state)
+        return controller.tick(snapshot, state)
 
     async def _async_control_locked(
         self, now_ts: float, local_hour: float, *, sample: bool = False
@@ -2198,17 +2218,24 @@ class AdaptiveComfortRuntime:
             authority_for(self.settings.hvac_mode, self.settings.preset), revision
         )
         self.actuator.supersede_unsent()
-        stops = self._zone_disable_edges(now_ts)
+        # Every path decides on a private copy. State, zone-disable edges and
+        # the consumed-sample marker are committed together, and only for a
+        # decision that is still current, so a superseded one changes nothing
+        # (its stops and sheds are simply decided again).
+        state = deepcopy(self.controller_state)
+        stops, enabled_now = self._zone_disable_edges(now_ts, state)
         with self.operations.measure("decision"):
             snapshot = self._build_snapshot(now_ts, local_hour)
             snapshot.adapt = sample and self.sample_id > self._adapted_sample
-            if snapshot.adapt:
-                self._adapted_sample = self.sample_id
-            decision = await self._async_decide(snapshot)
+            decision = await self._async_decide(snapshot, state)
         if self._closed or (
             self.intents.received > revision and self.settings.hvac_mode != MODE_OFF
         ):
             return
+        self.controller_state = decision.state
+        self._prev_zone_enabled.update(enabled_now)
+        if snapshot.adapt:
+            self._adapted_sample = self.sample_id
         for zid, zone in self.zones.items():
             zone.standing_load_w = snapshot.inputs_for(decision.state.mode).standing_load_w.get(zid)
         self.last_diag = decision.diag

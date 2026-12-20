@@ -38,6 +38,10 @@ from .types import (
 
 # A send not reflected by a head report within this long is timed out.
 ACK_TIMEOUT_S = 90.0
+# A lost head's last confirmed off / fan / same-direction selection stays
+# credible this long (as stale head readings elsewhere). It never extends to an
+# unknown or opposing selection, and expiry only ever blocks again.
+LOST_CARRY_S = 1800.0
 # Sends per request: the adapter never re-sends on its own clock, so a
 # requester re-asserting after ACK_TIMEOUT_S * MAX_ATTEMPTS gets one new send.
 MAX_ATTEMPTS = 1
@@ -83,9 +87,7 @@ class DeliveryStatus(StrEnum):
     REJECTED = "rejected"  # the service call itself failed
 
 
-_RESENDABLE = frozenset(
-    {DeliveryStatus.MISMATCH, DeliveryStatus.TIMED_OUT, DeliveryStatus.REJECTED}
-)
+RESENDABLE = frozenset({DeliveryStatus.MISMATCH, DeliveryStatus.TIMED_OUT, DeliveryStatus.REJECTED})
 
 
 @dataclass(frozen=True, slots=True)
@@ -215,7 +217,7 @@ class Delivery:
         second write). A timed-out, rejected or contradicted one starts a
         new send cycle; the attempt count carries over for diagnostics.
         """
-        if self.status in _RESENDABLE:
+        if self.status in RESENDABLE:
             return Delivery(self.target, reason, revision, now, attempts=self.attempts)
         return replace(self, reason=reason, revision=max(revision, self.revision))
 
@@ -244,12 +246,40 @@ class Interlock:
         return " ".join(p for p in parts if p)
 
 
+def lost_compatible(obs: HeadObservation, direction: str, now: float | None) -> bool:
+    """A lost head whose last confirmed selection cannot oppose ``direction``.
+
+    Credible only for ``LOST_CARRY_S`` after the loss: an unavailable head's
+    ``state_since`` is when it was lost (or, conservatively, its earlier last
+    change). An unknown or opposing selection is never carried; with no
+    ``now`` nothing is carried.
+    """
+    directions = obs.directions
+    if obs.available or now is None or directions is None or directions - {direction}:
+        return False
+    return 0.0 <= now - obs.state_since < LOST_CARRY_S
+
+
+def _waiting_reason(obs: HeadObservation, direction: str, awaited: bool) -> str:
+    """Why a head we cannot stop holds a start back (diagnostic blocker tag)."""
+    directions = obs.directions
+    if not obs.available:
+        if awaited:
+            return "unresolved"  # a command may have reached it before it was lost
+        if directions is None:
+            return "unknown"
+        return "unavailable" if directions - {direction} else "unavailable_stale"
+    return "awaiting" if awaited else "unknown"
+
+
 def direction_interlock(
     direction: str,
     elected: str | None,
     others: Iterable[HeadObservation],
     stoppable: Mapping[str, GuardResult],
     awaiting: Iterable[str] = (),
+    *,
+    now: float | None = None,
 ) -> Interlock:
     """May a head start in ``direction`` on the shared compressor now?
 
@@ -257,12 +287,14 @@ def direction_interlock(
     the controller to resolve, never a reason to stop the elected side.
     ``others`` are every other configured head. A head selecting the
     opposite (or an undetermined) direction must be stopped and reported
-    clear first; an unavailable head waits whatever it last selected.
-    ``stoppable`` holds the stop guard of each head the caller may stop
-    (absent: not ours to stop) and ``awaiting`` the heads with a dispatched
-    change not yet reported, which are waited for rather than stopped
-    again. Stops are only requested once every blocker may legally stop, so
-    the handoff never strands part of the opposite run.
+    clear first. An unavailable head waits whatever it last selected, except
+    a recently confirmed compatible selection (``lost_compatible`` at
+    ``now``) with no unresolved command. ``stoppable`` holds the stop guard
+    of each head the caller may stop (absent: not ours to stop) and
+    ``awaiting`` the heads with a dispatched or unresolved change, which are
+    waited for rather than stopped again. Stops are only requested once
+    every blocker may legally stop, so the handoff never strands part of the
+    opposite run. Heads waited for are tagged ``entity:reason`` in blockers.
     """
     if elected in COMPRESSOR_DIRECTIONS and direction != elected:
         return Interlock(Handoff.CONFLICT, blockers=(f"elected:{elected}",))
@@ -273,11 +305,13 @@ def direction_interlock(
     confirming: list[str] = []
     for obs in others:
         directions = obs.directions
+        eid = obs.entity_id
         if obs.available and directions is not None and not (directions - {direction}):
             continue  # off, fan, or already the same direction
-        eid = obs.entity_id
+        if eid not in in_flight and lost_compatible(obs, direction, now):
+            continue  # lost moments ago while compatible; nothing sent since
         if directions is None or not obs.available or eid in in_flight:
-            confirming.append(eid)
+            confirming.append(f"{eid}:{_waiting_reason(obs, direction, eid in in_flight)}")
         elif eid not in stoppable:
             conflicts.append(eid)
         elif not stoppable[eid].allowed:

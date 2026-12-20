@@ -843,7 +843,6 @@ class Family(StrEnum):
 
 
 _FORBIDDEN_FAMILIES: Mapping[Restriction, frozenset[Family]] = {
-    Restriction.NO_HELPER: frozenset({Family.HELPER, Family.FAN_ASSIST}),
     Restriction.COIL_WET: frozenset({Family.FAN_ASSIST}),
     Restriction.SATURATED: frozenset({Family.LOW_DELTA, Family.EQUILIBRIUM}),
 }
@@ -873,7 +872,7 @@ class ZoneContext:
     zone_id: str
     n_rooms: int
     temp_c: float | None
-    bands: BandSchedule  # contemporaneous base band (same band service as tick)
+    bands: BandSchedule  # active band supplied by the controller
     occupied: bool | None  # effective occupancy
     demand: bool  # the conservative observed-demand policy wants this zone
     current: ZoneAction
@@ -1106,10 +1105,15 @@ def _stop_options(z: ZoneContext, bridges: Iterable[float]) -> list[ZoneOption]:
 
 def zone_options(ctx: PlanningContext, z: ZoneContext) -> tuple[ZoneOption, ...]:
     """Every supported continuation for one zone, filtered by its restrictions."""
-    if Restriction.NOT_ACTUATED in z.restrictions:
-        return (_option(z, Family.AS_IS, z.current, extension_s=None),)
-    if Restriction.SHED in z.restrictions or not ctx.conditioning:
-        return tuple(_stop_options(z, ()))
+    # Any continuation beyond release can operate a non-demand room as a
+    # helper, including equilibrium and deferred starts. Keep guard run-out.
+    if (
+        Restriction.NOT_ACTUATED in z.restrictions
+        or Restriction.SHED in z.restrictions
+        or not ctx.conditioning
+        or (Restriction.NO_HELPER in z.restrictions and not z.demand)
+    ):
+        return (released_option(z),)
     options = _stop_options(z, (0.0, *z.hold_depths_k))
     options.extend(_running_options(ctx, z) if z.current.running else _start_options(ctx, z))
     if ctx.fan_assist and not z.demand and not z.current.running:
@@ -1919,8 +1923,8 @@ def plan(
     nominal scenario; up to ``SEARCH_PASSES - 1`` coordinate sweeps around
     the nominal best; finalists on every scenario; then each helper's own
     comfort test against its released counterpart (M5). A truncated search
-    ranks only what was validated; with nothing validated the baseline is
-    returned with a ``Fallback`` reason.
+    ranks only what was validated. If the baseline itself ran out of budget
+    during validation, keep it without ranking.
     """
     budget = budget or PlanningBudget()
     pool = enumerate_plans(ctx)
@@ -1971,22 +1975,25 @@ def plan(
     }
     authorized = [ev for cid, ev in evaluations.items() if cid not in unauthorized]
     fallback: Fallback | None = None
-    try:
-        ranked: RankedPlans | None = rank_evaluations(
-            authorized, efficiency_authority=efficiency_authorized(ctx)
-        )
-        chosen = candidates[ranked.chosen.candidate_id]
-    except NoFeasiblePlan:
-        ranked, chosen = None, baseline
-        validated = session.complete(baseline) or baseline.candidate_id in session.invalid
-        fallback = Fallback.NO_FEASIBLE if validated else Fallback.BUDGET
-    try:
-        shadow_ranked: RankedPlans | None = rank_evaluations(
-            evaluations.values(), efficiency_authority=ctx.energy_trusted
-        )
-        shadow = candidates[shadow_ranked.chosen.candidate_id]
-    except NoFeasiblePlan:
-        shadow_ranked, shadow = None, chosen
+    if baseline.candidate_id not in evaluations:
+        # A missing baseline comparison is not evidence in favour of stopping.
+        ranked = shadow_ranked = None
+        chosen = shadow = baseline
+        fallback = Fallback.BUDGET
+    else:
+        try:
+            ranked = rank_evaluations(authorized, efficiency_authority=efficiency_authorized(ctx))
+            chosen = candidates[ranked.chosen.candidate_id]
+        except NoFeasiblePlan:
+            ranked, chosen = None, baseline
+            fallback = Fallback.NO_FEASIBLE
+        try:
+            shadow_ranked = rank_evaluations(
+                evaluations.values(), efficiency_authority=ctx.energy_trusted
+            )
+            shadow = candidates[shadow_ranked.chosen.candidate_id]
+        except NoFeasiblePlan:
+            shadow_ranked, shadow = None, chosen
 
     return PlanResult(
         plan_id=_plan_id(ctx.now_ts, chosen),
@@ -2025,11 +2032,10 @@ def _validated(
     evaluations: dict[str, Evaluation] = {}
     for cid in list(finalists):
         ev = session.evaluation(candidates[cid])
-        if ev is None:
-            continue
-        if ev.feasible:
+        if ev is not None and ev.feasible:
             ev = _helper_test(ctx, session, candidates, candidates[cid], ev, baseline_actions)
-        evaluations[cid] = ev
+        if ev is not None:
+            evaluations[cid] = ev
     for cid, reason in session.invalid.items():
         cand = candidates[cid]
         evaluations.setdefault(
@@ -2053,8 +2059,8 @@ def _helper_test(
     candidate: Candidate,
     ev: Evaluation,
     baseline_actions: Mapping[str, ZoneAction],
-) -> Evaluation:
-    """A helper must not end worse in its own room than without its help."""
+) -> Evaluation | None:
+    """Test own-room harm. None means a release rollout ran out of budget."""
     score = ev.score
     assert score is not None
     for zid in helper_zones(ctx, candidate):
@@ -2067,7 +2073,9 @@ def _helper_test(
         release = candidates.setdefault(release.candidate_id, release)
         session.roll(release, len(session.scenarios))
         counterpart = session.evaluation(release)
-        if counterpart is None or counterpart.score is None:
+        if counterpart is None:
+            return None
+        if counterpart.score is None:
             return replace(ev, feasible=False, invalid_reason=f"helper_unverified:{zid}")
         active = score.rooms[zid].scenario_kh
         released = counterpart.score.rooms[zid].scenario_kh

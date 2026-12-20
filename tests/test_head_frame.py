@@ -196,3 +196,21 @@ def test_hold_trim_shifts_the_frozen_setpoint_without_changing_depth(mode, sign)
     fresh = translate(cmd, obs(26.0, mode), None, limits, 0.0)
     assert fresh.device_sp_c == pytest.approx(first.device_sp_c)
     assert translate(cmd, obs(20.0, mode), fresh, limits, 0.0) is fresh
+
+
+def test_a_clipped_hold_keeps_its_reference_beyond_the_device_range():
+    coarse = DeviceLimits(modes=LIMITS.modes, min_c=16.0, max_c=30.0, step_c=1.0)
+    first = translate(hold(MODE_COOL, 1.0), obs(29.6), None, coarse, 23.0)
+    assert first.device_sp_c == 30.0 and first.saturated
+    assert first.rounding_k == pytest.approx(0.6)
+    back = translate(hold(MODE_COOL, 0.5), obs(29.6), first, coarse, 23.0)
+    assert back.device_sp_c == 30.0  # the intended 30.1 is still past the range edge
+
+
+def test_a_coarse_device_is_not_reanchored_by_a_wobbling_reading():
+    coarse = DeviceLimits(modes=LIMITS.modes, step_c=1.0)
+    chase = Command("z", MODE_COOL, 23.0, "demand", head_depth_k=-0.5)
+    target = translate(chase, obs(23.0), None, coarse, 23.0)
+    for internal in (22.95, 23.05, 22.9, 23.1):
+        assert not annotate(obs(internal, sp=target.device_sp_c), target, coarse).reanchor_due
+    assert annotate(obs(24.5, sp=target.device_sp_c), target, coarse).reanchor_due

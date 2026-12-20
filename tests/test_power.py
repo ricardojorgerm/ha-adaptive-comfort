@@ -255,6 +255,27 @@ def test_energy_merge_sum_partitioned():
     assert merge.update({"a": 100.0, "b": 150.0}) == 250.0
 
 
+def test_energy_merge_max_counts_staggered_duplicate_steps_once_across_restart():
+    merge = power.EnergyMerge()
+    merge.update({"a": 1500.0, "b": 500.0})
+    assert merge.update({"a": 1750.0, "b": None}) == 250.0
+    merge = power.EnergyMerge.from_dict(merge.to_dict())
+    assert merge.update({"a": 1750.0, "b": 750.0}) == 0.0
+    assert merge.update({"a": 1750.0, "b": 1000.0}) == 250.0
+    assert merge.update({"a": 2250.0, "b": 1000.0}) == 250.0
+    assert merge.update({"a": 2250.0, "b": 1250.0}) == 0.0
+    assert merge.house_wh == 750.0
+
+
+def test_energy_merge_restores_a_store_without_lags_aligned():
+    legacy = {"mode": "max", "last_wh": {"a": 1000.0, "b": 900.0}, "house_wh": 50.0}
+    merge = power.EnergyMerge.from_dict(legacy)
+    assert merge.lag_wh == {}
+    assert merge.update({"a": 1100.0, "b": 1000.0}) == 100.0
+    assert merge.house_wh == 150.0
+    assert power.EnergyMerge.from_dict({"lag_wh": {"a": -1, "b": "x"}}).lag_wh == {}
+
+
 def test_energy_merge_ignores_negative_and_confirms_reset_from_the_low_value():
     merge = power.EnergyMerge()
     merge.update({"a": 500.0})

@@ -123,25 +123,17 @@ def _outside_base_band_on_widen_side(
 ) -> bool:
     """True if any zone still sits outside the unwidened band on the widen side.
 
-    Cool advance banks below the tight lo; heat advance above the tight hi;
-    defer floats the far edge. Until every zone has crossed back inside that
-    base edge, withdrawing widen would reclassify the bank as the opposite
-    mode's demand (summer heat after a cool bank — the field failure).
+    Advance can bank enough cooling or heating to look like opposite-mode
+    demand on withdrawal. Defer merely postpones same-mode demand.
     """
-    if timing not in ("advance", "defer") or mode not in (MODE_HEAT, MODE_COOL):
+    if timing != "advance" or mode not in (MODE_HEAT, MODE_COOL):
         return False
     s = snap.settings
     for zone in zones:
         if zone.temp is None or zone.zone_id not in centers:
             continue
         lo, hi = comfort.zone_band(s, centers[zone.zone_id], zone.occupied, snap.house_occupied)
-        if mode == MODE_COOL and timing == "advance" and zone.temp < lo:
-            return True
-        if mode == MODE_HEAT and timing == "advance" and zone.temp > hi:
-            return True
-        if mode == MODE_COOL and timing == "defer" and zone.temp > hi:
-            return True
-        if mode == MODE_HEAT and timing == "defer" and zone.temp < lo:
+        if (mode == MODE_COOL and zone.temp < lo) or (mode == MODE_HEAT and zone.temp > hi):
             return True
     return False
 
@@ -164,8 +156,8 @@ def _update_cop_widen(
     Enter when either direction clears ENTER. Hold while the *latched*
     direction's own ratio stays ≥ EXIT — not whichever side wins this tick
     — so a brief advance/defer flip cannot snap the half-band narrow.
-    Even after COP advantage falls below EXIT, keep the widen until every
-    zone has crossed back inside the unwidened band on the widen side.
+    Below EXIT, release defer immediately. Keep advance until every
+    zone has crossed back inside the unwidened band on the banked side.
     """
     if mode not in (MODE_HEAT, MODE_COOL):
         _clear_cop_widen(state)

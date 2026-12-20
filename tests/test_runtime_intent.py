@@ -351,3 +351,36 @@ async def test_unload_waits_for_a_running_decision(hass, script):
     await unload
     order.append("unloaded")
     assert order == ["decision", "unloaded"]
+
+
+async def test_a_superseded_decision_changes_no_live_state_and_keeps_the_disable_edge(
+    hass, monkeypatch
+):
+    """An intent arriving mid-decision drops it whole: state, edge and sample stay put."""
+    devices = Devices(hass, {HEAD: ("cool", 24.0, 22.0)})
+    rt = scripted(hass)
+    rt.settings.zone_enabled["z"] = False  # the disable edge is pending
+    live = rt.controller_state
+
+    def interrupted_tick(snap, state, planner=None):
+        state.shed["z"] = snap.now_ts  # a decision that would shed
+        rt.intents.received += 1  # a user edit lands while deciding
+        return Decision([Command("z", MODE_OFF, None, "shed")], state, {})
+
+    monkeypatch.setattr(controller, "tick", interrupted_tick)
+    rt.sample_id += 1
+    adapted = rt._adapted_sample
+    assert await rt._async_control_locked(time.time(), 12.0, sample=True) is None
+    assert rt.controller_state is live and "z" not in live.shed
+    assert rt._adapted_sample == adapted
+    assert rt._prev_zone_enabled.get("z", True) is True
+    assert devices.calls == []
+
+    rt.intents.applied = rt.intents.received  # the edit is applied; decide again
+    monkeypatch.setattr(
+        controller, "tick", lambda snap, state, planner=None: Decision([], state, {})
+    )
+    await rt._async_control_locked(time.time(), 12.0, sample=True)
+    assert devices.sent() == [("set_hvac_mode", HEAD, "off")]  # the edge still fires once
+    assert rt._prev_zone_enabled["z"] is False
+    assert rt._adapted_sample == rt.sample_id

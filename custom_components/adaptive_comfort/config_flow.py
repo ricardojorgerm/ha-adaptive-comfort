@@ -246,8 +246,34 @@ class ZoneSubentryFlowHandler(ConfigSubentryFlow):
     def __init__(self) -> None:
         self._base: dict[str, Any] = {}
 
+    def _head_error(
+        self, data: dict[str, Any], editing: str | None = None
+    ) -> SubentryFlowResult | None:
+        """Check ownership again at save in case another flow claimed a head."""
+        heads = data[CONF_HEADS]
+        selected = set(heads)
+        if not heads:
+            error = "missing_heads"
+        elif len(selected) != len(heads):
+            error = "duplicate_heads"
+        elif any(
+            not selected.isdisjoint(zone.data.get(CONF_HEADS, ()))
+            for zid, zone in self._get_entry().subentries.items()
+            if zid != editing and zone.subentry_type == SUBENTRY_ZONE
+        ):
+            error = "head_in_use"
+        else:
+            return None
+        return self.async_show_form(
+            step_id="reconfigure" if editing is not None else "user",
+            data_schema=_zone_base_schema(data),
+            errors={CONF_HEADS: error},
+        )
+
     async def async_step_user(self, user_input: dict[str, Any] | None = None) -> SubentryFlowResult:
         if user_input is not None:
+            if error := self._head_error(user_input):
+                return error
             self._base = user_input
             return await self.async_step_areas()
         return self.async_show_form(step_id="user", data_schema=_zone_base_schema({}))
@@ -257,6 +283,8 @@ class ZoneSubentryFlowHandler(ConfigSubentryFlow):
     ) -> SubentryFlowResult:
         heads: list[str] = self._base[CONF_HEADS]
         if user_input is not None:
+            if error := self._head_error(self._base):
+                return error
             areas = [float(user_input[f"area_{i + 1}"]) for i in range(len(heads))]
             data = {**self._base, CONF_AREAS: areas}
             data[CONF_INDOOR_FANS] = _entity_tuple(data.get(CONF_INDOOR_FANS))
@@ -274,6 +302,8 @@ class ZoneSubentryFlowHandler(ConfigSubentryFlow):
     ) -> SubentryFlowResult:
         subentry = self._get_reconfigure_subentry()
         if user_input is not None:
+            if error := self._head_error(user_input, subentry.subentry_id):
+                return error
             self._base = user_input
             return await self.async_step_reconfigure_areas()
         defaults = {CONF_NAME: subentry.title, **dict(subentry.data)}
@@ -285,6 +315,8 @@ class ZoneSubentryFlowHandler(ConfigSubentryFlow):
         subentry = self._get_reconfigure_subentry()
         heads: list[str] = self._base[CONF_HEADS]
         if user_input is not None:
+            if error := self._head_error(self._base, subentry.subentry_id):
+                return error
             areas = [float(user_input[f"area_{i + 1}"]) for i in range(len(heads))]
             data = {**self._base, CONF_AREAS: areas}
             data[CONF_INDOOR_FANS] = _entity_tuple(data.get(CONF_INDOOR_FANS))

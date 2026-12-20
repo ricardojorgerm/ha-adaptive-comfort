@@ -56,8 +56,8 @@ MIN_CALIBRATION = 12  # errors before an interval (and its coverage) is defined
 STALE_AFTER_S = 2 * 86_400.0
 DETERIORATION_STREAK = 3  # consecutive independent errors outside the interval
 MAX_DAYS = 28  # day buckets kept per stratum
-ERROR_WINDOW = 120  # recent errors kept per stratum for the interval
-SCHEMA = 2
+ERROR_WINDOW = 120  # recent independent errors kept per stratum for the interval
+SCHEMA = 3
 
 
 def utc_day(ts: float) -> int:
@@ -410,7 +410,7 @@ class EndpointScore:
     actual_c: float
     initial_c: float
     independent: bool  # window does not overlap an earlier scored one in the stratum
-    covered: bool | None  # inside the interval calibrated on earlier errors
+    covered: bool | None  # independent trial against an earlier interval, else None
 
     @property
     def due_ts(self) -> float:
@@ -808,18 +808,20 @@ class PredictorScorer:
         stratum = self._stratum(key)
         due = forecast.issued_ts + horizon * 60.0
         predicted = forecast.at(horizon * 60.0)
-        interval = _interval(stratum.errors)
+        independent = stratum.last_due_ts is None or forecast.issued_ts >= stratum.last_due_ts
+        # All factual endpoints measure error. Only disjoint windows test and
+        # then update the interval, so sensor cadence cannot shrink its history.
+        interval = _interval(stratum.errors) if independent else None
         error = predicted - actual
         covered = None if interval is None else interval[0] <= error <= interval[1]
-        independent = stratum.last_due_ts is None or forecast.issued_ts >= stratum.last_due_ts
         score = EndpointScore(
             key, forecast.issued_ts, predicted, actual, forecast.initial_c, independent, covered
         )
         _day(stratum.days, self._day_of(forecast.issued_ts), ErrorTally).add(score)
-        stratum.errors.append(error)
         stratum.outcomes[Outcome.SCORED] += 1
         stratum.last_ts = due
         if independent:
+            stratum.errors.append(error)
             stratum.last_due_ts = due
             stratum.miss_streak = stratum.miss_streak + 1 if covered is False else 0
         return score
@@ -954,12 +956,13 @@ class PredictorScorer:
         if "schema" not in data:
             scorer.legacy = _legacy_summary(data.get("scored"))
             return scorer
-        if data["schema"] != SCHEMA:
+        schema = data["schema"]
+        if schema not in (2, SCHEMA):
             return scorer
         for item in data.get("endpoints") or ():
             try:
                 key = StratumKey(*_key_in(item["key"], int))
-                scorer._strata[key] = _stratum_in(item)
+                scorer._strata[key] = _stratum_in(item, schema)
             except (TypeError, ValueError, KeyError, IndexError):
                 continue
         for item in data.get("events") or ():
@@ -1020,18 +1023,28 @@ def _days_in[T](rows: Any, cls: type[T]) -> dict[int, T]:
     return {day: days[day] for day in sorted(days)[-MAX_DAYS:]}
 
 
-def _stratum_in(item: Mapping[str, Any]) -> _Stratum:
+def _stratum_in(item: Mapping[str, Any], schema: int) -> _Stratum:
     errors = [require_finite(e) for e in item.get("errors") or ()]
     outcomes = Counter({Outcome(k): int(v) for k, v in (item.get("outcomes") or {}).items()})
     if any(v < 0 for v in outcomes.values()):
         raise ValueError("negative outcome count")
+    days = _days_in(item["days"], ErrorTally)
+    miss_streak = max(0, int(item.get("miss_streak") or 0))
+    # Schema 2 calibrated on every endpoint. Only retain that calibration
+    # when the day buckets account for every lifetime score as independent.
+    # Otherwise even independent misses were judged against a suspect interval.
+    if schema == 2 and outcomes[Outcome.SCORED] != sum(t.independent for t in days.values()):
+        errors.clear()
+        miss_streak = 0
+        for tally in days.values():
+            tally.trials = tally.covered = 0
     return _Stratum(
-        days=_days_in(item["days"], ErrorTally),
+        days=days,
         errors=deque(errors[-ERROR_WINDOW:], maxlen=ERROR_WINDOW),
         outcomes=outcomes,
         last_due_ts=_optional(item.get("last_due_ts")),
         last_ts=_optional(item.get("last_ts")),
-        miss_streak=max(0, int(item.get("miss_streak") or 0)),
+        miss_streak=miss_streak,
     )
 
 

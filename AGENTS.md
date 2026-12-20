@@ -126,14 +126,21 @@ and test both disruption and recovery.
   head moves by Δdepth from its own reference (mirrors at 20 / 24 °C + 1 K cool
   → 21 / 25 °C, never a shared zone SP). Carry the rounding remainder between
   steps so a device accepting only whole degrees can accumulate half steps.
-  After a restart, use the saved physical target as the reference. On a
+  A clipped hold carries the unexpressed part too, so stepping back starts
+  from the intended reference. The carry is saved with the frozen reference
+  (optional `rounding`). After a restart, use the saved physical target as the reference. On a
   chase, quantization must stay on the demand side where the device allows.
   A reference is kept per head and mode
   only after a hold send or a no-write hold confirmation; any non-hold target
   (chase, off, other mode), a rejected send, or Manual drops it (the next hold
   re-anchors on internal). Negative depth
   re-anchors every `COMMAND_SPACING_S`, or after `HEAD_REANCHOR_MIN_S` when a
-  head reports `reanchor_due` (`|device_SP − ideal| ≥ REANCHOR_EPS_K`).
+  head reports `reanchor_due` (`|device_SP − ideal| ≥ REANCHOR_EPS_K`; on a
+  device coarser than that, the unquantized ideal must be a step plus
+  `REANCHOR_EPS_K/2` away, so a wobbling reading never re-sends each minute).
+  An unchanged hold is re-requested on spacing only after a head reports
+  `delivery_failed` (timed out, rejected, contradicted); confirmed heads get
+  no second write.
   `saturated` flags a target the device range clipped; a mirror's +2 and −2
   errors are reported per head and never averaged. Static
   `DriftEstimator.offset(state)` is the fallback. Never translate anywhere else.
@@ -192,12 +199,20 @@ and test both disruption and recovery.
   require stop/hold. Efficiency timing requires both. `_planning_faults` withhold all.
   The planner runs only on a fresh 60 s sample under
   `Authority.ADAPTIVE`, on a deep-copied `ControllerState` with a 2.5 s bound (else the
-  baseline tick). A first action differing from the baseline needs its `required_stage`.
+  baseline tick). Every decision path works on a private copy; the state, the
+  zone-disable edges and the consumed-sample marker commit together only when
+  the decision is still current. The planner judges the active band (COP widen
+  included); its skill gate keeps the base half-band. A first action differing from the baseline needs its `required_stage`.
   **Shadow = commands identical to the conservative path**; the plan is still recorded.
   Guards, interlock, shedding, Manual and hub Off apply downstream of any plan.
 - **Multi-split constraint**: all heads share one compressor mode. Opposite-demand zones can
   only get `fan_only` (fan assist), and only after `COIL_DRY_S` — running a fan over a wet
   coil re-evaporates condensate and undoes latent work already paid for.
+  The direction interlock never clears an unknown or opposing selection on a
+  timeout. An unavailable head counts as clear only when its last confirmed
+  selection was off, fan or the same direction, it was lost under
+  `LOST_CARRY_S` ago, and no unconfirmed command was sent to it
+  (`lost_compatible`). Planning a start and sending it apply the same gate.
 - **Door regimes**: `ThermalModel.fits[door_open]` holds separate `PassiveFit`s. A regime without
   raw samples or an active joint estimate *reports the other regime's fit* (`_fit` fallback); `fit_is_fallback()` tells you
   whether you're looking at learned or borrowed numbers. Diagnostics expose this flag —
@@ -309,8 +324,15 @@ and test both disruption and recovery.
   setpoint by the trim delta, depth unchanged — else deepen within the
   ceiling. Rest within `SEEK_DRAW_MARGIN` of the owner's minimum draw, for
   `SEEK_BACKOFF_S` after any hold `more` step, and without electrical proof.
-  A probe followed by a settled solo no-compression reading is undone on
-  that tick (`seek_stopped_compressor`). Trim only ever moves toward less
+  The probe clock starts at the later of the hold's first tick and the last
+  issued change (an inherited response clock never counts). Every configured
+  head must report (a lost mirror blocks), and a known fan-type shelf one step
+  deeper blocks a depth probe. A probe followed by a settled solo
+  no-compression reading restores exactly the depth and trim it changed
+  (`seek_stopped_compressor`); a probe with no verdict lapses after
+  `SEEK_PENDING_MAX_S`, and shed, hub Off and Manual cancel it. A hold that
+  inherits a chase deeper than its floor eases one paced step at a time
+  (`ease_inherited_chase`). Trim only ever moves toward less
   output; it is dropped with the positive hold and after a restart.
   Coil-wet fan-type holds step down rather than hard-release. Shed zones never
   hold. Overcorrection release sits `PARK_OVERCOOL_BUFFER_K` below the floor
@@ -472,7 +494,10 @@ and test both disruption and recovery.
   that direction, positive hold, or `zone_last_cool`/`zone_last_heat` within
   `MANUFACTURED_SKIP_S`) — not a house-wide `state.mode` blank. A cooling head does
   not add cold (overshoot ≠ heat demand); a heating head does not add warm. Seasonal
-  present-excess and emergency override skip the same manufactured side. Enter cool/heat
+  present-excess, emergency override and the indoor-deviation fallback skip the
+  same manufactured side. Auto's direction dwell (`last_auto_mode` /
+  `last_auto_since`) holds through its own idle decisions; forced modes and hub
+  Off end the automatic run. Enter cool/heat
   above `MODE_DEADBAND_KH`; hold until below `MODE_EXIT_KH` — but seasonal demotion is not
   re-promoted by the exit hold. With **no** trusted free-float yet, arbitration uses
   `fallback_mode` (outdoor season + indoor deviation), not flat persistence alone — so a

@@ -15,6 +15,11 @@ from tests.test_checkpoint import runtime
     [
         ("person.resident", "home", True),
         ("person.resident", "not_home", False),
+        ("person.resident", "Work", False),
+        ("device_tracker.phone", "Gym", False),
+        ("person.resident", "unknown", None),
+        ("device_tracker.phone", "unavailable", None),
+        ("group.family", "Work", None),
         ("binary_sensor.room", "on", True),
         ("binary_sensor.room", "off", False),
         ("zone.home", "2", True),

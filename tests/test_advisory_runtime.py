@@ -272,3 +272,64 @@ async def test_future_or_garbled_schema_starts_that_ledger_empty(hass, section):
     rt, _ = build(hass)
     rt._restore({section: {"schema": 99}})
     assert rt.advisory.to_persisted()[section] == build(hass)[0].advisory.to_persisted()[section]
+
+
+async def test_advice_failure_is_isolated_and_recovers(hass, freezer, monkeypatch, caplog):
+    monkeypatch.setattr(controller, "tick", with_review(scripted))
+    freezer.move_to(START)
+    devices = Devices(hass, {HEAD: ("off", 20.0, 20.0)})
+    rt, _ = build(hass)
+    with monkeypatch.context() as patch:
+
+        def fail(_observation):
+            raise RuntimeError("timer evidence unavailable")
+
+        patch.setattr(rt.advisory.advisor, "observe", fail)
+        await minutes(hass, freezer, rt, devices, 1)
+    assert "timer evidence unavailable" in caplog.text
+    assert rt.advisory.assessment.to_dict()["last_ts"] == time.time()
+    await minutes(hass, freezer, rt, devices, 1)
+    assert rt.advisory.advisor.findings(time.time())
+    await rt.async_unload()
+
+
+async def test_live_compressor_evidence_is_fresh_designated_and_unit_checked(
+    hass, freezer, monkeypatch
+):
+    from custom_components.adaptive_comfort import telemetry
+    from custom_components.adaptive_comfort.core.assessment_types import CorroborationKind
+
+    freq, current = "sensor.frequency", "sensor.current"
+    channels = telemetry.Channels(
+        {},
+        {
+            "compressor_frequency": freq,
+            "compressor_current": current,
+            "total_ac_power": "sensor.total",
+        },
+        (),
+    )
+    monkeypatch.setattr(telemetry, "registered_channels", lambda *_: channels)
+    freezer.move_to(START)
+    rt, _ = build(hass)
+    hass.states.async_set(freq, "45", {"unit_of_measurement": "Hz"})
+    hass.states.async_set(current, "3000", {"unit_of_measurement": "mA"})
+
+    def read():
+        return rt.advisory._observation(rt, time.time(), 6.0, None)
+
+    sample = read()
+    assert sample.topology.compressor_sources == {
+        CorroborationKind.COMPRESSOR_FREQUENCY: freq,
+        CorroborationKind.COMPRESSOR_CURRENT: current,
+    }
+    assert {c.physical_source_id: c.value for c in sample.corroboration} == {freq: 45, current: 3}
+    freezer.tick(timedelta(minutes=2))
+    assert not read().corroboration
+    hass.states.async_set(freq, "45", WATTS)
+    hass.states.async_set(current, "-2", {"unit_of_measurement": "A"})
+    assert not read().corroboration
+    freezer.tick(timedelta(minutes=1))
+    hass.states.async_set(freq, "0", {"unit_of_measurement": "Hz"})
+    assert [c.value for c in read().corroboration] == [0]
+    await rt.async_unload()

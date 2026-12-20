@@ -23,6 +23,7 @@ from homeassistant.components.sensor import SensorDeviceClass
 from homeassistant.const import UnitOfPower, UnitOfTemperature
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
+from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.adaptive_comfort.const import (
     CONF_AREA,
@@ -242,3 +243,46 @@ async def test_unconditioned_room_subentry_flow(hass: HomeAssistant) -> None:
     )
     assert sub["type"] == FlowResultType.CREATE_ENTRY
     assert sub["title"] == "Bathroom"
+
+
+@pytest.mark.parametrize("reconfigure", [False, True])
+@pytest.mark.parametrize(
+    ("heads", "error"),
+    [
+        ([], "missing_heads"),
+        (["climate.office", "climate.office"], "duplicate_heads"),
+        (["climate.office", "climate.living"], "head_in_use"),
+    ],
+)
+async def test_zone_requires_distinct_unassigned_heads(hass, reconfigure, heads, error):
+    _seed_entities(hass)
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        subentries_data=[
+            {
+                "subentry_id": room,
+                "subentry_type": SUBENTRY_ZONE,
+                "title": room,
+                "unique_id": None,
+                "data": {CONF_HEADS: [f"climate.{room}"], CONF_AREAS: [12]},
+            }
+            for room in ("bedroom", "living")
+        ],
+    )
+    entry.add_to_hass(hass)
+    manager = hass.config_entries.subentries
+    context = (
+        {"source": config_entries.SOURCE_RECONFIGURE, "subentry_id": "bedroom"}
+        if reconfigure
+        else {"source": config_entries.SOURCE_USER}
+    )
+    flow = await manager.async_init((entry.entry_id, SUBENTRY_ZONE), context=context)
+    base = {CONF_NAME: "Zone", CONF_HEIGHT: 2.6}
+    result = await manager.async_configure(flow["flow_id"], {**base, CONF_HEADS: heads})
+    assert result["step_id"] == flow["step_id"]
+    assert result["errors"] == {CONF_HEADS: error}
+    valid = ["climate.office"]
+    if reconfigure:
+        valid.append("climate.bedroom")
+    result = await manager.async_configure(flow["flow_id"], {**base, CONF_HEADS: valid})
+    assert result["step_id"] == ("reconfigure_areas" if reconfigure else "areas")

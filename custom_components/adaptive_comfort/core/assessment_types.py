@@ -615,7 +615,11 @@ class ChannelChange:
 
 @dataclass(frozen=True, slots=True)
 class CopReport:
-    """Honest COP publication for one direction (plan §8 step 7)."""
+    """COP publication for one direction (plan §8 step 7).
+
+    The interval, age and support describe the displayed model statistic.
+    A volume-prior diagnostic never supplies an absolute estimate or history.
+    """
 
     direction: Direction
     measured: float | None = None
@@ -632,6 +636,7 @@ class CopReport:
     age_s: float | None = None
     historical: float | None = None
     historical_ts: float | None = None
+    prior_scaled_estimate: float | None = None
 
 
 @dataclass(frozen=True, slots=True)

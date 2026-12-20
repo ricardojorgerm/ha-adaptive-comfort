@@ -23,6 +23,7 @@ from homeassistant.core import HomeAssistant, State
 
 from . import checkpoint
 from .core.heads import (
+    RESENDABLE,
     Delivery,
     DeliveryStatus,
     HeadObservation,
@@ -95,13 +96,19 @@ def _limits(state: State, previous: DeviceLimits) -> DeviceLimits:
 def read_head(state: State | None, previous: HeadObservation, now: float) -> HeadObservation:
     """Raw observation from HA state; frame fields are filled by ``annotate``.
 
-    An unavailable head keeps its last known selection (never "idle"), and
-    ``state_since`` is when HA last saw the selection or action change.
+    An unavailable head keeps its last known selection (never "idle").
+    ``state_since`` is when HA last saw the selection or action change; for
+    an unavailable head it is when the head was lost (kept while it stays
+    lost), so a carried compatible selection expires from the loss.
     """
     if state is None or state.state in (STATE_UNAVAILABLE, STATE_UNKNOWN):
+        lost_since = previous.state_since
+        if previous.available and previous.observed_ts > 0.0:
+            lost_since = now if state is None else state.last_changed_timestamp
         return replace(
             previous,
             available=False,
+            state_since=lost_since,
             reported_action=None,
             observed_ts=now if state is None else state.last_reported_timestamp,
             internal_c=None,
@@ -169,6 +176,10 @@ class Actuator:
                 if after.status is not DeliveryStatus.CONFIRMED:
                     _LOGGER.debug("%s delivery %s: %s", entity_id, after.status, after.detail)
             link.delivery = after
+        failed = link.delivery is not None and link.delivery.status in RESENDABLE
+        if failed != obs.delivery_failed:
+            obs = replace(obs, delivery_failed=failed)
+            link.observation = obs
         return obs
 
     # -- authority and requests ---------------------------------------------------
@@ -277,7 +288,7 @@ class Actuator:
             if delivery.revision < self.revision or not self.authority.admits(delivery.target.mode):
                 link.delivery = None
                 continue
-            if (reason := self._held(link, delivery.target)) is not None:
+            if (reason := self._held(link, delivery.target, now)) is not None:
                 link.delivery = delivery.held(reason)
                 continue
             link.delivery = delivery.sent(now)
@@ -286,16 +297,16 @@ class Actuator:
             await self._async_send(link, delivery.target)
         return sent
 
-    def _held(self, link: HeadLink, target: HeadTarget) -> str | None:
+    def _held(self, link: HeadLink, target: HeadTarget, now: float) -> str | None:
         if not link.observation.available:
             return HELD_UNAVAILABLE
         direction = target.direction
         if direction is None or link.observation.directions == frozenset({direction}):
             return None  # a stop, fan, or setpoint change within the running direction
-        lock = self._start_interlock(link, direction)
+        lock = self._start_interlock(link, direction, now)
         return None if lock.clear else lock.describe()
 
-    def _start_interlock(self, link: HeadLink, direction: str) -> Interlock:
+    def _start_interlock(self, link: HeadLink, direction: str, now: float) -> Interlock:
         """May ``link`` start ``direction`` given every other head's state?
 
         A head with a dispatched change not yet reported is waited for; a
@@ -313,8 +324,15 @@ class Actuator:
                     obs = replace(obs, selected_mode=delivery.target.mode)
                 else:
                     awaiting.append(other.entity_id)
+            elif (
+                not obs.available
+                and delivery is not None
+                and delivery.status is not DeliveryStatus.CONFIRMED
+            ):
+                # A lost head with an unconfirmed command may have acted on it.
+                awaiting.append(other.entity_id)
             others.append(obs)
-        return direction_interlock(direction, None, others, {}, awaiting)
+        return direction_interlock(direction, None, others, {}, awaiting, now=now)
 
     async def _async_send(self, link: HeadLink, target: HeadTarget) -> None:
         calls: list[tuple[str, dict[str, Any]]] = []
@@ -427,7 +445,7 @@ class Actuator:
 
     def to_dict(self) -> dict[str, Any]:
         """Per-head frozen hold references; deliveries are never replayed."""
-        return {
+        data: dict[str, Any] = {
             "schema": ACTUATION_SCHEMA,
             "frozen": {
                 eid: [link.frozen.mode, link.frozen.depth_k, link.frozen.device_sp_c]
@@ -435,6 +453,15 @@ class Actuator:
                 if link.frozen is not None
             },
         }
+        # Optional sub-step carry per frozen head (older readers ignore it).
+        rounding = {
+            eid: link.frozen.rounding_k
+            for eid, link in self.links.items()
+            if link.frozen is not None and link.frozen.rounding_k
+        }
+        if rounding:
+            data["rounding"] = rounding
+        return data
 
     def restore(self, data: dict[str, Any]) -> Actuator:
         """Checkpoint reader: restore frozen references for configured heads."""
@@ -445,7 +472,9 @@ class Actuator:
             depth_k = checkpoint.bounded(depth, 0.0, 10.0)
             sp_c = checkpoint.bounded(sp, 0.0, 50.0)
             if eid in self.links and mode in (MODE_HEAT, MODE_COOL) and depth_k and sp_c:
-                refs[eid] = HeadTarget(mode, sp_c, depth_k)
+                rounding = checkpoint.mapping(data.get("rounding")).get(eid)
+                carry = checkpoint.bounded(rounding, -10.0, 10.0) if rounding is not None else None
+                refs[eid] = HeadTarget(mode, sp_c, depth_k, rounding_k=carry or 0.0)
         for eid, target in refs.items():
             self.links[eid].frozen = target
         return self

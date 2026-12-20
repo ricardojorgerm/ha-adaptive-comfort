@@ -10,6 +10,7 @@ from custom_components.adaptive_comfort.core.assessment_integrity import (
     TelemetryAgreement,
     designated_reading,
     telemetry_contradicts,
+    telemetry_disagrees,
 )
 from custom_components.adaptive_comfort.core.assessment_types import (
     AssessmentConfig,
@@ -128,3 +129,31 @@ def test_only_the_designated_certain_source_counts():
     assert designated_reading(obs, CorroborationKind.COMPRESSOR_FREQUENCY, "odu:freq") is None
     assert telemetry_contradicts(True, [0.0]) and telemetry_contradicts(False, [12.0])
     assert not telemetry_contradicts(True, [40.0]) and not telemetry_contradicts(False, [0.0])
+
+
+def test_standby_current_while_quiet_is_not_a_contradiction():
+    # Outdoor-unit electronics and crankcase heaters draw current with the
+    # compressor stopped; only frequency proves drive, and only zero current
+    # proves its absence.
+    top = topology({"west": ("w1",)}, compressor=True)
+    (obs,) = Script(rooms={"west": ("w1",)}, top=top).run(quiet(1))
+    sources = {
+        CorroborationKind.COMPRESSOR_FREQUENCY: "odu:freq",
+        CorroborationKind.COMPRESSOR_CURRENT: "odu:current",
+    }
+    obs = replace(obs, topology=replace(obs.topology, compressor_sources=sources))
+
+    def with_values(hz, amps):
+        return replace(
+            obs,
+            corroboration=(
+                Corroboration(CorroborationKind.COMPRESSOR_FREQUENCY, "odu:freq", hz),
+                Corroboration(CorroborationKind.COMPRESSOR_CURRENT, "odu:current", amps),
+            ),
+        )
+
+    assert telemetry_disagrees(with_values(0.0, 0.4), False) is False
+    assert telemetry_disagrees(with_values(30.0, 0.4), False) is True
+    assert telemetry_disagrees(with_values(40.0, 0.0), True) is True
+    assert telemetry_disagrees(with_values(40.0, 6.0), True) is False
+    assert telemetry_disagrees(replace(obs, corroboration=()), True) is None

@@ -739,12 +739,15 @@ class ThermalModel:
         if schema == THERMAL_SCHEMA:
             discarded_fit = False
             for door, key in ((False, "fit_closed"), (True, "fit_open")):
-                fit = decode(PassiveFit.from_dict, data.get(key))
-                if fit is None:
+                restored = decode(PassiveFit.restore, data.get(key))
+                if restored is None:
                     fit = PassiveFit()
                     fit.quarantine = Quarantine("corrupt_section", "restore")
+                    discarded_fit = True
+                else:
+                    fit, discarded = restored
+                    discarded_fit |= discarded
                 model.fits[door] = fit
-                discarded_fit |= fit.samples == 0 and fit.quarantine is not None
             # These summaries pool both door regimes, so a failed passive
             # checkpoint leaves no way to subtract its dependent evidence.
             if discarded_fit:

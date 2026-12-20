@@ -31,8 +31,7 @@ from statistics import median
 from .assessment_integrity import (
     designated_reading,
     qualified_residual_w,
-    telemetry_contradicts,
-    telemetry_values,
+    telemetry_disagrees,
 )
 from .assessment_types import (
     AssessmentConfig,
@@ -622,11 +621,11 @@ def _telemetry(c: _Context) -> tuple[float | None, bool]:
             drive.append(hz)
         if any(abs(o.ts - e) < cfg.telemetry_edge_grace_s for e in (*edges, c.end)):
             continue
-        values = telemetry_values(o)
-        if not values:
+        disagrees = telemetry_disagrees(o, on)
+        if disagrees is None:
             continue
         checked += 1
-        bad += int(telemetry_contradicts(on, values))
+        bad += int(disagrees)
     inconsistent = checked >= 5 and bad / checked > cfg.telemetry_inconsistent_fraction
     if inconsistent or not drive:
         return None, inconsistent

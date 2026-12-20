@@ -84,14 +84,19 @@ async def test_heating_run_does_not_drag_outdoor_or_its_forecast(hass, freezer):
     assert rt.t_out == pytest.approx(10.0, abs=0.1) and rt.ambient_trusted
     # The probe sits on the outdoor unit: heating chills it by ~2 K.
     await _minutes(hass, freezer, rt, 60, probe=8.0, heating=True, compressing=True)
-    assert rt.t_out >= 9.4  # the raw probe (and the old t_out) read 8.0
+    # No learned heating bias: the probe trains only the bias, and ambient is
+    # carried along its prior shape with honestly growing uncertainty.
+    estimate = rt.ambient.estimate
+    assert estimate.probe_bias_k == pytest.approx(-2.0, abs=0.3)
+    assert rt.t_out >= 9.0  # the raw probe (and the old t_out) read 8.0
+    assert abs(rt.t_out - 10.0) <= 2.0 * estimate.sigma_k
+    assert rt.outdoor_source == AmbientSource.CARRIED
     now = time.time()
     path = rt._effective_forecast(now)
     times = [now + h * 3600.0 for h in range(len(path))]
     truth = ambient_path(now, times, 10.0, None, 0.0, rt._ambient_fallback(now))
     # The horizon is the true-ambient path: no equipment step, no extrapolated trend.
-    assert max(abs(a - b) for a, b in zip(path, truth, strict=True)) <= 0.6
-    assert rt.outdoor_source == AmbientSource.PROBE_CORRECTED
+    assert max(abs(a - b) for a, b in zip(path, truth, strict=True)) <= 0.8
 
 
 async def test_repeated_polls_add_no_running_mean_or_diurnal_evidence(hass, freezer):

@@ -9,6 +9,8 @@ Never treat a corrected slope as an observation of passive drift.
 
 Reserve the last four whole stops. Freeze the shared fit, estimate only the
 local nuisance terms on each prefix and check the remaining measured changes.
+Require improvement over persistence, the prior and the same prefix-fitted
+decay with no passive drift.
 This conditional regression check uses observed boundary conditions. It is
 not forecast skill and never supplies the planner, moisture or COP with scores.
 """
@@ -244,7 +246,7 @@ def _profile(
 
 
 def _score(profile, holdout, prior):
-    loss = reference = flat = 0.0
+    loss = reference = flat = decay_only = 0.0
     wins = 0
     for points in holdout:
         split = max(4, len(points) // 2)
@@ -259,14 +261,18 @@ def _score(profile, holdout, prior):
             )
 
         err, base = mse(profile.fit.theta), mse(prior)
+        # With theta = 0 the projected response is exactly the error of
+        # extrapolating just this stop's offset and two decay amplitudes.
+        decay = sum(y**2 for y in columns[-1][split:]) / (len(rows) - split)
         persistence = sum((p[-1] - points[split - 1][-1]) ** 2 for p in points[split:]) / (
             len(rows) - split
         )
-        wins += err < min(base, persistence)
+        wins += err < min(base, persistence, decay)
         loss += err
         reference += base
         flat += persistence
-    ref = min(reference, flat)
+        decay_only += decay
+    ref = min(reference, flat, decay_only)
     return (1 - loss / ref if ref > 1e-12 else None), wins
 
 

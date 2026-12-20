@@ -62,7 +62,7 @@ async def test_real_sensor_and_checkpoint(hass):
     rt.zones["room"].temp_trusted = True
     now = dt_util.start_of_local_day().timestamp() + 3600
     rt.daily = DailyComfort()
-    decision = await rt._async_decide(rt._build_snapshot(now, 1))
+    decision = await rt._async_decide(rt._build_snapshot(now, 1), rt.controller_state)
     for ts in (now, now + 60):
         rt.electrical.latest = ElectricalEvidence(ts, p_ac_w=600)
         rt._record_comfort(decision, ts, None)

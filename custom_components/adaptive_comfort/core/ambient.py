@@ -51,6 +51,7 @@ AMBIENT_SCHEMA = 1
 # --- ambient filter -------------------------------------------------------------
 PROBE_NOISE_K = 0.2  # quiet probe vs local ambient (resolution + turbulence)
 WEATHER_VAR_PRIOR = 1.0  # K², weather vs local ambient before pairs are learned
+WEATHER_ONLY_VAR = 0.25**2  # K², report noise in the weather frame, no site offset
 WEATHER_VAR_FLOOR = 0.1**2
 AMBIENT_Q_K2_PER_H = 0.5  # weather-driven ambient variability (OU process noise)
 BIAS_DRIFT_K2_PER_H = 0.05  # slow unmodelled probe-bias wander
@@ -230,6 +231,11 @@ class BiasModel:
         n = float(self.episodes)
         disp = max(self.disp_var, BIAS_DISP_FLOOR)
         return (BIAS_PRIOR_VAR * BIAS_PRIOR_EPISODES + n * disp) / (BIAS_PRIOR_EPISODES + n)
+
+    @property
+    def rise_s(self) -> float:
+        """Run onset after which the modelled bias has reached its target."""
+        return min(SETTLE_MAX_S, SETTLE_TAUS * self.tau_on_s)
 
     @property
     def settle_s(self) -> float:
@@ -505,6 +511,10 @@ class AmbientEstimator:
         self.last_direction: str | None = None  # direction of the last run (for τ_off)
         self.target_direction: str | None = None  # direction T currently describes
         self.quiet_since: float | None = None  # None: quiet with no known recent run
+        # Quiet whose start was not observed (first sample, restart or stall): the
+        # bias prior was inflated instead. An observed stop waits for its tail.
+        self._quiet_unobserved = True
+        self.run_since: float | None = None  # start of the current run (not persisted)
         self.intensity = 1.0
         self.models: dict[str, BiasModel] = {MODE_HEAT: BiasModel(), MODE_COOL: BiasModel()}
         self.weather_offset_k = 0.0
@@ -574,7 +584,13 @@ class AmbientEstimator:
             self._last_probe = (probe.observed_ts or now_ts, probe.value)
             if self._episode is not None:
                 self._episode.probe.append(self._last_probe)
-            if self._apply("probe", [1.0, 1.0, 0.0], probe.value, PROBE_NOISE_K**2):
+            if self._apply(
+                "probe",
+                [1.0, 1.0, 0.0],
+                probe.value,
+                PROBE_NOISE_K**2,
+                bias_only=not self._probe_identified(now_ts),
+            ):
                 kinds.append(
                     AmbientSource.PROBE
                     if self.phase is ProbePhase.QUIET and self._quiet_settled(now_ts)
@@ -587,12 +603,20 @@ class AmbientEstimator:
                 self._episode.weather.append(self._last_weather)
             self._learn_weather_offset(w_ts, weather.value, now_ts)
             if not self.weather_aliased:
+                # Without a configured probe, the weather station defines the
+                # ambient frame. A temporarily missing probe still has an offset.
+                variance = WEATHER_ONLY_VAR if probe is None else self.weather_var
                 age_h = (weather.age_s or 0.0) / 3600.0
-                r = self.weather_var + AMBIENT_Q_K2_PER_H * age_h
+                r = variance + AMBIENT_Q_K2_PER_H * age_h
+                before = self.p[_A][_A]
                 if self._apply(
                     "weather", [1.0, 0.0, 0.0], weather.value - self.weather_offset_k, r
                 ):
                     kinds.append(AmbientSource.WEATHER)
+                    if probe is not None and self.weather_pairs == 0:
+                        # Every report shares the unknown site offset, so
+                        # repeated reports cannot average it away.
+                        self.p[_A][_A] = max(self.p[_A][_A], min(before, self.weather_var))
         self._close_episode(now_ts)
         return self._publish(now_ts, kinds, prior)
 
@@ -660,12 +684,49 @@ class AmbientEstimator:
             self.p[_B][_B] += POST_RESTART_BIAS_VAR
             if self.phase is ProbePhase.QUIET:
                 self.quiet_since = now_ts
+                self._quiet_unobserved = True
+            elif self.phase.direction is not None:
+                self.run_since = now_ts  # the bias transient restarts from unknown
             if self._episode is not None:
                 self.last_episode = "aborted_gap"
                 self._episode = None
 
-    def _apply(self, source: str, h: list[float], z: float, r: float) -> bool:
-        """Scalar measurement update with outlier gating and confirmation."""
+    def _probe_identified(self, now_ts: float) -> bool:
+        """May this probe reading inform ambient, or only the equipment bias?
+
+        Settled quiet anchors ambient. Quiet of unobserved origin uses the
+        inflated bias prior. An observed stop waits for its tail. A run informs
+        ambient only once its onset transient has settled (an abrupt step
+        against a modelled ramp is otherwise read as weather) and only through
+        a learned bias model or a fresh, independent, locally paired weather
+        reference that pins ambient while the probe tracks the bias.
+        """
+        if self.phase is ProbePhase.QUIET:
+            return self._quiet_unobserved or self._quiet_settled(now_ts)
+        direction = self.phase.direction
+        if direction is None or self.run_since is None:
+            return False
+        model = self.models[direction]
+        if now_ts - self.run_since < model.rise_s:
+            return False
+        return model.episodes > 0 or (
+            self.weather_pairs > 0
+            and not self.weather_aliased
+            and self._last_weather is not None
+            and now_ts - self._last_weather[0] <= WEATHER_REF_MAX_GAP_S
+        )
+
+    def _apply(
+        self, source: str, h: list[float], z: float, r: float, *, bias_only: bool = False
+    ) -> bool:
+        """Scalar update with outlier confirmation. Return whether ambient was measured.
+
+        ``bias_only``: the reading cannot separate ambient from the equipment.
+        It updates the bias and target against the carried ambient, whose
+        variance joins the noise, and leaves ambient and its uncertainty alone.
+        """
+        if bias_only:
+            self._decouple_ambient()
         ph = mat_vec(self.p, h)
         s = math.fsum(hi * phi for hi, phi in zip(h, ph, strict=True)) + r
         nu = z - math.fsum(hi * xi for hi, xi in zip(h, self.x, strict=True))
@@ -684,15 +745,29 @@ class AmbientEstimator:
             s = math.fsum(hi * phi for hi, phi in zip(h, ph, strict=True)) + r
         self._pending.pop(source, None)
         k = [v / s for v in ph]
+        if bias_only:
+            k[_A] = 0.0
         self.x = [xi + ki * nu for xi, ki in zip(self.x, k, strict=True)]
         # Joseph form keeps P symmetric positive semidefinite.
         ikh = [[(1.0 if i == j else 0.0) - k[i] * h[j] for j in range(3)] for i in range(3)]
         p = mat_mul(mat_mul(ikh, self.p), transpose(ikh))
         self.p = symmetrize([[p[i][j] + k[i] * r * k[j] for j in range(3)] for i in range(3)])
+        if bias_only:
+            # Keep ambient uncorrelated, so a later identified reading cannot
+            # route this unidentified bias into ambient.
+            self._decouple_ambient()
+            return False
         self.evidence_ts = self.ts
         return True
 
+    def _decouple_ambient(self) -> None:
+        """Drop ambient's correlation with bias and target; marginals unchanged."""
+        for i in (_B, _T):
+            self.p[_A][i] = self.p[i][_A] = 0.0
+
     def _enter_phase(self, phase: ProbePhase, now_ts: float) -> None:
+        self._quiet_unobserved = False
+        self.run_since = now_ts if phase.direction is not None else None
         old = self.phase
         fresh_run = self._quiet_settled(now_ts)
         if old.direction is not None:
@@ -896,10 +971,13 @@ class AmbientEstimator:
         est.x = [float(v) for v in x]
         est.p = symmetrize([[float(v) for v in row] for row in p])
         est.ts = ts
+        est._quiet_unobserved = False
         try:
             est.phase = ProbePhase(data.get("phase"))
         except ValueError:
             est.phase = ProbePhase.UNKNOWN
+        if est.phase.direction is not None:
+            est.run_since = ts  # its onset is not persisted: wait one rise
         for name in ("last_direction", "target_direction"):
             value = data.get(name)
             setattr(est, name, value if value in est.models else None)

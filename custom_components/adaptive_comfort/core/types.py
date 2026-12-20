@@ -7,6 +7,8 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import TYPE_CHECKING, Protocol
 
+from .numeric import finite_float
+
 if TYPE_CHECKING:
     from .power import ElectricalEvidence
     from .room_evidence import EvidenceView
@@ -106,6 +108,8 @@ class HeadObservation:
     achieved_depth_k: float | None = None
     saturated: bool = False
     reanchor_due: bool = False
+    # The latest send to this head timed out, was rejected or contradicted.
+    delivery_failed: bool = False
 
     @property
     def directions(self) -> frozenset[str] | None:
@@ -493,6 +497,9 @@ class ControllerState:
     # How ``mode`` was set: model | fallback | override | forced. Only a
     # model/fallback election is protected by the Auto mode dwell.
     mode_source: str = "model"
+    # Auto may idle without forgetting the conditioning direction's dwell.
+    last_auto_mode: str | None = None
+    last_auto_since: float = 0.0
     # Emergency reversal, scoped to one zone and one direction: the timer
     # (override_since) never transfers between zones or directions.
     override_mode: str | None = None
@@ -590,6 +597,12 @@ class ControllerState:
     zone_hold_trim_k: dict[str, float] = field(default_factory=dict)
     zone_seek_ts: dict[str, float] = field(default_factory=dict)
     zone_seek_backoff_ts: dict[str, float] = field(default_factory=dict)
+    # Exact (depth, trim) before the pending probe, for an exact rollback,
+    # and when the current hold was first seen (``zone_seek_seen_ts`` its
+    # latest tick) so an inherited response clock cannot start a probe.
+    zone_seek_prev: dict[str, tuple[float, float]] = field(default_factory=dict)
+    zone_seek_hold_ts: dict[str, float] = field(default_factory=dict)
+    zone_seek_seen_ts: dict[str, float] = field(default_factory=dict)
 
     # Timestamp fields guarded against clock discontinuities (see clamp_future).
     _TS_MAPS = (
@@ -607,9 +620,12 @@ class ControllerState:
         "zone_depth_changed_ts",
         "zone_seek_ts",
         "zone_seek_backoff_ts",
+        "zone_seek_hold_ts",
+        "zone_seek_seen_ts",
     )
     _TS_SCALARS = (
         "mode_since",
+        "last_auto_since",
         "override_since",
         "regime_since",
         "anchor_since",
@@ -644,6 +660,8 @@ class ControllerState:
             "mode": self.mode,
             "mode_since": self.mode_since,
             "mode_source": self.mode_source,
+            "last_auto_mode": self.last_auto_mode,
+            "last_auto_since": self.last_auto_since,
             "zone_on": dict(self.zone_on),
             "zone_since": dict(self.zone_since),
             "zone_track_delta": dict(self.zone_track_delta),
@@ -691,6 +709,11 @@ class ControllerState:
         st.mode = data.get("mode", MODE_OFF)
         st.mode_since = data.get("mode_since", 0.0)
         st.mode_source = str(data.get("mode_source", "model"))
+        auto_mode = data.get("last_auto_mode")
+        auto_since = finite_float(data.get("last_auto_since"), low=0.0)
+        if auto_mode in (MODE_COOL, MODE_HEAT) and auto_since is not None:
+            st.last_auto_mode = auto_mode
+            st.last_auto_since = auto_since
         st.zone_on = dict(data.get("zone_on", {}))
         st.zone_since = dict(data.get("zone_since", {}))
         st.zone_track_delta = {

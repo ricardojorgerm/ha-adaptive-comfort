@@ -661,6 +661,7 @@ def _steady(loop: Loop, minutes: int, temp: float = 22.6, watts: float | None = 
 
 
 def _seek_loop(depth: float = 1.0, temp: float = 22.6, **kw) -> Loop:
+    kw.setdefault("heads", (_head(None),))  # a reporting head; no achieved depth yet
     loop = heat_anchor(depth=depth, **kw)
     loop.seed("z", [temp] * 15, start=NOW - 15 * MINUTE)
     return loop
@@ -710,3 +711,76 @@ def test_a_probe_that_stops_the_compressor_is_undone_at_once_and_rests():
     _steady(loop, 120)  # running again: no new probe inside the backoff
     assert loop.depth("z") == 1.0
     assert not loop.offs("z")
+
+
+def test_a_probe_never_starts_on_a_response_clock_inherited_from_before_the_hold():
+    """The hold's last change was an hour ago: the probe still waits its own span."""
+    loop = _seek_loop()
+    start = loop.now
+    while not loop.depth_changes("z"):
+        _steady(loop, 1)
+    first = loop.depth_changes("z")[0][0]
+    assert first - start >= controller.PERSISTENT_WAITS * WAIT - MINUTE
+
+
+def test_a_lost_mirror_prevents_probing():
+    from custom_components.adaptive_comfort.core.types import HeadObservation
+
+    lost = HeadObservation("climate.z2", False, MODE_HEAT, None, NOW, NOW - 7200.0)
+    loop = _seek_loop(heads=(_head(None), lost))
+    _steady(loop, 150)
+    assert not loop.depth_changes("z")
+    assert all(c.hold_trim_k == 0.0 for _, c in loop.commands("z"))
+
+
+def test_an_undone_follow_probe_restores_exactly_the_trim_it_changed():
+    loop = _seek_loop(depth=2.0, heads=(_head(1.0),))
+    while not loop.commands("z"):
+        _steady(loop, 1)
+    assert loop.state.zone_hold_trim_k["z"] == 0.5
+    _steady(loop, 2, watts=None)
+    assert loop.state.zone_hold_trim_k.get("z", 0.0) == 0.0
+    assert loop.depth("z") == 2.0  # a trim-only probe never moves the depth back
+    assert "z" not in loop.state.zone_seek_ts
+
+
+@pytest.mark.parametrize("change", ["off", "manual"])
+def test_hub_off_or_manual_cancels_a_pending_probe(change):
+    loop = _seek_loop()
+    while not loop.depth_changes("z"):
+        _steady(loop, 1)
+    assert "z" in loop.state.zone_seek_ts
+    if change == "off":
+        loop.settings = replace(loop.settings, hvac_mode=MODE_OFF)
+    else:
+        loop.settings = replace(loop.settings, preset=PRESET_MANUAL)
+    _steady(loop, 1)
+    assert "z" not in loop.state.zone_seek_ts
+    assert "z" not in loop.state.zone_seek_prev
+
+
+def test_a_hold_that_inherits_a_deep_chase_eases_toward_its_floor_at_the_response_pace():
+    loop = heat_anchor(depth=-2.5, heads=(_head(None),))
+    loop.seed("z", [22.6] * 15, start=NOW - 15 * MINUTE)
+    _steady(loop, 60)
+    changes = loop.depth_changes("z")
+    assert changes and changes[0][1] == -2.0
+    for (t0, d0), (t1, d1) in pairwise(changes):
+        assert d1 - d0 == pytest.approx(0.5)
+        assert t1 - t0 >= WAIT - 1e-6
+    assert loop.depth("z") >= -controller.TRACK_DELTA_MIN_K - 1e-9
+
+
+@pytest.mark.parametrize("failed", [False, True])
+def test_a_hold_is_re_requested_on_spacing_only_after_a_failed_send(failed):
+    head = replace(_head(None), delivery_failed=failed)
+    loop = heat_anchor(depth=1.0, heads=(head,))
+    loop.seed("z", [22.6] * 15, start=NOW - 15 * MINUTE)
+    loop.state.zone_seek_backoff_ts["z"] = NOW  # keep the probe out of this test
+    _steady(loop, 10)
+    sent = loop.commands("z")
+    assert bool(sent) is failed
+    if failed:
+        assert all(c.head_depth_k == 1.0 for _, c in sent)
+        for (t0, _), (t1, _) in pairwise(sent):
+            assert t1 - t0 >= controller.COMMAND_SPACING_S - 1e-6

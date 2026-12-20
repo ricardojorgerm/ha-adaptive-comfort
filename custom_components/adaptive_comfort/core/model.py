@@ -1178,7 +1178,7 @@ class ZoneRuntime:
         comp = data.get("comp")
         return cls(
             mode=ZoneMode(data.get("mode", "off")),
-            depth_k=depth_bin(finite_or(data.get("depth"))),
+            depth_k=depth_bin(finite_or(data.get("depth")), direction),
             direction=None if direction is None else Direction(direction),
             compressing=None if comp is None else bool(comp),
             since_ts=finite_or(data.get("since")),
@@ -1259,6 +1259,11 @@ class MoistureState:
     w: float | None = None  # humidity ratio kg/kg
     film_kg: float = 0.0  # condensate on the coil(s)
     last_ts: float | None = None
+    # Transient, never persisted: delivery accumulated since ``last_ts`` and
+    # the propagated time it covers. Latent learning needs the whole
+    # humidity interval, not only the tick that carried the new report.
+    delivered_k: float = 0.0
+    covered_s: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -1813,6 +1818,10 @@ class _Rollout:
             limits = self.inputs.limits.get(zone)
             if limits is not None:
                 depth, saturated = limits.clip(action.depth_k)
+            capped = depth_bin(depth, direction)
+            # The last grid step is heat-only: cooling stops at +3 K.
+            saturated |= capped < depth_bin(depth)
+            depth = capped
         resp_dir = direction or plant.direction or Direction.HEAT
         target, fan = responses[(zone, resp_dir)].target(action.mode, depth, None, plant)
         return target, fan, depth, saturated
@@ -1968,7 +1977,7 @@ class _Rollout:
             gains_next = [g * decay for g in gains]
             q_next = self._forcing(spec, t1, scenario, gains_next)
             # Moisture first: evaporation cools the air over this interval.
-            evap_w = self._moisture_heat(moisture, slots, current_seg)
+            evap_w = self._moisture_heat(moisture, slots, current_seg, h_h)
             q0 = list(q_prev)
             q1 = list(q_next)
             for z, w_evap in evap_w.items():
@@ -2013,9 +2022,16 @@ class _Rollout:
         moisture: dict[str, MoistureState],
         slots: Mapping[str, DeliverySlot],
         seg: PlanSegment,
+        h_h: float,
     ) -> dict[str, float]:
-        """Mean evaporative cooling (W) of a wet coil with its fan running."""
+        """Mean evaporative cooling (W) of a wet coil with its fan running.
+
+        The film decays exponentially, so the interval mean is the mass it
+        actually loses over ``h_h``: the same on any forecast grid.
+        """
         out: dict[str, float] = {}
+        if h_h <= 0.0:
+            return out
         for z, m in moisture.items():
             if m.film_kg <= 0.0:
                 continue
@@ -2023,7 +2039,8 @@ class _Rollout:
             if seg.actions[z].mode is ZoneMode.FAN or (
                 slot.state.fan_on and slot.state.target_k_h == 0.0
             ):
-                out[z] = m.film_kg / EVAP_TAU_H * H_FG_WH_KG
+                lost_kg = -m.film_kg * math.expm1(-h_h / EVAP_TAU_H)
+                out[z] = lost_kg / h_h * H_FG_WH_KG
         return out
 
     def _moisture_step(
@@ -2067,7 +2084,8 @@ class _Rollout:
         else:
             w_new = m.w + net_source / mass_air * h_h
         film_cap = FILM_MAX_KG_PER_HEAD * topo.zone(zone).heads
-        film = m.film_kg * (math.exp(-h_h / EVAP_TAU_H) if evap > 0.0 else 1.0)
+        # Evaporation leaves the film exactly as fast as it enters the air.
+        film = m.film_kg - evap * h_h
         film = min(film + removal * h_h, film_cap)
         moisture[zone] = MoistureState(max(w_new, 0.0), max(film, 0.0), m.last_ts)
         return removal * H_FG_WH_KG
@@ -2391,6 +2409,7 @@ class Observations:
     aux: tuple[AuxReading, ...] = ()
     plant: PlantObservation = field(default_factory=PlantObservation)
     passive: Mapping[str, PassiveRates] = field(default_factory=dict)
+    unverified_zones: tuple[str, ...] = ()  # explicitly unknown action, never an observed stop
 
 
 @dataclass(frozen=True)
@@ -2428,6 +2447,7 @@ class HouseModel:
     state: DynamicState
     frozen_passive: dict[str, PassiveRates] = field(default_factory=dict)
     last_sample_id: int | None = None
+    regressed_ts: float | None = None  # transient, awaiting confirmation of a clock reset
     reasons: tuple[str, ...] = ()
 
     @classmethod
@@ -2469,6 +2489,7 @@ class HouseModel:
             state=self.state,
             frozen_passive=dict(self.frozen_passive),
             last_sample_id=self.last_sample_id,
+            regressed_ts=self.regressed_ts,
             reasons=self.reasons,
         )
 
@@ -2626,6 +2647,8 @@ class _Observer:
         self.reasons: list[str] = []
         self.innovations: list[Innovation] = []
         self.zone_obs = {z.zone_id: z for z in obs.zones if z.zone_id in self.topo.zone_ids}
+        if obs.unverified_zones:
+            self.reasons.append("unverified_heads")
         self.readings: dict[int, NodeReading] = {}
         for r in obs.readings:
             try:
@@ -2733,14 +2756,24 @@ class _Observer:
         elapsed = o.ts - filt.ts
         if not math.isfinite(self.dt_s) or abs(self.dt_s - elapsed) > ELAPSED_TOLERANCE_S:
             self.reasons.append("elapsed_mismatch")
-        if elapsed <= 0.0:
-            self.reasons.append("clock_regression" if elapsed < 0.0 else "zero_elapsed")
+        # Ignore a single out-of-order sample. Two increasing timestamps on
+        # the earlier clock confirm a reset. Never propagate across it.
+        earlier, m.regressed_ts = m.regressed_ts, None
+        if elapsed == 0.0:
+            self.reasons.append("zero_elapsed")
             return
-        if elapsed > MAX_GAP_S:
+        if elapsed < 0.0:
+            self.reasons.append("clock_regression")
+            if earlier is None or o.ts <= earlier or not self.readings:
+                m.regressed_ts = o.ts
+                return
+            m.state = DynamicState()
+        if elapsed < 0.0 or elapsed > MAX_GAP_S:
             self.reasons.append("gap_reinitialised")
             for ep in m.tracker.interrupt():
                 self.events.append(f"episode_censored_gap:{ep.zone_id}")
             m.links.window = None
+            m.frozen_passive.clear()
             self.initialise()
             return
         self.dt_s = elapsed
@@ -2789,7 +2822,10 @@ class _Observer:
             self.readings[i].source_id if i in self.readings else None for i in range(n)
         )
         last = tuple(
-            (self.readings[i].observed_ts or o.ts) if i in self.readings else None for i in range(n)
+            (o.ts if r.observed_ts is None else r.observed_ts)
+            if (r := self.readings.get(i)) is not None
+            else None
+            for i in range(n)
         )
         filt = FilterState(
             o.ts,
@@ -2813,7 +2849,11 @@ class _Observer:
                 params = m.delivery.params(
                     z, _response_direction(rt.direction, rt.mode, self._plant_drive(), rt.delivery)
                 )
-                rt = replace(rt, delivery=DeliveryState.steady(target, fan, params))
+                rt = replace(
+                    rt,
+                    delivery=DeliveryState.steady(target, fan, params),
+                    awaiting_activation_ts=None,
+                )
             zones[z] = rt
         aux = dict(m.state.aux)
         house = self.house_mean(mean)
@@ -2833,7 +2873,7 @@ class _Observer:
             mode = ZoneMode.OFF
             self.reasons.append(f"condition_without_direction:{zo.zone_id}")
         depth = (
-            depth_bin(zo.depth_k)
+            depth_bin(zo.depth_k, zo.direction)
             if mode is ZoneMode.CONDITION and math.isfinite(zo.depth_k)
             else 0.0
         )
@@ -2856,10 +2896,25 @@ class _Observer:
         delivery = _schedule_activity(
             rt.delivery, response, rt.activity, new_activity, target, ts, evidence
         )
+        # Only a measured solo start followed continuously to its first
+        # compression edge identifies activation. Unknown power, overlapping
+        # heads and depth changes cannot time a start.
         awaiting = rt.awaiting_activation_ts
-        if changed:
-            awaiting = ts if mode is ZoneMode.CONDITION and zo.compressing is None else None
-        elif awaiting is not None and zo.compressing is True and direction is not None:
+        if (
+            direction is None
+            or zo.compressing is None
+            or self.obs.plant.phase_held
+            or self.obs.unverified_zones
+            or self.dt_s > LEARN_GAP_S
+            or any(
+                other.mode is ZoneMode.CONDITION and other.zone_id != zo.zone_id
+                for other in self.zone_obs.values()
+            )
+        ):
+            awaiting = None
+        elif changed:
+            awaiting = ts if rt.mode is not ZoneMode.CONDITION and not zo.compressing else None
+        elif awaiting is not None and zo.compressing:
             self.m.delivery.record_latency(zo.zone_id, direction, "activation_s", ts - awaiting, ts)
             awaiting = None
         if zo.command_latency_s is not None and direction is not None and changed:
@@ -2945,7 +3000,7 @@ class _Observer:
                 same = (
                     zo.mode is ZoneMode.CONDITION
                     and zo.direction == rt.direction
-                    and depth_bin(zo.depth_k) == rt.depth_k
+                    and depth_bin(zo.depth_k, zo.direction) == rt.depth_k
                 )
                 if same and zo.compressing is not None:
                     m.delivery.record_duty(
@@ -2958,16 +3013,31 @@ class _Observer:
                         o.ts,
                     )
                     rt = replace(rt, session_counted=True)
-            if zo is not None:
+            if z in o.unverified_zones:
+                # The last selection is not a new observation. Retain the
+                # physical tail, but don't drive it indefinitely or replay
+                # this hole as time at the previous action.
+                rt = replace(
+                    rt,
+                    compressing=None,
+                    awaiting_activation_ts=None,
+                    delivery=replace(rt.delivery, target_k_h=0.0, pending=()),
+                )
+                m.tracker.interrupt(z)
+                m.frozen_passive.pop(z, None)
+            elif zo is not None:
                 rt = self._runtime_from(rt, zo, o.ts)
             zones[z] = rt
-        if learn:
+        if learn and not o.unverified_zones:
             self._record_power(zones, mean)
         moisture = self._moisture_observed(dict(m.state.moisture), mean, learn=learn, slots=slots)
         m.state = DynamicState(new_filter, zones, aux, moisture, inp_now)
         m.last_sample_id = o.sample_id
+        if o.unverified_zones:
+            m.links.window = None
         if learn:
-            self._links(inp_prev, inp_now, disturbed, exhaust)
+            if not o.unverified_zones:
+                self._links(inp_prev, inp_now, disturbed, exhaust)
             self._episodes(spec, mean, inp_now)
 
     # ---- covariance ---------------------------------------------------------------
@@ -3050,7 +3120,11 @@ class _Observer:
         rejects = list(filt.rejects)
         learn_after = list(filt.learn_after_ts)
         passive_now = {z: self._zone_passive(z) for z in self.topo.zone_ids}
-        for i, r in sorted(self.readings.items()):
+        # Downstream learners see only readings accepted by this update.
+        # The filter clock still advances on a rejected report, so its
+        # reappearance cannot count as another rejection or observation.
+        candidates, self.readings = self.readings, {}
+        for i, r in sorted(candidates.items()):
             node = self.topo.nodes[i]
             zone = node.zone_id
             obs_ts = r.observed_ts if r.observed_ts is not None else o.ts
@@ -3115,6 +3189,7 @@ class _Observer:
                 for a in range(size)
             ]
             last[i] = obs_ts
+            self.readings[i] = r
             self.innovations.append(Innovation(node.node_id, nu, math.sqrt(s_total), True))
         cov = symmetrize(cov)
         for k in range(size):
@@ -3189,6 +3264,13 @@ class _Observer:
         for z in self.topo.zone_ids:
             zo = self.zone_obs.get(z)
             prev = moisture.get(z, MoistureState())
+            if slots is not None and prev.last_ts is not None:
+                # Carry delivery across ticks without a humidity report.
+                prev = replace(
+                    prev,
+                    delivered_k=prev.delivered_k + slots[z].delivered_k,
+                    covered_s=prev.covered_s + self.dt_s,
+                )
             reading = self.readings.get(self.topo.sensed_index(z))
             if zo is None or zo.rh_pct is None or reading is None or not (0.0 < zo.rh_pct <= 100.0):
                 moisture[z] = prev
@@ -3200,16 +3282,19 @@ class _Observer:
                 and prev.w is not None
                 and prev.last_ts is not None
                 and o.ts > prev.last_ts
+                # Only a fully propagated interval (not one opened by a
+                # restore, a gap or a clock reset) can attribute delivery.
+                and abs(prev.covered_s - (o.ts - prev.last_ts)) <= 1.0
                 and self.m.state.inputs is not None
             ):
-                self._learn_latent(z, prev, w, slots[z])
+                self._learn_latent(z, prev, w, slots[z].zone_capacity_wh_k)
             moisture[z] = MoistureState(w, prev.film_kg, o.ts)
         return moisture
 
-    def _learn_latent(self, zone: str, prev: MoistureState, w: float, slot: DeliverySlot) -> None:
+    def _learn_latent(self, zone: str, prev: MoistureState, w: float, capacity_wh_k: float) -> None:
         o = self.obs
         dt_h = (o.ts - (prev.last_ts or o.ts)) / 3600.0
-        delivered_k_h = slot.delivered_k / dt_h if dt_h > 0 else 0.0
+        delivered_k_h = prev.delivered_k / dt_h if dt_h > 0 else 0.0
         if dt_h <= 0.0 or delivered_k_h > -0.5 or prev.w is None:
             return
         inp = self.m.state.inputs
@@ -3222,7 +3307,7 @@ class _Observer:
         removed = moisture_removal_kg_h(
             volume, flow, 0.5 * (prev.w + w), w_out, (w - prev.w) / dt_h, source
         )
-        sensible_w = abs(delivered_k_h) * slot.zone_capacity_wh_k
+        sensible_w = abs(delivered_k_h) * capacity_wh_k
         ratio = removed * H_FG_WH_KG / sensible_w
         if 0.0 <= ratio <= LATENT_RATIO_MAX:
             cell = self.m.latent.setdefault(zone, DecayingMoments())
@@ -3497,12 +3582,16 @@ def _replay(
     samples = episode.samples
     preds: list[float] = []
     sens: list[float] = []
-    prev = (samples[0].mode, depth_bin(samples[0].depth_k), samples[0].direction)
+    prev = (
+        samples[0].mode,
+        depth_bin(samples[0].depth_k, samples[0].direction),
+        samples[0].direction,
+    )
     q_prev = forcing(samples[0])
     for a, b in pairwise(samples):
         activity = (
             a.mode,
-            depth_bin(a.depth_k),
+            depth_bin(a.depth_k, a.direction),
             a.direction if a.mode is ZoneMode.CONDITION else None,
         )
         target = response.target(a.mode, a.depth_k, a.compressing, a.plant)

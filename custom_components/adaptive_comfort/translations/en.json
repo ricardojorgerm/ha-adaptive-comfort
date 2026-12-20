@@ -121,6 +121,11 @@
           }
         }
       },
+      "error": {
+        "missing_heads": "Select at least one AC head.",
+        "duplicate_heads": "Select each AC head only once.",
+        "head_in_use": "A selected AC head already belongs to another zone. Remove it from that zone first."
+      },
       "abort": {
         "reconfigure_successful": "Zone updated."
       }

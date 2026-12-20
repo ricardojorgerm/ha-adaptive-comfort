@@ -861,16 +861,18 @@ def _depth_command_due(
     """Emit a depth command on spacing (chase only), forced change, or chase drift.
 
     Positive park depth is a frozen hold: the adapter keeps each head's
-    device setpoint, so re-sending would gain nothing. Depth steps still
-    emit via ``force`` (margin escalate, coil-wet walk). Chase drift comes
-    from the per-head ``reanchor_due`` flags.
+    device setpoint, so it is re-requested only on spacing after a head's
+    send timed out, was rejected or contradicted (the same frozen target is
+    retried; confirmed heads get no second write). Depth steps emit via
+    ``force`` (margin escalate, coil-wet walk). Chase drift comes from the
+    per-head ``reanchor_due`` flags.
     """
     if force:
         return True
-    if depth_k is not None and depth_k > 0.0:
-        return False
     last = state.zone_last_cmd.get(zid, 0.0)
     elapsed = now - last
+    if depth_k is not None and depth_k > 0.0:
+        return elapsed >= COMMAND_SPACING_S and any(h.delivery_failed for h in zone.heads)
     if elapsed >= COMMAND_SPACING_S:
         return True
     return (
@@ -1038,6 +1040,8 @@ SEEK_BACKOFF_S = 3 * 3600.0  # rest after the hold had to give output back
 SEEK_HEADROOM_K = 0.3  # room must sit this far inside its need edge
 SEEK_DRAW_MARGIN = 1.1  # within 10 % of the owner's minimum draw: nothing to gain
 SEEK_TRIM_MAX_K = 8.0  # total frozen-setpoint shift one hold may accumulate
+SEEK_SEEN_GAP_S = 150.0  # a hold unseen this long restarts its probe clock
+SEEK_PENDING_MAX_S = 2 * 3600.0  # a probe with no verdict by then lapses
 
 
 def _sign(mode: str) -> float:
@@ -1284,24 +1288,39 @@ def _seek_lower(
     zid = zone.zone_id
     now = plan.ctx.now
     depth = step.depth
+    trim = state.zone_hold_trim_k.get(zid, 0.0)
+    # The probe clock starts when this hold is first seen: a demand-to-hold
+    # change keeps the depth and response clock, which must not count.
+    seen = state.zone_seek_seen_ts.get(zid)
+    if seen is None or now - seen > SEEK_SEEN_GAP_S:
+        state.zone_seek_hold_ts[zid] = now
+    state.zone_seek_seen_ts[zid] = now
     if step.action == "more":
         state.zone_seek_backoff_ts[zid] = now
-        state.zone_seek_ts.pop(zid, None)
+        _cancel_probe(state, zid)
         return step, False
     if zid in state.zone_seek_ts and solo_idle:
-        state.zone_seek_ts.pop(zid)
+        # The probe stopped the compressor: restore exactly what it changed.
+        prev_depth, prev_trim = state.zone_seek_prev.get(zid, (depth, trim))
+        _cancel_probe(state, zid)
         state.zone_seek_backoff_ts[zid] = now
-        trim = state.zone_hold_trim_k.get(zid, 0.0)
-        if trim > 0.0:
-            state.zone_hold_trim_k[zid] = trim - DEPTH_STEP_K
+        trim_changed = abs(prev_trim - trim) > 1e-9
+        if trim_changed:
+            state.zone_hold_trim_k[zid] = prev_trim
             state.zone_depth_changed_ts[zid] = now
-            return _Step(depth, "more", "seek_stopped_compressor"), True
-        return _more(depth, max(floor, 0.0), "seek_stopped_compressor"), False
+        return _Step(prev_depth, "more", "seek_stopped_compressor"), trim_changed
+    if zid in state.shed or (
+        zid in state.zone_seek_ts and now - state.zone_seek_ts[zid] > SEEK_PENDING_MAX_S
+    ):
+        _cancel_probe(state, zid)  # shed, or no verdict in time: the probe lapses
+    wait = resp.wait_s
+    started = max(state.zone_seek_hold_ts[zid], state.zone_depth_changed_ts.get(zid, now))
     if (
         step.reason != "equilibrium"
         or mode not in (MODE_HEAT, MODE_COOL)
         or depth <= 0.0
         or not resp.persistent
+        or now - started < PERSISTENT_WAITS * wait
         or resp.rate_k_h is None
         or zone.temp is None
         or zid in state.shed
@@ -1312,7 +1331,7 @@ def _seek_lower(
     ev = snap.electrical
     if ev is None or not ev.qualified or ev.compressing is not True or ev.settled_above is not True:
         return step, False
-    state.zone_seek_ts.pop(zid, None)  # the last probe kept the compressor running
+    _cancel_probe(state, zid)  # the last probe kept the compressor running
     draw_floor = regime.min_draw_w(
         snap.settings, mode, None if snap.t_out_synthetic else snap.t_out
     )
@@ -1326,22 +1345,42 @@ def _seek_lower(
         return step, False
     if _depth_saturated(zone):
         return step, False
-    achieved = [h.achieved_depth_k for h in zone.heads if h.available]
-    trim = state.zone_hold_trim_k.get(zid, 0.0)
+    # Every configured head must report: a lost mirror could be the one the
+    # step would stop, and its delivery cannot be checked.
+    if not zone.heads or not all(h.available for h in zone.heads):
+        return step, False
+    achieved = [h.achieved_depth_k for h in zone.heads]
     if (
-        achieved
-        and all(a is not None for a in achieved)
+        all(a is not None for a in achieved)
         and max(achieved) <= depth - DEPTH_STEP_K + 1e-9
         and trim < SEEK_TRIM_MAX_K
     ):
+        state.zone_seek_prev[zid] = (depth, trim)
         state.zone_hold_trim_k[zid] = trim + DEPTH_STEP_K
         state.zone_depth_changed_ts[zid] = now
         state.zone_seek_ts[zid] = now
         return _Step(depth, "less", "seek_lower_follow"), True
+    fan = zone.park_fan_type_min_margin_k
+    if fan is not None and depth + DEPTH_STEP_K >= fan - 1e-9:
+        return step, False  # the next step is a known no-compression shelf
     if depth < ceiling - 1e-9:
+        state.zone_seek_prev[zid] = (depth, trim)
         state.zone_seek_ts[zid] = now
         return _less(depth, ceiling, "seek_lower"), False
     return step, False
+
+
+def _cancel_probe(state: ControllerState, zid: str) -> None:
+    state.zone_seek_ts.pop(zid, None)
+    state.zone_seek_prev.pop(zid, None)
+
+
+def _drop_seek(state: ControllerState, zid: str) -> None:
+    """Forget a hold's probe history (the hold ended or control was taken)."""
+    _cancel_probe(state, zid)
+    state.zone_hold_trim_k.pop(zid, None)
+    state.zone_seek_hold_ts.pop(zid, None)
+    state.zone_seek_seen_ts.pop(zid, None)
 
 
 def _apply_step(
@@ -2048,9 +2087,12 @@ def _finish(
 ) -> Decision:
     """Record what was dispatched and explain what was held."""
     # A hold trim lives only while its positive hold does.
-    for zid in [z for z in state.zone_hold_trim_k if state.zone_head_depth_k.get(z, 0.0) <= 0.0]:
-        del state.zone_hold_trim_k[zid]
-        state.zone_seek_ts.pop(zid, None)
+    for zid in [
+        z
+        for z in set(state.zone_hold_trim_k) | set(state.zone_seek_seen_ts)
+        if state.zone_head_depth_k.get(z, 0.0) <= 0.0
+    ]:
+        _drop_seek(state, zid)
     for i, command in enumerate(commands):
         trim = state.zone_hold_trim_k.get(command.zone_id, 0.0)
         if trim and command.head_depth_k is not None and command.head_depth_k > 0.0:
@@ -2138,8 +2180,10 @@ def _review_plan(
 ) -> planning.PlanReview:
     """Plan this tick's continuation from the conservative baseline (pure).
 
-    Each zone is scored against its base band (efficiency widening is not
-    comfort) and authorized only for the approved stages its own scored
+    Each zone is planned against the active band the controller itself acts
+    on (a COP-timed widen included), so the plan and the baseline judge the
+    same edges; its skill gate keeps the base half-band. Each zone is
+    authorized only for the approved stages its own scored
     evidence supports; without authority the chosen first action is the
     baseline's, so shadow changes nothing.
     """
@@ -2149,9 +2193,10 @@ def _review_plan(
     contexts = []
     for zone in ctx.zones:
         zid = zone.zone_id
-        band = ctx.bands.base[zid]
+        base = ctx.bands.base[zid]
+        band = ctx.bands.active[zid]
         gates[zid], stages = planner.stages(
-            zid, mode, half_band_k=(band[1] - band[0]) / 2.0, now_ts=ctx.now
+            zid, mode, half_band_k=(base[1] - base[0]) / 2.0, now_ts=ctx.now
         )
         if zone.evidence and (
             zone.evidence.suspect is not None
@@ -3345,6 +3390,10 @@ def _manage_hold(plan: _Plan, state: ControllerState, zone: ZoneSnapshot, out: _
                 solo_idle=_solo_idle(plan, state, zid),
             )
         )
+        if resp is not None and resp.paced and step.depth < floor - 1e-9 and step.action != "more":
+            # A hold inherited a chase deeper than any hold allows: ease it
+            # toward the floor one paced step at a time, never in one jump.
+            step = _Step(min(floor, step.depth + DEPTH_STEP_K), "less", "ease_inherited_chase")
         trimmed = False
         if resp is not None and not walk:
             step, trimmed = _seek_lower(
@@ -4007,6 +4056,10 @@ def tick(
 
     # Manual: full hands-off — no comfort commands, no shedding, no fan
     # assist, no hold sessions. Want/mode stay computed for diagnostics.
+    if s.preset == PRESET_MANUAL or s.hvac_mode == MODE_OFF:
+        # Taken out of adaptive hands: no probe outlives it.
+        for zid in list(state.zone_seek_seen_ts) + list(state.zone_hold_trim_k):
+            _drop_seek(state, zid)
     if s.preset == PRESET_MANUAL:
         diag["manual"] = True
         enter_manual(state, now, ctx.zones)

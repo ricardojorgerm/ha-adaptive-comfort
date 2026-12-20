@@ -87,12 +87,17 @@ DEPTH_BINS: tuple[float, ...] = tuple(
 )
 
 
-def depth_bin(depth_k: float) -> float:
-    """Snap a signed depth to the 0.5 K grid inside [DEPTH_MIN_K, DEPTH_MAX_K]."""
+def depth_bin(depth_k: float, direction: Direction | None = None) -> float:
+    """Snap to the signed depth grid. Its last half step is heat-only."""
     if not math.isfinite(depth_k):
         raise ValueError("depth must be finite")
     snapped = round(depth_k / DEPTH_STEP_K) * DEPTH_STEP_K
-    return round(min(max(snapped, DEPTH_MIN_K), DEPTH_MAX_K), 6)
+    maximum = PARK_MARGIN_MAX_K if direction == Direction.COOL else DEPTH_MAX_K
+    return round(min(max(snapped, DEPTH_MIN_K), maximum), 6)
+
+
+def _depth_bins(direction: Direction) -> tuple[float, ...]:
+    return DEPTH_BINS[:-1] if direction == Direction.COOL else DEPTH_BINS
 
 
 def transition_between(
@@ -356,10 +361,10 @@ class ResponseModel:
     duty: Mapping[float, float]  # chance/fraction of compression, by depth bin
 
     def rate(self, depth_k: float) -> float:
-        return self.rates_k_h[depth_bin(depth_k)]
+        return self.rates_k_h[depth_bin(depth_k, self.direction)]
 
     def duty_at(self, depth_k: float) -> float:
-        return self.duty[depth_bin(depth_k)]
+        return self.duty[depth_bin(depth_k, self.direction)]
 
     def target(
         self,
@@ -649,7 +654,7 @@ class DeliveryBook:
 
     def rate(self, zone_id: str, direction: Direction, depth_k: float) -> EstimateView:
         """Conditional sustained rate (K/h) and its log-sigma for one depth bin."""
-        b = depth_bin(depth_k)
+        b = depth_bin(depth_k, direction)
         prior_mean = math.log(RATE_PRIOR_K_H * rate_multiplier_prior(b))
         prior_prec = 1.0 / RATE_PRIOR_SIGMA_LOG**2
         own = self._rate_cell(zone_id, direction, b)
@@ -687,7 +692,7 @@ class DeliveryBook:
     ) -> None:
         if not math.isfinite(log_rate) or precision <= 0.0:
             return
-        b = depth_bin(depth_k)
+        b = depth_bin(depth_k, direction)
         key = _key(zone_id, direction, b)
         cell = self.rates.get(key)
         if cell is None:
@@ -714,7 +719,9 @@ class DeliveryBook:
     ) -> None:
         if dt_h <= 0.0 or not math.isfinite(dt_h):
             return
-        cell = self.duty.setdefault(_key(zone_id, direction, depth_bin(depth_k)), DutyCell())
+        cell = self.duty.setdefault(
+            _key(zone_id, direction, depth_bin(depth_k, direction)), DutyCell()
+        )
         if cell.last_ts is not None and ts > cell.last_ts:
             f = 0.5 ** ((ts - cell.last_ts) / DUTY_HALF_LIFE_S)
             cell.on_h *= f
@@ -728,7 +735,7 @@ class DeliveryBook:
             cell.sessions += 1.0
 
     def duty_estimate(self, zone_id: str, direction: Direction, depth_k: float) -> EstimateView:
-        b = depth_bin(depth_k)
+        b = depth_bin(depth_k, direction)
         prior = duty_prior(b)
         cell = self.duty.get(_key(zone_id, direction, b)) or DutyCell()
         mean = (cell.on_h + prior * DUTY_PSEUDO_H) / (cell.total_h + DUTY_PSEUDO_H)
@@ -805,8 +812,10 @@ class DeliveryBook:
         return ResponseModel(
             direction=direction,
             params=self.params(zone_id, direction),
-            rates_k_h={b: self.rate(zone_id, direction, b).mean for b in DEPTH_BINS},
-            duty={b: self.duty_estimate(zone_id, direction, b).mean for b in DEPTH_BINS},
+            rates_k_h={b: self.rate(zone_id, direction, b).mean for b in _depth_bins(direction)},
+            duty={
+                b: self.duty_estimate(zone_id, direction, b).mean for b in _depth_bins(direction)
+            },
         )
 
     def rate_sigma_log(self, zone_id: str, direction: Direction, depth_k: float) -> float:
@@ -825,9 +834,7 @@ class DeliveryBook:
         out: list[DepthOption] = []
         fan = self.fan_w(heads)
         comp = self.compress_w(direction, heads, lift_k).mean
-        for requested in DEPTH_BINS:
-            if direction == Direction.COOL and requested > PARK_MARGIN_MAX_K:
-                continue
+        for requested in _depth_bins(direction):
             depth, saturated = lim.clip(requested)
             duty = self.duty_estimate(zone_id, direction, depth)
             rate = self.rate(zone_id, direction, depth)
@@ -872,6 +879,15 @@ class DeliveryBook:
         def zone_ok(key: str) -> bool:
             return key.split("|", 1)[0] in zones
 
+        def bin_ok(key: str) -> bool:
+            parts = key.split("|")
+            if len(parts) != 3 or not zone_ok(key):
+                return False
+            try:
+                return float(parts[2]) in _depth_bins(Direction(parts[1]))
+            except ValueError:
+                return False
+
         for k, v in (data.get("timing") or {}).items():
             parts = k.split("|")
             if len(parts) == 2 and zone_ok(k) and parts[1] in Direction.__members__.values():
@@ -881,7 +897,7 @@ class DeliveryBook:
                 mean, prec, n = float(v[0]), float(v[1]), int(v[2])
             except (TypeError, ValueError, IndexError):
                 continue
-            if zone_ok(k) and math.isfinite(mean) and math.isfinite(prec) and prec > 0.0:
+            if bin_ok(k) and math.isfinite(mean) and math.isfinite(prec) and prec > 0.0:
                 book.rates[k] = LogCell(mean, min(prec, PRECISION_MAX), max(0, n))
         for k, v in (data.get("duty") or {}).items():
             try:
@@ -890,7 +906,7 @@ class DeliveryBook:
             except (TypeError, ValueError, IndexError):
                 continue
             if (
-                zone_ok(k)
+                bin_ok(k)
                 and all(math.isfinite(x) and x >= 0.0 for x in (on, tot, ses))
                 and on <= tot + 1e-9
             ):
@@ -1047,7 +1063,7 @@ class Episode:
         time_at: dict[float, float] = {}
         for a, b in zip(self.samples, self.samples[1:], strict=False):
             if a.mode is ZoneMode.CONDITION and a.compressing is not False:
-                d = depth_bin(a.depth_k)
+                d = depth_bin(a.depth_k, a.direction)
                 time_at[d] = time_at.get(d, 0.0) + (b.ts - a.ts)
         total = math.fsum(time_at.values())
         if total <= 0.0:
@@ -1129,7 +1145,7 @@ class EpisodeTracker:
 
     def interrupt(self, zone_id: str | None = None) -> list[Episode]:
         """Censor open episodes (gap, source change, clock regression)."""
-        zones = list(self.open) if zone_id is None else [zone_id]
+        zones = self.open.keys() | self.pre.keys() if zone_id is None else [zone_id]
         done: list[Episode] = []
         for z in zones:
             ep = self.open.pop(z, None)

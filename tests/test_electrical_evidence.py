@@ -128,6 +128,67 @@ def test_missing_grid_is_unqualified_and_hides_the_phase_after_the_debounce():
     assert not back[1].start_observed  # the hidden phase may have been one long run
 
 
+@pytest.mark.parametrize("running", [False, True])
+def test_brief_grid_loss_holds_only_a_confirmed_thermal_phase(running):
+    tracker = ElectricalTracker()
+    grid = BASE + 900 * running
+    last = feed(tracker, T0, [grid] * 4, conditioning=running)[-1]
+    for seconds in (60, 120, power.START_DEBOUNCE_S):
+        ev = tracker.observe(sample(last.ts + seconds, None, conditioning=running))
+        assert ev.phase_held and ev.thermal_compression is running
+        assert ev.p_ac_w is ev.settled_above is None
+        assert not StartCounter().record(ev, None)
+    expired = tracker.observe(
+        sample(last.ts + power.START_DEBOUNCE_S + 1, None, conditioning=running)
+    )
+    assert expired.thermal_compression is None and not expired.phase_held
+    restored = feed(tracker, last.ts + 240, [grid] * 4, conditioning=running)
+    assert restored[0].thermal_compression is None
+    assert restored[-1].thermal_compression is running and not restored[-1].start_observed
+
+
+@pytest.mark.parametrize("running", [False, True])
+def test_grid_loss_cannot_complete_a_tentative_edge(running):
+    tracker = ElectricalTracker()
+    feed(tracker, T0, [BASE + 900 * running] * 4)
+    changed = BASE + 900 * (not running)
+    edge = T0 + 240
+    tracker.observe(sample(edge, changed))
+    assert tracker.observe(sample(edge + 60, None)).thermal_compression is None
+    recovered = tracker.observe(sample(edge + 180, changed))
+    assert recovered.compressing is running and recovered.settled_above is None
+    delay = power.START_DEBOUNCE_S if running else power.COMPRESSION_SETTLE_S
+    confirmed = tracker.observe(sample(recovered.ts + delay, changed))
+    assert confirmed.compressing is not running
+    assert confirmed.run_since == (None if running else recovered.ts)
+
+
+def test_interval_compression_needs_settled_evidence_for_the_whole_fit():
+    """A cycling fit is compressing; only uninterrupted settled idle is fan-only."""
+    idle, run = BASE + 20, BASE + 400
+    tracker = ElectricalTracker()
+    feed(tracker, T0, [idle] * 10)
+    start, end = T0 + 240, T0 + 540
+    assert tracker.interval_compression(start, end) is False
+    # History that begins inside the fit proves nothing either way.
+    late = ElectricalTracker()
+    feed(late, T0 + 300, [idle] * 5)
+    assert late.interval_compression(start, end) is None
+    assert late.interval_compression(end, start) is None
+    # One settled compressing minute anywhere inside the fit marks it cycling.
+    cycling = ElectricalTracker()
+    feed(cycling, T0, [idle] * 5 + [run] * 3 + [idle] * 2)
+    assert cycling.interval_compression(start, end) is True
+    # A meter gap (held phase, no watts) cannot prove the fit stayed fan-only.
+    gap = ElectricalTracker()
+    feed(gap, T0, [idle] * 6 + [None] + [idle] * 3)
+    assert gap.interval_compression(start, end) is None
+    # Nor can an unsettled rising edge at the end of the fit.
+    edge = ElectricalTracker()
+    feed(edge, T0, [idle] * 9 + [run])
+    assert edge.interval_compression(start, end) is None
+
+
 def test_stale_grid_report_is_not_fresh_evidence_however_often_polled():
     registry = source.SourceRegistry()
     reported = T0

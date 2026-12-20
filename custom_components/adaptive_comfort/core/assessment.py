@@ -16,7 +16,7 @@ Pipeline per sample:
 3. each closed episode is filed in the ledger (marked ones with their
    duration and energy); steady ones join their stratum's frozen reference
    while it is forming or their weather/time region is thin, and only while
-   no finding is active or drifting; otherwise the rolling recent cohort;
+   no relevant finding is active or drifting; otherwise the rolling recent cohort;
 4. channels are compared recent-vs-reference with day-block intervals, the
    evaluation is classified, and the day's candidate advances the
    persistence tracker (enter after repeated days, escalate on distinct
@@ -567,6 +567,7 @@ class _CopRow:
     independent_wh: float | None  # complete air-side metering, if every room has it
     sensible_only: bool
     end_ts: float
+    anchored: bool
 
 
 def _cop_row(ep: RunEpisode, cfg: AssessmentConfig, rejected: Counter[str]) -> _CopRow | None:
@@ -575,7 +576,7 @@ def _cop_row(ep: RunEpisode, cfg: AssessmentConfig, rejected: Counter[str]) -> _
     why = None
     if ep.end_reason is not EndReason.TAIL_COMPLETE:
         why = "delivery tail incomplete"
-    elif not ep.energy.qualified or electrical is None or electrical < cfg.min_energy_wh:
+    elif not ep.energy.qualified or not is_finite(electrical) or electrical < cfg.min_energy_wh:
         why = "electrical energy unqualified or small"
     elif ep.unmapped_heads or not ep.zones or any(o.proxy for o in ep.zones.values()):
         why = "room coverage incomplete"
@@ -592,9 +593,14 @@ def _cop_row(ep: RunEpisode, cfg: AssessmentConfig, rejected: Counter[str]) -> _
             independent = total
     model = None
     sensible_only = False
+    anchored = all(o.scale_anchored for o in outcomes)
     if any(not o.eligible for o in outcomes):
         rejected["transient ambiguity in a room"] += 1
-    elif any(not o.scale_anchored or o.model_delivery_wh is None for o in outcomes):
+    elif any(not is_finite(o.model_delivery_wh) for o in outcomes):
+        rejected["absolute scale unanchored or model delivery unavailable"] += 1
+    elif not anchored and any(o.scale_anchored for o in outcomes):
+        rejected["mixed delivery scales"] += 1
+    elif not anchored and ep.phases.on_s <= 0.0:
         rejected["absolute scale unanchored"] += 1
     else:
         model = sum(o.model_delivery_wh or 0.0 for o in outcomes)
@@ -606,7 +612,7 @@ def _cop_row(ep: RunEpisode, cfg: AssessmentConfig, rejected: Counter[str]) -> _
         if model <= 0.0:
             rejected["no net useful modelled delivery"] += 1
             model = None
-    return _CopRow(ep.local_day, electrical, model, independent, sensible_only, ep.end_ts)
+    return _CopRow(ep.local_day, electrical, model, independent, sensible_only, ep.end_ts, anchored)
 
 
 def _model_wh(row: _CopRow) -> float | None:
@@ -708,7 +714,7 @@ class PassiveAssessment:
         stratum = self._strata.get(ep.stratum)
         if stratum is None:
             stratum = self._strata[ep.stratum] = _Stratum(ep.stratum, self.config)
-        if self._admission_open() and self._unsupported(stratum, ep):
+        if self._admission_open(ep) and self._unsupported(stratum, ep):
             stratum.index.add(ep)
             self._reference_changed(stratum)
             self._thin(stratum)
@@ -718,9 +724,23 @@ class PassiveAssessment:
         self._prune()
         return True
 
-    def _admission_open(self) -> bool:
-        """The reference only grows while nothing adverse is active or pending."""
-        return not self._tracker.state.is_finding and not self._tracker.pending
+    def _admission_open(self, ep: RunEpisode) -> bool:
+        """Freeze only references that could absorb the suspected decline."""
+        tracker = self._tracker
+        if tracker.state is AssessmentState.SYSTEM_REVIEW or self._integrity_issues():
+            return False
+        if any(z is None or z in ep.zones for _, z in tracker.keys):
+            return False
+        if not tracker.pending:
+            return True
+        # A pending finding has no tracker keys yet. Rebuild its scope after
+        # restore from the same matched cohorts, before admitting new runs.
+        if self._changes is None:
+            self._changes = self._compute_changes()
+        return not any(
+            (c.zone_id is None or c.zone_id in ep.zones) and _drifting(c, self.config)
+            for c in self._changes
+        )
 
     def _unsupported(self, stratum: _Stratum, ep: RunEpisode) -> bool:
         """Still forming, or the episode's *exogenous* region (weather, time) is thin.
@@ -843,7 +863,12 @@ class PassiveAssessment:
             if c.verdict.decisive and any(d == day for d, _ in c.day_effects)
         }
         notify = False
-        if (held | candidate.keys) <= fresh:
+        required = held | candidate.keys
+        if required <= fresh or (
+            candidate.state is AssessmentState.NO_DETECTED_CHANGE
+            and held & fresh
+            and self._recovery_round(held, day)
+        ):
             self._last_fresh_ts = max(self._last_fresh_ts or evidence_ts, evidence_ts)
             notify, event = self._tracker.advance(day, candidate, ts, self.config)
             if event:
@@ -853,6 +878,27 @@ class PassiveAssessment:
         self._cop = {d: self._cop_report(d, ts) for d in Direction}
         self._cop_ts = ts
         return notify
+
+    def _recovery_round(self, held: frozenset[Key], day: int) -> bool:
+        """Each affected channel needs its own new day, not the same calendar day.
+
+        A completed round consumes all evidence through that day. Unrelated
+        calls, old comparisons and a silent room cannot advance recovery.
+        """
+        previous = max(self._tracker.days, default=day - self.config.recent_window_days)
+        recovered = {
+            (c.channel, c.zone_id)
+            for c in self._changes or ()
+            if c.verdict is Verdict.UNCHANGED
+            and c.day_effects
+            and c.day_effects[-1][0] > previous
+            and (day - c.day_effects[-1][0]) * 86400 < self.config.stale_after_s
+            and (
+                abs(c.day_effects[-1][1]) < self.config.exit_threshold
+                or c.day_effects[-1][1] * ORIENTATION[c.channel] > 0
+            )
+        }
+        return held <= recovered
 
     def _record(self, event: str, ts: float, **extra: Any) -> None:
         t = self._tracker
@@ -990,8 +1036,17 @@ class PassiveAssessment:
             report = replace(
                 report, measured=measured, measured_reason="", measured_age_s=max(0.0, now - newest)
             )
-        modelled = [r for r in rows if r.model_wh is not None]
+        modelled = [r for r in rows if r.model_wh is not None and r.anchored]
         reasons = [f"{n} episode(s): {why}" for why, n in sorted(rejected.items())]
+        prior = False
+        if not self._supported(modelled):
+            # Never pool the room-volume prior with independent scale anchors.
+            unanchored = [r for r in rows if r.model_wh is not None and not r.anchored]
+            if unanchored:
+                reasons.append("absolute scale unanchored; volume-prior diagnostic only")
+                if self._supported(unanchored):
+                    modelled = unanchored
+                    prior = True
         if not self._supported(modelled):
             days = len({r.day for r in modelled})
             reasons.insert(
@@ -1014,11 +1069,12 @@ class PassiveAssessment:
             BOOTSTRAP_SEED_COP,
         )
         newest = max(r.end_ts for r in modelled)
-        if estimate is not None:
+        if estimate is not None and not prior:
             self._cop_historical[direction] = (estimate, newest)
         return replace(
             report,
-            estimate=estimate,
+            estimate=None if prior else estimate,
+            prior_scaled_estimate=estimate if prior else None,
             estimate_interval=interval,
             estimate_reasons=tuple(reasons),
             sensible_only=any(r.sensible_only for r in modelled),
@@ -1132,6 +1188,7 @@ class PassiveAssessment:
             report = replace(
                 report,
                 estimate=None,
+                prior_scaled_estimate=None,
                 estimate_interval=None,
                 estimate_reasons=("model COP evidence stale", *report.estimate_reasons),
             )

@@ -12,6 +12,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
+from .checkpoint import shed_restore_limit
 from .const import DOMAIN
 from .coordinator import AdaptiveComfortRuntime
 from .core.types import Settings
@@ -23,6 +24,16 @@ from .intent import UserIntent
 class SettingNumberDescription(NumberEntityDescription):
     get_fn: Callable[[Settings], float] = None
     set_fn: Callable[[Settings, float], None] = None
+
+
+def _set_shed_start(settings: Settings, value: float) -> None:
+    settings.shed_start_pct = value / 100
+    settings.shed_restore_pct = min(settings.shed_restore_pct, shed_restore_limit(settings))
+
+
+def _set_shed_restore(settings: Settings, value: float) -> None:
+    # A queued edit may have passed HA validation before start changed.
+    settings.shed_restore_pct = min(value / 100, shed_restore_limit(settings))
 
 
 HOUSE_NUMBERS: tuple[SettingNumberDescription, ...] = (
@@ -84,7 +95,7 @@ HOUSE_NUMBERS: tuple[SettingNumberDescription, ...] = (
         mode=NumberMode.BOX,
         entity_category=EntityCategory.CONFIG,
         get_fn=lambda s: s.shed_start_pct * 100.0,
-        set_fn=lambda s, v: setattr(s, "shed_start_pct", v / 100.0),
+        set_fn=_set_shed_start,
     ),
     SettingNumberDescription(
         key="shed_restore",
@@ -96,7 +107,7 @@ HOUSE_NUMBERS: tuple[SettingNumberDescription, ...] = (
         mode=NumberMode.BOX,
         entity_category=EntityCategory.CONFIG,
         get_fn=lambda s: s.shed_restore_pct * 100.0,
-        set_fn=lambda s, v: setattr(s, "shed_restore_pct", v / 100.0),
+        set_fn=_set_shed_restore,
     ),
     SettingNumberDescription(
         key="adaptive_blend",
@@ -194,6 +205,12 @@ class HouseNumber(AdaptiveComfortEntity, NumberEntity):
     ) -> None:
         super().__init__(runtime, description.key)
         self.entity_description = description
+
+    @property
+    def native_max_value(self) -> float:
+        if self.entity_description.key == "shed_restore":
+            return round(shed_restore_limit(self.runtime.settings) * 100, 8)
+        return super().native_max_value
 
     @property
     def native_value(self) -> float:

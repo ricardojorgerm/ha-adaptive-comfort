@@ -163,8 +163,10 @@ def test_reversal_hands_the_plant_over_once_every_head_is_off():
 def test_plan_on_the_real_model_is_valid_deterministic_and_pure():
     model, ctx, forecaster = winter()
     before = model.to_dict()
-    result = planning.plan(ctx, forecaster)
-    again = planning.plan(ctx, forecaster)
+    # Wall time is hardware-bound; determinism is checked without a deadline.
+    unbounded = planning.PlanningBudget(deadline_s=math.inf)
+    result = planning.plan(ctx, forecaster, budget=unbounded)
+    again = planning.plan(ctx, forecaster, budget=unbounded)
     assert model.to_dict() == before
     assert result.fallback is None and not result.stats.truncated
     assert result.plan_id == again.plan_id

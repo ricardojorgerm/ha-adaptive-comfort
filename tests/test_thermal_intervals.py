@@ -156,6 +156,23 @@ def test_tail_of_shared_run_is_not_this_zones_episode():
     assert any(o.reason == "settling" for o in outcomes)
 
 
+@pytest.mark.parametrize(
+    "interruption",
+    [
+        {"sole_active": False},  # sibling took over
+        {"compression_active": None},  # electrical continuity lost
+        {"plant_quiet": True, "compression_active": False},  # compression restarted
+    ],
+)
+def test_ambiguous_stop_edge_is_not_a_sole_run_tail(interruption):
+    ticks = winter_cycles(1)
+    ticks[5] = replace(ticks[5], **interruption)
+    first_off = closed(run(ZoneIntervalBuilder(), ticks))[0]
+    assert first_off.kind is IntervalKind.UNSUPPORTED
+    assert first_off.reason == "plant_active"
+    assert first_off.run_started_ts is None
+
+
 def test_startup_lag_phase_then_steady():
     ticks = [with_activity(t, ZoneActivity.HEAT) for t in quiet_run(40)]
     outcomes = closed(run(ZoneIntervalBuilder(), ticks))

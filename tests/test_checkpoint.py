@@ -3,18 +3,20 @@
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
+import pytest
+
 from custom_components.adaptive_comfort.coordinator import AdaptiveComfortRuntime
 from custom_components.adaptive_comfort.storage import AdaptiveComfortStore
 from tests.thermal_fixtures import trained_model
 
 
-def runtime(hass, sensor="sensor.indoor"):
+def runtime(hass, sensor="sensor.indoor", **config):
     zone = SimpleNamespace(
         title="Room",
         subentry_type="zone",
         data={"climate_entities": ["climate.head"], "room_areas": [12], "temp_sensor": sensor},
     )
-    entry = SimpleNamespace(entry_id="house", data={}, subentries={"room": zone})
+    entry = SimpleNamespace(entry_id="house", data=config, subentries={"room": zone})
     return AdaptiveComfortRuntime(hass, entry)
 
 
@@ -92,3 +94,73 @@ async def test_mapping_change_invalidates_only_dependent_history(hass):
     assert changed.zones["room"].model.fit_samples(True) == 0
     assert changed.controller_state.zone_since["room"] == 500
     assert changed.settings.zone_offsets == {"room": 0.5}
+
+
+@pytest.mark.parametrize(
+    ("updates", "expected"),
+    [
+        ({}, (21, 5.75, 1)),
+        ({"power_factor": 0.8}, (21, 5.75, 0.8)),
+        ({"contracted_kva": 4.6}, (21, 4.6, 1)),
+        ({"default_target": 23}, (23, 5.75, 1)),
+        ({"grid_power_entity": "sensor.grid2"}, (21, 5.75, 1)),
+    ],
+)
+async def test_reload_overrides_only_reconfigured_settings(hass, updates, expected):
+    live = runtime(hass, default_target=22.5, contracted_kva=3.45, power_factor=1)
+    live.settings.target = 21
+    live.settings.contracted_kva = 5.75
+    # HA replaces entry.data before requesting the old runtime's final save.
+    live.entry.data = {**live.entry.data, **updates}
+    new = AdaptiveComfortRuntime(hass, live.entry)
+    new._restore(live._persist())
+    s = new.settings
+    assert (s.target, s.contracted_kva, s.power_factor) == expected
+    assert s.limit_w == pytest.approx(expected[1] * 1000 * expected[2])
+    s.target = 24
+    again = AdaptiveComfortRuntime(hass, live.entry)
+    again._restore(new._persist())
+    assert again.settings.target == 24
+
+
+async def test_legacy_settings_keep_live_tuning_and_use_configured_power_factor(hass):
+    rt = runtime(hass, power_factor=0.85)
+    rt._restore({"settings": {"target": 20, "contracted_kva": 4.6, "power_factor": 1}})
+    assert (rt.settings.target, rt.settings.contracted_kva, rt.settings.power_factor) == (
+        20,
+        4.6,
+        0.85,
+    )
+
+
+async def test_shutdown_curves_follow_room_and_ambient_inputs(hass):
+    from tests.test_shutdown_fit import collect
+
+    entry = runtime(hass).entry
+    entry.subentries["other"] = SimpleNamespace(
+        title="Other",
+        subentry_type="zone",
+        data={"climate_entities": ["climate.other"], "room_areas": [14]},
+    )
+    live = AdaptiveComfortRuntime(hass, entry)
+    for zone in live.zones.values():
+        zone.model.shutdowns[True] = collect(2)
+    entry.subentries["other"].data["temp_sensor"] = "sensor.replaced"
+    entry.data["grid_power_entity"] = "sensor.new_grid"
+    saved = live._persist()
+    same_room = AdaptiveComfortRuntime(hass, entry)
+    same_room._restore(saved)
+    assert same_room._persist()["shutdowns"] == {"room": saved["shutdowns"]["room"]}
+    # Outdoor temperatures enter every curve, so a new outdoor probe invalidates all.
+    entry.data["outdoor_temp_entity"] = "sensor.new_probe"
+    changed = AdaptiveComfortRuntime(hass, entry)
+    changed._restore(same_room._persist())
+    assert "shutdowns" not in changed._persist()
+
+
+@pytest.mark.parametrize("restore", [0.6, 0.9, None])
+async def test_restore_shedding_preserves_start_and_reinstates_hysteresis(hass, restore):
+    rt = runtime(hass)
+    rt._restore({"settings": {"shed_start_pct": 0.6, "shed_restore_pct": restore}})
+    assert rt.settings.shed_start_pct == 0.6
+    assert rt.settings.shed_restore_pct == pytest.approx(0.59)

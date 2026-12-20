@@ -121,6 +121,11 @@
           }
         }
       },
+      "error": {
+        "missing_heads": "Selecione pelo menos uma unidade interior de AC.",
+        "duplicate_heads": "Selecione cada unidade interior de AC apenas uma vez.",
+        "head_in_use": "Uma das unidades interiores selecionadas já pertence a outra zona. Remova-a primeiro dessa zona."
+      },
       "abort": {
         "reconfigure_successful": "Zona atualizada."
       }

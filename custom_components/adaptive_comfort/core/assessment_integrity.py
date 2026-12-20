@@ -44,20 +44,34 @@ def designated_reading(
     return None
 
 
-def telemetry_values(obs: AssessmentObservation) -> list[float]:
-    sources = obs.topology.compressor_sources
-    return [
-        v
-        for kind in TELEMETRY_KINDS
-        if (v := designated_reading(obs, kind, sources.get(kind))) is not None
-    ]
-
-
 def telemetry_contradicts(compressing: bool, values: list[float]) -> bool:
     """Zero drive while the meter says compressing, or drive while it says quiet."""
     if compressing:
         return any(v <= 0.0 for v in values)
     return any(v > 0.0 for v in values)
+
+
+def telemetry_disagrees(obs: AssessmentObservation, compressing: bool) -> bool | None:
+    """Designated telemetry against the meter; ``None`` when nothing can be checked.
+
+    Frequency is drive itself: zero while compressing or non-zero while quiet
+    contradicts. Current only proves absence: the outdoor unit's electronics,
+    fans and crankcase heater draw current with the compressor stopped, so
+    non-zero current while quiet is not evidence of drive.
+    """
+    sources = obs.topology.compressor_sources
+    hz = designated_reading(
+        obs,
+        CorroborationKind.COMPRESSOR_FREQUENCY,
+        sources.get(CorroborationKind.COMPRESSOR_FREQUENCY),
+    )
+    amps = designated_reading(
+        obs, CorroborationKind.COMPRESSOR_CURRENT, sources.get(CorroborationKind.COMPRESSOR_CURRENT)
+    )
+    checked = [v for v in (hz, amps if compressing else None) if v is not None]
+    if not checked:
+        return None
+    return telemetry_contradicts(compressing, checked)
 
 
 def qualified_residual_w(obs: AssessmentObservation) -> float | None:
@@ -156,14 +170,14 @@ class TelemetryAgreement:
         if compressing != self._state:
             self._state, self._since = compressing, obs.ts
             return
-        values = telemetry_values(obs)
-        if not values or self._since is None:
+        if self._since is None or obs.ts - self._since < self._cfg.telemetry_edge_grace_s:
             return
-        if obs.ts - self._since < self._cfg.telemetry_edge_grace_s:
+        disagrees = telemetry_disagrees(obs, compressing)
+        if disagrees is None:
             return
         counts = self.days.setdefault(obs.local_day, [0, 0])
         counts[0] += 1
-        counts[1] += int(telemetry_contradicts(compressing, values))
+        counts[1] += int(disagrees)
         for day in sorted(self.days)[: -self._cfg.telemetry_days]:
             del self.days[day]
 

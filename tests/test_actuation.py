@@ -26,6 +26,7 @@ from custom_components.adaptive_comfort.core.heads import (
     ACK_TIMEOUT_S,
     DeliveryStatus,
     HeadObservation,
+    HeadTarget,
 )
 from custom_components.adaptive_comfort.core.types import (
     MODE_COOL,
@@ -494,3 +495,17 @@ async def test_coarse_neutral_is_not_a_confirmed_half_degree_hold(hass):
     observe(hass, act)
     await deliver(hass, act, hold("z", MODE_COOL, 0.5))
     assert act.confirmed_since("z", 0.5) is None
+
+
+async def test_frozen_rounding_carry_survives_restart_and_old_stores_default_to_none(hass):
+    act = actuator(hass, {"climate.a": "z"})
+    act.links["climate.a"].frozen = HeadTarget(MODE_COOL, 22.0, 1.0, rounding_k=0.5)
+    saved = act.to_dict()
+    assert saved["rounding"] == {"climate.a": 0.5}
+    again = actuator(hass, {"climate.a": "z"}).restore(saved)
+    assert again.links["climate.a"].frozen.rounding_k == 0.5
+    saved.pop("rounding")
+    assert (
+        actuator(hass, {"climate.a": "z"}).restore(saved).links["climate.a"].frozen.rounding_k
+        == 0.0
+    )

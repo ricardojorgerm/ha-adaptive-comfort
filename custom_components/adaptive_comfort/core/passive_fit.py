@@ -953,6 +953,21 @@ class PassiveFit:
 
     @classmethod
     def from_dict(cls, data: dict) -> PassiveFit:
+        return cls.restore(data)[0]
+
+    @classmethod
+    def restore(cls, data: dict) -> tuple[PassiveFit, bool]:
+        """Return the fit and whether this restore discarded its passive basis."""
+        fit = cls._from_statistics(data)
+        discarded = not fit.samples and fit.quarantine is not None
+        # A saved quarantine is audit history. Evidence learned since the
+        # original failure does not depend on the discarded parameters.
+        if fit.quarantine is None:
+            fit.quarantine = decode(Quarantine.from_dict, data.get("quarantine"))
+        return fit, discarded
+
+    @classmethod
+    def _from_statistics(cls, data: dict) -> PassiveFit:
         """Restore by re-solving stored statistics; anything invalid is quarantined.
 
         Parameters are never read back: they are re-derived from the stored
@@ -1024,8 +1039,6 @@ class PassiveFit:
             fit.reliability = decode(Reliability.from_dict, data.get("reliability")) or (
                 Reliability()
             )
-        if fit.quarantine is None:
-            fit.quarantine = decode(Quarantine.from_dict, data.get("quarantine"))
         fit.settling_check = check or SettlingCheck()
         fit._restore_candidate(data.get("candidate"))
         pending = decode(_Block.from_dict, data.get("pending"))

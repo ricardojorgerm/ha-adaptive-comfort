@@ -146,8 +146,8 @@ ACCOUNTING_ISSUES = frozenset(
     }
 )
 
-# A skewed grid/plug pair can also produce a negative or oversized residual.
-# Unreadable inputs and missing baselines remain independent faults.
+# A single skewed grid/plug pair can also produce a negative or oversized
+# residual. Independent simultaneous faults still cancel phase continuity.
 _STEP_ISSUES = frozenset(
     {EvidenceIssue.ACCOUNTING_STEP, EvidenceIssue.NEGATIVE_RESIDUAL, EvidenceIssue.IMPLAUSIBLE}
 )
@@ -213,7 +213,7 @@ class ElectricalEvidence:
 
     @property
     def thermal_compression(self) -> bool | None:
-        """Phase usable for temperature paths, including a bounded accounting interruption."""
+        """Phase usable for temperature paths, including a bounded meter interruption."""
         return self.compressing if self.qualified or self.phase_held else None
 
 
@@ -283,6 +283,9 @@ class ElectricalTracker:
         self._accounting_until = 0.0
         self._previous: PowerSample | None = None
         self.latest = ElectricalEvidence(ts=0.0)
+        # Cover the recent room fits even with between-tick meter callbacks.
+        # A truncated window can never prove continuous fan-only operation.
+        self._sides: deque[tuple[float, bool | None]] = deque(maxlen=1024)
 
     def observe(self, sample: PowerSample) -> ElectricalEvidence:
         """Qualify one sample and advance the debounce; a repeated timestamp is a no-op."""
@@ -306,23 +309,19 @@ class ElectricalTracker:
         load = None if ACCOUNTING_ISSUES.intersection(issues) else sample.load_w
         if p_ac is not None:
             above = above_compression_floor(p_ac, sample.floor_w) and sample.conditioning
-            # A tentative edge may itself have been the first meter to move.
-            # Require fresh confirmation after skew, retaining the actual run.
-            if (
-                EvidenceIssue.ACCOUNTING_STEP in self.latest.issues
-                and self._above is not self.latest.compressing
-            ):
-                self._above = None
             self._advance(sample.ts, above)
             self._last_qualified_ts = sample.ts
         held = sample.ts - self._side_since
         running = self._run_since is not None
         compressing = True if running else (False if self._armed else None)
+        # A gap cannot confirm a tentative start or stop, even on recovery.
+        if p_ac is None and self._above is not compressing:
+            self._above = None
         # Only an established phase with unchanged heads may continue.
         phase_held = (
             compressing is not None
-            and EvidenceIssue.ACCOUNTING_STEP in issues
-            and _STEP_ISSUES.issuperset(issues)
+            and bool(issues)
+            and (len(issues) == 1 or _STEP_ISSUES.issuperset(issues))
             and previous is not None
             and previous.conditioning == sample.conditioning
             and previous.head_modes == sample.head_modes
@@ -343,7 +342,32 @@ class ElectricalTracker:
                 self._above if p_ac is not None and held >= COMPRESSION_SETTLE_S else None
             ),
         )
+        self._sides.append((sample.ts, self.latest.settled_above))
         return self.latest
+
+    def interval_compression(self, start_ts: float, end_ts: float) -> bool | None:
+        """Did any settled compression occur in this thermal fit?
+
+        A settled above-floor sample inside (start, end] supports a cycling
+        hold. Only uninterrupted, settled below-floor evidence from at or
+        before ``start`` through ``end`` proves fan-only. A gap, an unsettled
+        edge, a held (unqualified) sample or a truncated history is unknown.
+        """
+        if end_ts <= start_ts:
+            return None
+        later = end_ts
+        fan_only = True
+        for ts, above in reversed(self._sides):
+            if ts > end_ts:
+                continue
+            if ts > start_ts and above is True:
+                return True
+            if above is not False or later - ts > MAX_SAMPLE_GAP_S:
+                fan_only = False
+            if ts <= start_ts:
+                return False if fan_only else None
+            later = ts
+        return None
 
     def _advance(self, ts: float, above: bool) -> None:
         if above != self._above:
@@ -358,6 +382,7 @@ class ElectricalTracker:
         """Forget a hidden phase without ending a still-active meter quarantine."""
         self._above, self._run_since, self._run_observed, self._armed = None, None, False, False
         self._last_qualified_ts = None
+        self._sides.clear()
 
     def to_dict(self) -> dict:
         return {
@@ -446,8 +471,10 @@ ENERGY_MERGE_SUM = "sum"
 class EnergyMerge:
     """House Wh from optional consumption counters. Never a 60 s wattmeter.
 
-    ``max``: each head duplicates outdoor energy (this WF-RAC). ``sum``:
-    heads partition real kWh. Non-finite / negative readings are ignored. A
+    ``max``: each head duplicates outdoor energy (this WF-RAC); the copies
+    step at different times, so each counter's lag behind the credited total
+    is kept and only progress beyond it counts. ``sum``: heads partition real
+    kWh. Non-finite / negative readings are ignored. A
     downward step is an unresolved reset until the next reading: back at or
     above the pre-drop total it was a glitch (count from the old total);
     continuing from the low value confirms a new origin (count from there).
@@ -457,6 +484,7 @@ class EnergyMerge:
         self.mode = mode if mode in (ENERGY_MERGE_MAX, ENERGY_MERGE_SUM) else ENERGY_MERGE_MAX
         self.last_wh: dict[str, float] = {}
         self.pending_reset_wh: dict[str, float] = {}
+        self.lag_wh: dict[str, float] = {}  # max mode: Wh credited not yet seen here
         self.house_wh: float = 0.0
 
     @property
@@ -479,17 +507,25 @@ class EnergyMerge:
 
     def update(self, readings_wh: Mapping[str, float | None]) -> float:
         """Integrate one sample. Returns Wh added this call (0 if none)."""
-        deltas = [
-            delta
+        known = set(self.last_wh)
+        deltas = {
+            eid: delta
             for eid, raw in readings_wh.items()
             if raw is not None
             and math.isfinite(raw)
             and raw >= 0.0
             and (delta := self._advance(eid, raw)) is not None
-        ]
+        }
         if not deltas:
             return 0.0
-        delta = max(deltas) if self.mode == ENERGY_MERGE_MAX else sum(deltas)
+        if self.mode == ENERGY_MERGE_SUM:
+            delta = math.fsum(deltas.values())
+        else:
+            delta = max(0.0, *(d - self.lag_wh.get(eid, 0.0) for eid, d in deltas.items()))
+            # A counter that first appears now is aligned with the credited total.
+            for eid in known:
+                lag = self.lag_wh.get(eid, 0.0) + delta - deltas.get(eid, 0.0)
+                self.lag_wh[eid] = max(0.0, lag)
         self.house_wh += delta
         return delta
 
@@ -498,6 +534,7 @@ class EnergyMerge:
             "mode": self.mode,
             "last_wh": dict(self.last_wh),
             "pending_reset_wh": dict(self.pending_reset_wh),
+            "lag_wh": dict(self.lag_wh),
             "house_wh": self.house_wh,
         }
 
@@ -505,7 +542,8 @@ class EnergyMerge:
     def from_dict(cls, data: Mapping, *, mode: str | None = None) -> EnergyMerge:
         merge = cls(mode=str(mode or data.get("mode") or ENERGY_MERGE_MAX))
         merge.house_wh = finite_float(data.get("house_wh")) or 0.0
-        for attr in ("last_wh", "pending_reset_wh"):
+        # A store without lags (older release) restores every counter aligned.
+        for attr in ("last_wh", "pending_reset_wh", "lag_wh"):
             raw = data.get(attr)
             if not isinstance(raw, Mapping):
                 continue

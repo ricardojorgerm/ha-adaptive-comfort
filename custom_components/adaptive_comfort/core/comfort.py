@@ -243,14 +243,26 @@ def indoor_deviation(
     rooms carry their own (smaller) weight and use the mean band center,
     giving a fresh install extra indoor evidence (e.g. a bathroom sensor).
     """
+    return _indoor_deviation(_mode_rooms(zones, bands, None, 0.0), bands, aux_indoor)
+
+
+def _indoor_deviation(
+    rooms: list[_ModeRoom],
+    bands: dict[str, tuple[float, float]],
+    aux_indoor: tuple[tuple[float, float], ...],
+) -> float | None:
     total = 0.0
     weight_sum = 0.0
-    for zone in zones:
-        if zone.temp is None or zone.zone_id not in bands:
+    for room in rooms:
+        zone = room.zone
+        if zone.temp is None:
             continue
-        lo, hi = bands[zone.zone_id]
+        lo, hi = room.band
+        deviation = zone.temp - (lo + hi) / 2.0
+        if (deviation < 0 and not room.cold) or (deviation > 0 and not room.warm):
+            continue
         w = float(zone.n_rooms)
-        total += w * (zone.temp - (lo + hi) / 2.0)
+        total += w * deviation
         weight_sum += w
     if bands and aux_indoor:
         centers = [(lo + hi) / 2.0 for lo, hi in bands.values()]
@@ -259,7 +271,9 @@ def indoor_deviation(
             total += w * (temp - mean_center)
             weight_sum += w
     if weight_sum == 0.0:
-        return None
+        # A known overshoot alone is neutral. Only genuinely missing indoor
+        # readings should hand the election to outdoor temperature alone.
+        return 0.0 if any(room.zone.temp is not None for room in rooms) else None
     return total / weight_sum
 
 
@@ -507,6 +521,45 @@ def excursion_manufactured(
     return last > 0.0 and now_ts - last < MANUFACTURED_SKIP_S
 
 
+@dataclass(frozen=True, slots=True)
+class _ModeRoom:
+    """One room's eligible sides, shared by every election path."""
+
+    zone: ZoneSnapshot
+    band: tuple[float, float]
+    warm: bool
+    cold: bool
+
+    def outside(self, direction: str) -> float:
+        temp = self.zone.temp
+        if temp is None:
+            return -math.inf
+        lo, hi = self.band
+        if direction == MODE_COOL and self.warm:
+            return temp - hi
+        if direction == MODE_HEAT and self.cold:
+            return lo - temp
+        return -math.inf
+
+
+def _mode_rooms(
+    zones: list[ZoneSnapshot],
+    bands: dict[str, tuple[float, float]],
+    state: ControllerState | None,
+    now: float,
+) -> list[_ModeRoom]:
+    return [
+        _ModeRoom(
+            zone,
+            bands[zone.zone_id],
+            warm=not excursion_manufactured(zone, cold=False, state=state, now_ts=now),
+            cold=not excursion_manufactured(zone, cold=True, state=state, now_ts=now),
+        )
+        for zone in zones
+        if zone.zone_id in bands
+    ]
+
+
 def demand_integrals(
     zones: list[ZoneSnapshot],
     bands: dict[str, tuple[float, float]],
@@ -521,15 +574,20 @@ def demand_integrals(
     shared interval integrator. Conditioning zones are included: free-float
     is already "if this zone gets no AC". Manufactured sides are skipped.
     """
+    return _integrals(_mode_rooms(zones, bands, state, now_ts), horizon_h, settings)
+
+
+def _integrals(
+    rooms: list[_ModeRoom], horizon_h: float, settings: Settings | None
+) -> tuple[float, float]:
     warm = 0.0
     cold = 0.0
-    for zone in zones:
-        if zone.zone_id not in bands:
-            continue
+    for room in rooms:
+        zone = room.zone
         trajectory = _mode_trajectory(zone, horizon_h)
         if not trajectory:
             continue
-        lo, hi = bands[zone.zone_id]
+        lo, hi = room.band
         occ = (
             effective_zone_occupied(settings, zone.occupied)
             if settings is not None
@@ -538,34 +596,11 @@ def demand_integrals(
         weight = UNOCCUPIED_WEIGHT if occ is False else 1.0
         weight *= zone.n_rooms  # a mirrored zone is N rooms' worth of demand
         excursion = band_excursion(trajectory, lo, hi, horizon_h)
-        if not excursion_manufactured(zone, cold=False, state=state, now_ts=now_ts):
+        if room.warm:
             warm += weight * excursion.warm_kh
-        if not excursion_manufactured(zone, cold=True, state=state, now_ts=now_ts):
+        if room.cold:
             cold += weight * excursion.cold_kh
     return warm, cold
-
-
-def _outside_k(zone: ZoneSnapshot, lo: float, hi: float, direction: str) -> float:
-    """Present excursion on the side ``direction`` corrects (K; ≤ 0 inside)."""
-    if zone.temp is None:
-        return -math.inf
-    return zone.temp - hi if direction == MODE_COOL else lo - zone.temp
-
-
-def _needs_direction(
-    zone: ZoneSnapshot,
-    band: tuple[float, float],
-    direction: str,
-    settings: Settings,
-    state: ControllerState,
-    now_ts: float,
-) -> bool:
-    """Effectively occupied, outside on ``direction``'s side, and not ours."""
-    if zone.temp is None or effective_zone_occupied(settings, zone.occupied) is False:
-        return False
-    if _outside_k(zone, *band, direction) <= 0.0:
-        return False
-    return not excursion_manufactured(zone, cold=direction == MODE_HEAT, state=state, now_ts=now_ts)
 
 
 def _predicted_recovery(zone: ZoneSnapshot, band: tuple[float, float], direction: str) -> bool:
@@ -590,8 +625,7 @@ def clear_override(state: ControllerState) -> None:
 
 
 def _emergency_override(
-    zones: list[ZoneSnapshot],
-    bands: dict[str, tuple[float, float]],
+    rooms: list[_ModeRoom],
     state: ControllerState,
     settings: Settings,
     now_ts: float,
@@ -606,75 +640,91 @@ def _emergency_override(
     escape). An active override (``mode_source == "override"``) lasts until
     the trigger room is back inside its band; it never latches a dwell.
     """
-    rooms = {z.zone_id: z for z in zones if z.zone_id in bands and z.temp is not None}
-    trigger = rooms.get(state.override_zone or "")
+    trigger = next((r for r in rooms if r.zone.zone_id == state.override_zone), None)
     if state.mode_source == "override" and state.override_mode == state.mode:
-        if trigger is not None and _outside_k(trigger, *bands[trigger.zone_id], state.mode) > 0.0:
+        if trigger is not None and trigger.outside(state.mode) > 0.0:
             return state.mode
         clear_override(state)
         return None
 
-    direction = {MODE_COOL: MODE_HEAT, MODE_HEAT: MODE_COOL}.get(state.mode)
+    # An idle Auto house may still be inside a direction's dwell: keep the
+    # same sustained emergency escape a normal reversal would wait for.
+    current = state.mode if state.mode != MODE_OFF else _dwell_direction(state, now_ts)
+    direction = {MODE_COOL: MODE_HEAT, MODE_HEAT: MODE_COOL}.get(current)
+    occupied = [r for r in rooms if effective_zone_occupied(settings, r.zone.occupied) is not False]
     candidates = [
-        z
-        for z in rooms.values()
+        r
+        for r in occupied
         if direction is not None
-        and _needs_direction(z, bands[z.zone_id], direction, settings, state, now_ts)
-        and _outside_k(z, *bands[z.zone_id], direction) > OVERRIDE_DELTA_K
-        and not _predicted_recovery(z, bands[z.zone_id], direction)
+        and r.outside(direction) > OVERRIDE_DELTA_K
+        and not _predicted_recovery(r.zone, r.band, direction)
     ]
     if not candidates:
         clear_override(state)
         return None
-    kept = trigger in candidates and state.override_mode == direction
-    if not kept:
-        trigger = max(candidates, key=lambda z: _outside_k(z, *bands[z.zone_id], direction))
-        state.override_zone = trigger.zone_id
+    if trigger not in candidates or state.override_mode != direction:
+        trigger = max(candidates, key=lambda r: r.outside(direction))
+        state.override_zone = trigger.zone.zone_id
         state.override_mode = direction
         state.override_since = now_ts
     if now_ts - state.override_since < OVERRIDE_SUSTAIN_S:
         return None
     elo, ehi = house_envelope(settings)
-    severe = trigger.temp > ehi if direction == MODE_COOL else trigger.temp < elo
-    if not severe and any(
-        _needs_direction(z, bands[z.zone_id], state.mode, settings, state, now_ts)
-        for z in rooms.values()
-        if z is not trigger
-    ):
+    temp = trigger.zone.temp
+    severe = temp > ehi if direction == MODE_COOL else temp < elo
+    if not severe and any(r.outside(current) > 0.0 for r in occupied if r is not trigger):
         return None  # vetoed; the trigger keeps its elapsed time
     return direction
 
 
-def _max_present_excess(
-    zones: list[ZoneSnapshot],
-    bands: dict[str, tuple[float, float]],
-    *,
-    cool: bool,
-    state: ControllerState | None = None,
-    now_ts: float = 0.0,
-) -> float | None:
-    """Largest current out-of-band excursion (K) on the cool or heat side.
+def _auto_run(state: ControllerState) -> tuple[str | None, float]:
+    """Direction of the current automatic run and when Auto entered it.
 
-    Manufactured sides are skipped (a cooled room is not a heat need).
+    Survives intermediate idle (``mode`` off) decisions. Explicit directions,
+    hub Off and overrides end the run. A checkpoint that predates the record
+    falls back to the live automatic mode and its ``mode_since``.
     """
-    best: float | None = None
-    for zone in zones:
-        if zone.temp is None or zone.zone_id not in bands:
-            continue
-        if excursion_manufactured(zone, cold=not cool, state=state, now_ts=now_ts):
-            continue
-        lo, hi = bands[zone.zone_id]
-        excess = zone.temp - hi if cool else lo - zone.temp
-        if best is None or excess > best:
-            best = excess
-    return best
+    if state.mode_source not in _DWELL_SOURCES:
+        return None, 0.0
+    if state.mode in (MODE_COOL, MODE_HEAT) and state.mode != state.last_auto_mode:
+        return state.mode, state.mode_since
+    return state.last_auto_mode, state.last_auto_since
 
 
-def _elect(state: ControllerState, mode: str, now: float, source: str) -> None:
+def _dwell_direction(state: ControllerState, now: float) -> str | None:
+    """The automatic direction still inside ``MODE_DWELL_S``, idle or not."""
+    mode, since = _auto_run(state)
+    return mode if mode is not None and now - since < MODE_DWELL_S else None
+
+
+def _elect(
+    state: ControllerState, mode: str, now: float, source: str, warm: float = 0.0, cold: float = 0.0
+) -> ModeDecision:
+    """Commit an Auto election; only automatic reversals wait for the dwell.
+
+    The dwell runs from when Auto entered a direction and holds through idle
+    decisions, so cool → off → heat cannot shortcut it. Overrides bypass it
+    and end the automatic run.
+    """
+    if source in _DWELL_SOURCES:
+        run_mode, run_since = _auto_run(state)
+        protected = run_mode if run_mode is not None and now - run_since < MODE_DWELL_S else None
+        state.last_auto_mode, state.last_auto_since = run_mode, run_since
+        if protected is not None and mode not in (MODE_OFF, protected):
+            return ModeDecision(state.mode, "dwell", warm, cold)
+        if mode != MODE_OFF:
+            # Resuming the same direction inside its dwell, or simply
+            # continuing it, keeps the entry time; anything else is a new run.
+            resumed = mode == run_mode and (protected is not None or state.mode == mode)
+            state.last_auto_mode = mode
+            state.last_auto_since = run_since if resumed else now
+    else:
+        state.last_auto_mode, state.last_auto_since = None, 0.0
     if mode != state.mode:
         state.mode = mode
         state.mode_since = now
     state.mode_source = source
+    return ModeDecision(mode, source, warm, cold)
 
 
 def dominant_mode(
@@ -693,40 +743,37 @@ def dominant_mode(
     now = snap.now_ts
     zones = [z for z in snap.zones if z.enabled]
 
-    override = _emergency_override(zones, bands, state, snap.settings, now)
+    rooms = _mode_rooms(zones, bands, state, now)
+    override = _emergency_override(rooms, state, snap.settings, now)
     if override is not None:
-        _elect(state, override, now, "override")
-        return ModeDecision(override, "override")
+        return _elect(state, override, now, "override")
 
     # Model integrals need at least one trusted free-float. Flat temperature
     # persistence alone must not drive cool/heat — in winter a sunlit room
     # 0.4 K over the band would otherwise cross MODE_DEADBAND_KH and the
     # seasonal guard cannot demote (max_hot_k > 0 by construction).
-    if not any(forecast_trusted(z) for z in zones):
-        dev = indoor_deviation(zones, bands, snap.aux_indoor)
+    if not any(forecast_trusted(r.zone) for r in rooms):
+        dev = _indoor_deviation(rooms, bands, snap.aux_indoor)
         mode = fallback_mode(snap.t_rm, state.mode, dev, snap.settings.band_k)
-        _elect(state, mode, now, "fallback")
-        return ModeDecision(mode, "fallback")
+        return _elect(state, mode, now, "fallback")
 
-    warm, cold = demand_integrals(zones, bands, settings=snap.settings, state=state, now_ts=now)
+    warm, cold = _integrals(rooms, MODE_HORIZON_H, snap.settings)
     season_heat = snap.t_rm is not None and snap.t_rm < FALLBACK_HEAT_BELOW_C
     season_cool = snap.t_rm is not None and snap.t_rm > FALLBACK_COOL_ABOVE_C
     # Per-zone present excursion (not house-mean): a single hot room must not
     # be silenced by cooler siblings in the seasonal guard.
-    max_hot_k = _max_present_excess(zones, bands, cool=True, state=state, now_ts=now)
-    max_cold_k = _max_present_excess(zones, bands, cool=False, state=state, now_ts=now)
 
     seasonally_demoted = False
     if warm - cold > MODE_DEADBAND_KH:
         desired = MODE_COOL
         # Winter: ignore forecast-only cool when no zone is above the band now.
-        if season_heat and (max_hot_k is None or max_hot_k <= 0.0):
+        if season_heat and not any(r.outside(MODE_COOL) > 0 for r in rooms):
             desired = MODE_OFF
             seasonally_demoted = True
     elif cold - warm > MODE_DEADBAND_KH:
         desired = MODE_HEAT
         # Summer: ignore forecast-only heat when no zone is below the band now.
-        if season_cool and (max_cold_k is None or max_cold_k <= 0.0):
+        if season_cool and not any(r.outside(MODE_HEAT) > 0 for r in rooms):
             desired = MODE_OFF
             seasonally_demoted = True
     else:
@@ -741,14 +788,4 @@ def dominant_mode(
         elif state.mode == MODE_HEAT and cold - warm > MODE_EXIT_KH:
             desired = MODE_HEAT
 
-    # Switching between heat and cool honours the dwell of an automatic
-    # election; dropping to off is allowed when exit hysteresis agrees.
-    if (
-        desired not in (state.mode, MODE_OFF)
-        and state.mode != MODE_OFF
-        and state.mode_source in _DWELL_SOURCES
-        and now - state.mode_since < MODE_DWELL_S
-    ):
-        return ModeDecision(state.mode, "dwell", warm, cold)
-    _elect(state, desired, now, "model")
-    return ModeDecision(state.mode, "model", warm, cold)
+    return _elect(state, desired, now, "model", warm, cold)

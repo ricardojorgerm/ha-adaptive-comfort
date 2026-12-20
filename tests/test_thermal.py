@@ -1,6 +1,7 @@
 """Thermal rate contracts, qualified learning and the plan's divergence replay."""
 
 import math
+from dataclasses import replace
 from functools import cache
 
 import pytest
@@ -23,16 +24,22 @@ from custom_components.adaptive_comfort.core.thermal_intervals import (
 from custom_components.adaptive_comfort.core.types import ZoneSnapshot
 from tests.thermal_fixtures import (
     TS0,
+    Moisture,
+    Run,
     Truth,
+    feed,
     plan_house,
     plan_outdoor,
     trained_model,
+    zone_ticks,
 )
+
+LEARNED_TRUTH = Truth(harmonics=(0.2, -0.3, 0.1, 0.1))
 
 
 @cache
 def _learned() -> ThermalModel:
-    return trained_model(Truth(harmonics=(0.2, -0.3, 0.1, 0.1)))
+    return trained_model(LEARNED_TRUTH)
 
 
 def test_cold_start_uses_priors():
@@ -127,6 +134,57 @@ def test_corrupt_regime_quarantines_dependent_summaries_and_keeps_other_regime()
     assert restored.q_transient == 0.0
 
 
+def _heating_run():
+    return zone_ticks(
+        LEARNED_TRUTH,
+        start_ts=TS0 + 144 * 3600,
+        hours=3,
+        runs=(Run(144, 144.5, "heat", 2, 300),),
+        moisture=Moisture(),
+    )
+
+
+def test_unused_quarantine_does_not_discard_new_evidence_on_every_restart():
+    raw = _learned().to_dict()
+    raw["fit_closed"]["committed"] = None
+    model = ThermalModel.from_dict(raw, 27.0)
+    assert model.fits[False].stage == "quarantined"
+    feed(model, _heating_run())
+    assert model.moisture.samples > 0
+    assert model.delivery.ledgers["heat"].settled.episodes == 1
+    restored = ThermalModel.from_dict(model.to_dict(), 27.0)
+    assert restored.fits[False].quarantine == model.fits[False].quarantine
+    assert restored.moisture == model.moisture
+    assert restored.delivery.to_dict() == model.delivery.to_dict()
+    assert restored.q_transient == model.q_transient
+
+
+def test_stop_debounce_preserves_the_sole_run_until_settled():
+    from custom_components.adaptive_comfort.core.power import ElectricalTracker
+    from tests.test_electrical_evidence import BASE, sample
+
+    def debounced():
+        tracker = ElectricalTracker()
+        for item in _heating_run():
+            active = item.activity.reported_active
+            evidence = tracker.observe(sample(item.ts, BASE + item.p_ac_w, conditioning=active))
+            yield replace(
+                item,
+                compression_active=evidence.thermal_compression,
+                plant_quiet=not active and evidence.thermal_compression is False,
+                p_ac_w=evidence.p_ac_w,
+            )
+
+    model = ThermalModel.from_dict(_learned().to_dict(), 27.0)
+    observations = feed(model, debounced())
+    ledger = model.delivery.ledgers["heat"]
+    assert ledger.settled.episodes == 1 and ledger.censored == 0
+    first_tail = next(o.outcome for o in observations if o.outcome.kind is IntervalKind.TAIL)
+    assert first_tail.interval.start_ts == TS0 + 144.5 * 3600
+    assert first_tail.run_started_ts == TS0 + 144 * 3600
+    assert first_tail.energy_wh == 0
+
+
 def test_transient_overlay_does_not_change_fit_and_decays():
     model = ThermalModel.from_dict(_learned().to_dict(), 27.0)
     theta = model.fits[True].theta
@@ -216,7 +274,7 @@ def test_cold_bias_with_jitter_noise_and_gaps_preserves_normalized_dynamics(volu
 def test_only_confirmed_raw_readings_update_moisture_and_transient():
     from custom_components.adaptive_comfort.core.tail_decay import Residual
     from custom_components.adaptive_comfort.core.thermal_intervals import SettlingSample
-    from tests.thermal_fixtures import Moisture, passive_intervals
+    from tests.thermal_fixtures import passive_intervals
 
     model = ThermalModel.from_dict(_learned().to_dict(), 27.0)
     fit = model.fits[True]

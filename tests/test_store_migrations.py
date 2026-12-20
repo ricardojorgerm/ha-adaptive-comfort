@@ -19,6 +19,8 @@ last one writing that store layout:
 * ``da07833`` passive fits before the settling-sample bias check.
 * ``46eb4cb`` corrected and settled intervals in the same passive statistics.
 * ``8660015`` individual shutdown checks before retaining whole trajectories.
+* ``dcc8d1e`` overlapping scorer calibration (schema 2), before configured-settings
+  baselines, duplicate-counter lag and the Auto dwell record.
 """
 
 import json
@@ -106,6 +108,7 @@ def test_every_released_generation_has_a_fixture():
             "da07833",
             "46eb4cb",
             "8660015",
+            "dcc8d1e",
         ]
     )
 
@@ -194,11 +197,41 @@ DRAW_SETTINGS = (
 )
 
 
+def as_dcc8d1e(saved: dict) -> dict:
+    """What dcc8d1e writes back after reading a newer store.
+
+    It ignores ``configured_settings``, ``energy.lag_wh`` and the Auto dwell
+    record, and rewrites an empty scorer under its own schema 2 (a non-empty
+    schema 3 scorer is discarded there: forecast skill relearns on downgrade).
+    """
+    saved.pop("configured_settings", None)
+    saved["actuation"].pop("rounding", None)
+    saved["energy"].pop("lag_wh", None)
+    for key in ("last_auto_mode", "last_auto_since"):
+        saved["controller"].pop(key, None)
+    scorer = saved["predictor_scorer"]
+    if not scorer["endpoints"]:
+        scorer["schema"] = 2
+    return saved
+
+
 def drop_draw_settings(saved: dict) -> dict:
     """What 6d1a606 and earlier write back: they ignore unknown settings."""
     for key in DRAW_SETTINGS:
         saved["settings"].pop(key, None)
-    return saved
+    return as_dcc8d1e(saved)
+
+
+async def test_dcc8d1e_store_upgrades_round_trips_and_downgrades(hass):
+    original = released("dcc8d1e")
+    rt = restored(hass, original)
+    assert_user_state(rt)
+    saved = json.loads(json.dumps(rt._persist(), allow_nan=False))
+    assert saved["predictor_scorer"]["schema"] == 3
+    assert "lag_wh" in saved["energy"]
+    assert "configured_settings" in saved
+    assert restored(hass, saved)._persist() == saved
+    assert as_dcc8d1e(saved) == original
 
 
 def populated(hass):

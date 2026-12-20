@@ -36,7 +36,6 @@ _RANGES = {
     "min_on_min": (5, 60),
     "min_off_min": (3, 60),
     "contracted_kva": (1.15, 41.4),
-    "power_factor": (0.01, 1),
     "shed_start_pct": (0.5, 1),
     "shed_restore_pct": (0.3, 0.95),
     "adaptive_blend": (0, 1),
@@ -68,8 +67,14 @@ def settings_dict(settings: Settings) -> dict:
     return {f.name: getattr(settings, f.name) for f in fields(settings) if f.name != "multisplit"}
 
 
-def restore_settings(settings: Settings, data: Any) -> None:
+def shed_restore_limit(settings: Settings) -> float:
+    """Keep one percentage point of hysteresis below the owner's start threshold."""
+    return min(_RANGES["shed_restore_pct"][1], round(settings.shed_start_pct - 0.01, 10))
+
+
+def restore_settings(settings: Settings, data: Any, configured_settings: Any = None) -> None:
     values = mapping(data)
+    configured = mapping(configured_settings)
     # Only the former highest limit already allowed every capability. Never
     # broaden partial approvals or infer consent from a missing/corrupt field.
     previous = values.get("predictive_control")
@@ -79,7 +84,11 @@ def restore_settings(settings: Settings, data: Any) -> None:
         else PredictiveMode.SHADOW
     )
     for name, old in settings_dict(settings).items():
-        if name not in values:
+        # Power factor only exists in the entry. Target and kVA also have
+        # live controls. Preserve those edits on unchanged or legacy entries.
+        if name == "power_factor" or name not in values:
+            continue
+        if name in ("target", "contracted_kva") and configured.get(name, old) != old:
             continue
         value = values[name]
         if name in _RANGES:
@@ -102,6 +111,7 @@ def restore_settings(settings: Settings, data: Any) -> None:
             setattr(
                 settings, name, {k: v for k, v in mapping(value).items() if isinstance(v, bool)}
             )
+    settings.shed_restore_pct = min(settings.shed_restore_pct, shed_restore_limit(settings))
 
 
 def _tree_finite(value: Any) -> bool:
@@ -204,13 +214,16 @@ def compatible(data: dict, current: dict[str, str]) -> dict:
     clean = dict(data)
     clean.pop("daily", None)
     clean.pop("exchange", None)
-    zones = dict(mapping(data.get("zones")))
-    for key in changed:
-        zones.pop(key, None)
-    clean.pop("shutdowns", None)
-    clean["zones"] = zones
+    for section_name in ("zones", "shutdowns"):
+        if section_name in data:
+            clean[section_name] = {
+                key: value
+                for key, value in mapping(data[section_name]).items()
+                if key not in changed
+            }
     if "ambient" in changed:
-        for key in ("outdoor_diurnal", "t_rm", "ambient"):
+        # Every shutdown curve contains outdoor regressors, but no meter readings.
+        for key in ("outdoor_diurnal", "t_rm", "ambient", "shutdowns"):
             clean.pop(key, None)
     if "meter" in changed:
         for key in ("baseline", "draws", "energy", "starts", "electrical"):

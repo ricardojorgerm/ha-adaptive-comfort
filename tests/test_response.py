@@ -309,3 +309,18 @@ def test_learned_settle_waits_for_evidence_then_follows_the_slow_coil():
     slow.mean[coil], slow.precision[coil], slow.episodes = math.log(900.0), 100.0, 5
     book.set_timing("room", Direction.COOL, slow)
     assert book.settle_s("room") == SETTLE_MAX_S  # the slower direction, capped
+
+
+def test_deep_cooling_reports_only_file_into_the_last_cooling_bin():
+    book = DeliveryBook()
+    for direction in Direction:
+        book.update_rate("z", direction, 3.5, math.log(1.0), 20)
+        book.record_duty("z", direction, 3.5, True, 0.1, True, 1000)
+    assert set(book.rates) == set(book.duty) == {"z|cool|3.0", "z|heat|3.5"}
+    assert 3.5 not in book.response("z", Direction.COOL).rates_k_h
+    assert book.response("z", Direction.COOL).rate(3.5) == book.rate("z", Direction.COOL, 3).mean
+    raw = book.to_dict()
+    for table in ("rates", "duty"):
+        raw[table]["z|cool|3.5"] = raw[table]["z|heat|3.5"]
+    restored = DeliveryBook.from_dict(raw, ["z"])
+    assert set(restored.rates) == set(restored.duty) == set(book.rates)

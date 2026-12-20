@@ -106,6 +106,21 @@ def in_flight(
     return any(h.available and h.selected_mode != mode for h in heads)
 
 
+def unresolved_lost(
+    state: ControllerState, zid: str, heads: Iterable[HeadObservation], direction: str
+) -> set[str]:
+    """Lost heads a command of ours may have turned against ``direction``.
+
+    Whatever we last sent the zone may have landed before the loss, so a
+    remembered compatible selection is no evidence once we asked for
+    something incompatible. The command's age never clears it.
+    """
+    mode = state.zone_last_cmd_mode.get(zid)
+    if mode is None or mode in (MODE_OFF, MODE_FAN, direction):
+        return set()
+    return {h.entity_id for h in heads if not h.available}
+
+
 def stop_guard(state: ControllerState, zid: str, limits: GuardLimits, now: float) -> GuardResult:
     """Legality of stopping this zone; re-asserting off is not a transition."""
     if not state.zone_on.get(zid, False):
@@ -125,12 +140,13 @@ class Reconciliation:
     heads_by_zone: Mapping[str, tuple[HeadObservation, ...]] = field(default_factory=dict)
     stoppable: Mapping[str, GuardResult] = field(default_factory=dict)
     in_flight: frozenset[str] = frozenset()  # head entity ids awaiting observation
+    now: float | None = None  # judges lost heads' carried selections
 
     def start_gate(self, zid: str) -> Interlock:
         """May ``zid`` start in the elected direction now?"""
         others = [h for z, hs in self.heads_by_zone.items() if z != zid for h in hs]
         return direction_interlock(
-            self.direction, self.direction, others, self.stoppable, self.in_flight
+            self.direction, self.direction, others, self.stoppable, self.in_flight, now=self.now
         )
 
 
@@ -174,7 +190,12 @@ def reconcile(
     def heads_of(ids: Iterable[str]) -> set[str]:
         return {h.entity_id for zid in ids for h in heads_by_zone[zid]}
 
-    house = direction_interlock(direction, direction, all_heads, stoppable, heads_of(pending))
+    # Waited for, never carried: dispatched changes and lost heads we may
+    # have turned against the direction.
+    awaited = heads_of(pending).union(
+        *(unresolved_lost(state, zid, heads_by_zone[zid], direction) for zid in heads_by_zone)
+    )
+    house = direction_interlock(direction, direction, all_heads, stoppable, awaited, now=now)
     incompatible = [zid for zid in conflicts if zid in controllable and zid not in pending]
     switch = {
         zid
@@ -185,7 +206,7 @@ def reconcile(
         # One fresh compatible selection is enough only when nothing else
         # still opposes; otherwise every incompatible zone stops first.
         rest = [h for zid, hs in heads_by_zone.items() if zid not in switch for h in hs]
-        if not direction_interlock(direction, direction, rest, stoppable, heads_of(pending)).clear:
+        if not direction_interlock(direction, direction, rest, stoppable, awaited, now=now).clear:
             switch = set()
     stop = {zid for zid in incompatible if zid not in switch and stop_guards[zid].allowed}
     hold: dict[str, GuardResult | None] = {
@@ -210,7 +231,8 @@ def reconcile(
         hold=hold,
         heads_by_zone=heads_by_zone,
         stoppable=stoppable,
-        in_flight=frozenset(heads_of(pending | switch | stop)),
+        in_flight=frozenset(awaited | heads_of(switch | stop)),
+        now=now,
     )
 
 

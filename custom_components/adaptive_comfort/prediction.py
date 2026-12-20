@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 from homeassistant.util import dt as dt_util
 
 from .core import model, planning, predictor, source
+from .core.drift import TempSource
 from .core.response import (
     SETTLE_MIN_EPISODES,
     TIMING_FIELDS,
@@ -54,6 +55,14 @@ def clock_shifts(ts: float, hours: int) -> tuple[tuple[float, float], ...]:
     return tuple(changes)
 
 
+def _current_temperature(zone: ZoneRuntime, now: float) -> bool:
+    # Admission already applies this sensor's learned age limit. Also enforce
+    # the absolute bound when reusing an admitted value between reports.
+    stamp = zone.temp_observed_ts
+    policy = source.POLICY_HEAD if zone.temp_source == TempSource.HEADS else source.POLICY_ROOM
+    return zone.temp is not None and stamp is not None and 0 <= now - stamp <= policy.max_stale_s
+
+
 def observed_action(zone: ZoneRuntime, now: float) -> predictor.Action | None:
     activity = zone_activity(zone.heads, at_ts=now, max_age_s=source.POLICY_HEAD.max_stale_s)
     if len({h.selected_mode for h in zone.heads}) != 1:
@@ -65,13 +74,16 @@ def observed_action(zone: ZoneRuntime, now: float) -> predictor.Action | None:
     if not activity.direction:
         return None
     # A mirrored zone has one identifiable response only at a common depth.
+    direction = Direction(activity.direction)
     depths = {
-        depth_bin(h.achieved_depth_k) if h.achieved_depth_k is not None else None
+        depth_bin(h.achieved_depth_k, direction)
+        if h.achieved_depth_k is not None and math.isfinite(h.achieved_depth_k)
+        else None
         for h in zone.heads
     }
     if len(depths) != 1 or None in depths:
         return None
-    return predictor.Action(ZoneMode.CONDITION, Direction(activity.direction), depths.pop())
+    return predictor.Action(ZoneMode.CONDITION, direction, depths.pop())
 
 
 def _limits(
@@ -102,7 +114,7 @@ class Prediction:
     snapshot: model.ModelSnapshot
     inputs: model.FutureInputs
     stopped: model.Trajectory
-    continued: model.Trajectory
+    continued: model.Trajectory | None  # no factual continuation without verified actions
     reasons: tuple[str, ...]
 
 
@@ -119,11 +131,13 @@ def infer(
         snapshot, inputs, model.ActionPlan.all_off(), model.planning_grid(), uncertainty=False
     )
     continued = stopped
-    if any(z.mode != ZoneMode.OFF for z in obs.zones):
+    if obs.unverified_zones:
+        continued = None
+    elif any(z.mode != ZoneMode.OFF for z in obs.zones):
         continued = model.forecast(
             snapshot, inputs, snapshot.current_plan(), model.planning_grid(7200), uncertainty=False
         )
-    if not (stopped.valid and continued.valid):
+    if not stopped.valid or (continued is not None and not continued.valid):
         return update, None
     reasons = list(update.reasons)
     if any(not item.accepted for item in update.innovations):
@@ -139,7 +153,6 @@ class PredictionRuntime:
         self.scorer = predictor.PredictorScorer(day_of=local_day)
         self.latest: Prediction | None = None
         self.observed: dict[str, predictor.Observation] = {}
-        self.last_reports: dict[str, float] = {}
         self.status: dict = {}
         if rt.zones:
             try:
@@ -160,11 +173,10 @@ class PredictionRuntime:
         plant = rt.electrical_at(now).thermal_compression
         self.observed = {}
         for zid, zone in rt.zones.items():
-            stamp = zone.temp_observed_ts
-            new = stamp is not None and stamp > self.last_reports.get(zid, 0)
-            if new:
-                self.last_reports[zid] = stamp
-            temp = zone.temp if new and zone.temp_trusted else None
+            # A change-only sensor still describes the room while its report
+            # stands. Score the value at this tick, without advancing its
+            # report clock or presenting it to the filter a second time.
+            temp = zone.temp if zone.temp_trusted and _current_temperature(zone, now) else None
             self.observed[zid] = predictor.Observation(temp, observed_action(zone, now), plant)
         self.scorer.observe(now, self.observed)
 
@@ -176,22 +188,28 @@ class PredictionRuntime:
             return None
         actions = {zid: o.action for zid, o in self.observed.items()}
         directions = {a.direction for a in actions.values() if a and a.direction}
-        if None in actions.values() or len(directions) > 1:
-            self.status = {"reason": "unverified_heads"}
-            return None
-        direction = next(iter(directions), None)
-        active = sum(a.mode == ZoneMode.CONDITION for a in actions.values())
+        # No joint action is identifiable across conflicting directions.
+        # Keep each raw room report and any independent, verified head.
+        unverified = tuple(
+            zid
+            for zid in rt.zones
+            if (a := actions.get(zid)) is None or (a.direction and len(directions) > 1)
+        )
+        direction = next(iter(directions), None) if not unverified else None
+        active = sum(a.mode == ZoneMode.CONDITION for a in actions.values() if a is not None)
         evidence = rt.electrical_at(now)
         plant = evidence.thermal_compression
         readings, zones = [], []
         for zid, z in rt.zones.items():
-            action = actions[zid]
-            if z.temp is not None and z.temp_observed_ts is not None:
+            if getattr(z, "temp_new_report", True) and _current_temperature(z, now):
                 readings.append(
                     model.NodeReading(
                         zid, z.temp, z.temp_sigma_k or 1.0, z.temp_source.value, z.temp_observed_ts
                     )
                 )
+            if zid in unverified:
+                continue
+            action = actions[zid]
             zones.append(
                 model.ZoneObservation(
                     zid,
@@ -200,7 +218,7 @@ class PredictionRuntime:
                     action.depth_k or 0.0,
                     # A held plant phase isn't a fresh measurement of head duty.
                     compressing=plant
-                    if evidence.qualified and active == 1 and action.direction
+                    if not unverified and evidence.qualified and active == 1 and action.direction
                     else None,
                     rh_pct=z.rh,
                     command_latency_s=_latency(rt, z, now),
@@ -230,7 +248,10 @@ class PredictionRuntime:
                 for b in boundaries
                 if b.observed and not b.disturbed
             ),
-            plant=model.PlantObservation(plant, direction, evidence.p_ac_w, evidence.phase_held),
+            plant=model.PlantObservation(
+                plant, direction, None if unverified else evidence.p_ac_w, evidence.phase_held
+            ),
+            unverified_zones=unverified,
             passive={k: model.PassiveRates.from_thermal(z.model) for k, z in rt.zones.items()},
         )
         inputs = model.FutureInputs(
@@ -242,7 +263,10 @@ class PredictionRuntime:
             solar_scale=model.Profile.hourly(solar),
             rain_sink_k_h=model.Profile.hourly(rain),
             aux_c={b.name: model.Profile.constant(b.temp_c, b.sigma_k) for b in boundaries},
-            limits={k: _limits(rt, z, direction) for k, z in rt.zones.items()},
+            limits={
+                k: ZoneLimits(0, 0) if k in unverified else _limits(rt, z, direction)
+                for k, z in rt.zones.items()
+            },
             clock_shifts=clock_shifts(now, len(weather)),
         )
         return obs, inputs
@@ -271,7 +295,7 @@ class PredictionRuntime:
 
     def register(self, rt: AdaptiveComfortRuntime, now: float) -> None:
         result = self.latest
-        if result is None or result.snapshot.ts != now:
+        if result is None or result.continued is None or result.snapshot.ts != now:
             return
         observed = self.observed
         direction = next(
@@ -333,6 +357,8 @@ class PredictionRuntime:
 
     def passive_trusted(self, zid: str, mode: str, *, half_band_k: float, now: float) -> bool:
         """The zone's all-off forecast has passed the scorer's skill gate."""
+        if self.latest is None or self.latest.continued is None:
+            return False
         gate = planning.passive_gate(self.scorer, zid, mode, half_band_k=half_band_k, now_ts=now)
         return gate.passed
 

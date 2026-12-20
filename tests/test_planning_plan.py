@@ -324,6 +324,19 @@ def test_deadline_truncates_speculative_search_but_validates_baseline():
     assert not unbounded.stats.truncated
 
 
+def test_budget_during_baseline_helper_check_cannot_select_house_stop():
+    ctx = context([zone("a", 21.3, demand=True, baseline=run(-0.5)), zone("b", baseline=run(-0.5))])
+    model = Kinematic({"a": 21.3, "b": 22.3}, {"a": -0.4, "b": 0.0})
+    # Enough for baseline and house stop, but not demand alone (helper released).
+    budget = PlanningBudget(max_rollouts=2 * len(model.scenarios))
+    result = planning.plan(ctx, model, budget=budget)
+    assert result.stats.truncated
+    assert result.chosen is result.baseline
+    assert result.fallback is Fallback.BUDGET
+    assert result.ranked is None
+    assert result.baseline.candidate_id not in result.evaluations
+
+
 def test_rollout_cap_is_respected():
     model = Kinematic({"a": 21.3, "b": 22.2}, {"a": -0.4, "b": -0.1})
     result = planning.plan(two_room_context(), model, budget=PlanningBudget(max_rollouts=20))
@@ -358,6 +371,20 @@ def test_equilibrium_depth_is_enumerated_and_verified():
         replace(z, equilibrium_depth_k=0.3)
     with pytest.raises(ValueError):
         replace(z, equilibrium_depth_k=3.5)
+
+
+@pytest.mark.parametrize("current", [OFF, run(-0.5)])
+def test_quiet_night_equilibrium_requires_own_demand(current):
+    sleeper = zone(current=current, equilibrium=0.5, restrictions=(Restriction.NO_HELPER,))
+    ctx = context([sleeper], fan_assist=True)
+    options = planning.zone_options(ctx, sleeper)
+    assert Family.EQUILIBRIUM not in {o.family for o in options}
+    assert options == (planning.released_option(sleeper),)
+
+    demand = replace(sleeper, demand=True)
+    assert Family.EQUILIBRIUM in {
+        o.family for o in planning.zone_options(context([demand]), demand)
+    }
 
 
 def test_schedule_costs_count_starts_noise_and_wet_coil():

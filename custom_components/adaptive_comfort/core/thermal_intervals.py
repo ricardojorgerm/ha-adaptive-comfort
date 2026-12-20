@@ -23,7 +23,8 @@ Each closed interval is classified:
   (start-up lag, steady, hold) so a lagging response is not read as the
   wrong direction.
 * ``TAIL`` - this zone's own sole run just ended and the plant is otherwise
-  quiet but not yet settled: post-run decay that belongs to that episode.
+  quiet but not yet settled. Its first off interval can include the electrical
+  stop debounce. Only fully quiet intervals enter the residual record.
   While a residual record is open, every quiet interval on it (tail,
   settling or settled ``PASSIVE`` marked ``held``) waits ``SETTLING_RELEASE_S``
   or until the record ends, and is then released as a ``SettlingSample``: the
@@ -198,7 +199,7 @@ class ThermalTick:
     temp_observed_ts: float | None = None  # actual room report, when given by the adapter
     sibling: SiblingReading | None = None
     compression_active: bool | None = None
-    phase_held: bool = False  # established phase through meter skew, no electrical energy
+    phase_held: bool = False  # established phase through a brief gap, no electrical energy
     unverified_zones: tuple[str, ...] = ()  # heads unavailable or contradictory this tick
 
 
@@ -825,6 +826,18 @@ class ZoneIntervalBuilder:
         if activity is not ZoneActivity.OFF:
             return IntervalKind.UNSUPPORTED, activity.value, None, None
         if not all(t.plant_quiet for t in ticks):
+            # The compressor debounce can outlast the head's off report.
+            # Attribute only the first off interval of a sole run, and only
+            # if it shows uninterrupted compression up to a confirmed stop.
+            quiet = self.plant_quiet_since
+            if (
+                run is not None
+                and run.sole
+                and run.ended_ts == first.ts
+                and quiet is not None
+                and all(t.compression_active is True for t in ticks if t.ts < quiet)
+            ):
+                return IntervalKind.TAIL, None, run.direction, DeliveryPhase.TAIL
             window = self._exchange_window(interval)
             if window is not None and self.exchange.add(window):
                 return IntervalKind.SIBLING, None, None, None

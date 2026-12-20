@@ -6,7 +6,7 @@ from dataclasses import replace
 
 import pytest
 
-from custom_components.adaptive_comfort.core.passive_fit import DEFAULT_PRIOR
+from custom_components.adaptive_comfort.core.passive_fit import DEFAULT_PRIOR, SKILL_TARGET
 from custom_components.adaptive_comfort.core.shutdown_fit import ShutdownFit, estimate
 from custom_components.adaptive_comfort.core.thermal_intervals import (
     ZoneActivity,
@@ -97,6 +97,38 @@ def test_changed_holdout_cannot_train_itself_and_revokes_validation():
     assert good.validated
     assert bad.theta == good.theta and (bad.fast_s, bad.slow_s) == (good.fast_s, good.slow_s)
     assert bad.status == "failed_holdout"
+
+
+def test_wrong_envelope_cannot_win_on_residual_decay_alone():
+    # Training suggests 2.5 times the actual outdoor coupling. The prior is
+    # even further off, and raw persistence misses both decay modes.
+    actual = collect(loss=0.04).curves
+    wrong = collect(loss=0.10).curves
+    bad = estimate(wrong[:-4] + actual[-4:], DEFAULT_PRIOR)
+    assert bad.theta[0] == pytest.approx(0.10, abs=0.005)
+    assert bad.status == "failed_holdout"
+    assert bad.skill < 0 and bad.wins == 0
+
+    recovered = estimate(actual, DEFAULT_PRIOR)
+    assert recovered.validated, recovered
+    assert recovered.theta[0] == pytest.approx(0.04, abs=0.005)
+
+
+def test_coasting_without_passive_drift_does_not_validate_a_shared_fit():
+    curves = collect(loss=0.04).curves
+
+    # Keep both real decay modes, quantization and noise on every test stop.
+    # Remove exactly the passive drift used by shutdown() to generate it.
+    def coast(curve):
+        rows = []
+        for dt, *phi, change in curve.rows:
+            drift = 0.04 * phi[0] + 0.19 * phi[1] + 0.16
+            rows.append((dt, *phi, change - drift * dt / 3600))
+        return replace(curve, rows=tuple(rows))
+
+    result = estimate(curves[:-4] + tuple(map(coast, curves[-4:])), DEFAULT_PRIOR)
+    assert result.status == "failed_holdout"
+    assert result.skill < 0
 
 
 def test_repeated_fabric_curves_cannot_identify_envelope():
@@ -204,7 +236,10 @@ def test_changing_weather_and_sibling_boundaries(weather_linked):
     result = estimate(history.curves, DEFAULT_PRIOR)
     if weather_linked:
         assert result.status == "unidentified"
-        assert result.skill > 0.9
+        # A gain in aggregate need not extend to most individual stops
+        # once each stop gets its own decay-only reference.
+        assert result.skill > SKILL_TARGET
+        assert result.wins < 3
     else:
         assert result.validated, result
         assert result.theta[0] == pytest.approx(truth.k_out, abs=0.015)

@@ -8,6 +8,7 @@ after a stop), quantized to 0.5 K, exactly what the filter must see through.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from itertools import pairwise
@@ -183,13 +184,18 @@ def test_natural_episodes_learn_the_probe_bias(mode, ambient, direction):
     observed = sum(settled_bias) / len(settled_bias)
     assert model.beta_k == pytest.approx(observed, abs=0.35)
     assert (model.beta_k < 0) == (mode == HEAT)  # learned, not assumed
-    # With a learned bias the probe keeps ambient trusted and accurate mid-run.
+    # With a learned bias the probe keeps ambient trusted and accurate mid-run,
+    # once the modelled onset has settled; the onset itself is carried.
+    rise_s = model.rise_s  # this episode refines the model when it closes
     rows = rig.episode(mode)
     assert all(r["estimate"].trusted for r in rows)
     assert max(r["error"] for r in rows) <= 0.35
-    assert {r["estimate"].source for r in rows if r["label"] == "run"} == {
-        AmbientSource.PROBE_CORRECTED
-    }
+    run_rows = [r for r in rows if r["label"] == "run"]  # the run is reported from row 0
+    onset = [r["estimate"].source for k, r in enumerate(run_rows) if k * MIN < rise_s]
+    settled = [r["estimate"].source for k, r in enumerate(run_rows) if k * MIN >= rise_s]
+    assert onset and settled
+    assert set(onset) == {AmbientSource.CARRIED}
+    assert set(settled) == {AmbientSource.PROBE_CORRECTED}
 
 
 def _feed(est, sources, start, minutes, value, activity, prior=CLIMATOLOGY):
@@ -215,6 +221,69 @@ def test_abrupt_probe_step_at_run_start_is_attributed_to_the_equipment():
     worst = min(_feed(est, sources, T0 + 3600 + 60 * k, 1, 8.0, heating).value_c for k in range(60))
     assert worst >= 9.5
     assert est.estimate.probe_bias_k == pytest.approx(-2.0, abs=0.5)
+
+
+@pytest.mark.parametrize("direction", [MODE_HEAT, MODE_COOL, None])
+@pytest.mark.parametrize("quiet_minutes", [0, 5, 60])
+def test_unidentified_probe_cannot_refresh_ambient(direction, quiet_minutes):
+    est, sources = AmbientEstimator(), SourceRegistry()
+    quiet = PlantActivity(compressing=False)
+    if quiet_minutes:
+        _feed(est, sources, T0, quiet_minutes, 15.0, quiet)
+    anchor = est.evidence_ts
+    active = PlantActivity(frozenset({direction}) if direction else frozenset(), True)
+    start = T0 + quiet_minutes * MIN
+    value = 17.0 if direction == MODE_COOL else 13.0
+    for k in range(120):
+        estimate = _feed(est, sources, start + k * MIN, 1, value, active)
+        assert estimate.value_c == pytest.approx(15.0, abs=0.05)
+        assert estimate.evidence_ts == anchor
+        assert not estimate.new_evidence
+    assert not estimate.trusted and estimate.sigma_k > TRUST_SIGMA_K
+    # Neither a stop nor the still-biased early tail establishes a quiet anchor.
+    tail = _feed(est, sources, start + 2 * HOUR, 10, value, quiet)
+    assert not tail.trusted and tail.evidence_ts == anchor
+    recovered = _feed(est, sources, start + 2 * HOUR + 10 * MIN, 50, 15.0, quiet)
+    assert recovered.trusted and recovered.source is AmbientSource.PROBE
+    assert recovered.value_c == pytest.approx(15.0, abs=0.1)
+
+
+@pytest.mark.parametrize("quiet_minutes", [0, 5, 60])
+def test_abrupt_onset_against_a_learned_ramp_stays_out_of_ambient(quiet_minutes):
+    """The unit steps 2 K at once while the model expects a 5 min ramp."""
+    est, sources = AmbientEstimator(), SourceRegistry()
+    model = est.models[MODE_HEAT]
+    model.episodes, model.beta_k, model.disp_var = 10, -2.0, 0.05
+    quiet = PlantActivity(compressing=False)
+    if quiet_minutes:  # unobserved start: ambient and bias are not yet separated
+        _feed(est, sources, T0, quiet_minutes, 15.0, quiet)
+    heating = PlantActivity(frozenset({MODE_HEAT}), True)
+    start = T0 + quiet_minutes * MIN
+    for k in range(90):
+        estimate = _feed(est, sources, start + k * MIN, 1, 13.0, heating)
+        error = abs(estimate.value_c - 15.0)
+        assert error <= 0.2
+        assert error <= 2.0 * estimate.sigma_k
+        onset = k * MIN < model.rise_s
+        assert estimate.new_evidence is (not onset)
+    assert estimate.trusted and estimate.source is AmbientSource.PROBE_CORRECTED
+
+
+def test_restart_inside_a_run_waits_for_the_modelled_rise():
+    rig = Rig(_constant(10.0))
+    rig.run(60, "quiet")
+    for _ in range(2):
+        rig.episode(HEAT)
+    rig.command(HEAT)
+    rig.run(30, "run")
+    restored = AmbientEstimator.from_dict(rig.est.to_dict())
+    assert restored.phase is ProbePhase.HEAT
+    rig.est = restored
+    rows = rig.run(40, "run")
+    rise_min = restored.models[MODE_HEAT].rise_s / MIN
+    assert all(not r["estimate"].new_evidence for r in rows[: int(rise_min)])
+    assert rows[-1]["estimate"].source is AmbientSource.PROBE_CORRECTED
+    assert max(r["error"] for r in rows) <= 0.35
 
 
 def test_learned_model_never_borrows_across_directions():
@@ -271,6 +340,95 @@ def test_probe_only_front_in_settled_quiet_is_followed():
 
 
 # -- S2: report evidence, dropout, alias -------------------------------------------------
+
+
+@pytest.mark.parametrize("prior", [CLIMATOLOGY, AmbientPrior(15.0, 1.5, AmbientSource.FORECAST)])
+def test_hourly_weather_only_carries_between_reports_then_expires(prior):
+    est, sources = AmbientEstimator(), SourceRegistry()
+
+    def sample(minute, report):
+        now = T0 + minute * MIN
+        raw = observe("w", Quantity.TEMPERATURE, 15.0, received_ts=now, observed_ts=report)
+        weather = sources.admit(raw, POLICY_WEATHER)
+        return est.update(now, probe=None, weather=weather, activity=PlantActivity(), prior=prior)
+
+    for hour in range(6):
+        report = T0 + hour * HOUR
+        rows = [sample(hour * 60 + k, report) for k in range(60)]
+        assert rows[0].new_evidence and rows[0].source is AmbientSource.WEATHER
+        assert all(r.trusted and r.sigma_k <= TRUST_SIGMA_K for r in rows)
+        assert all(r.source is AmbientSource.CARRIED and not r.new_evidence for r in rows[1:])
+        assert all(a.sigma_k < b.sigma_k for a, b in pairwise(rows))
+    for minute in (390, 490):  # missed report, then stale even by the source age policy
+        gap = sample(minute, report)
+        assert not gap.trusted and not gap.new_evidence
+        assert gap.evidence_ts == report and gap.sigma_k > TRUST_SIGMA_K
+    recovered = sample(491, T0 + 491 * MIN)
+    assert recovered.trusted and recovered.new_evidence
+
+
+def test_weather_only_uncertainty_covers_its_error_on_a_moving_ambient():
+    est, sources = AmbientEstimator(), SourceRegistry()
+
+    def truth(hour):  # ±4 K diurnal swing, ~1 K/h at its steepest
+        return 12.0 + 4.0 * math.sin(2.0 * math.pi * hour / 24.0)
+
+    trusted = []
+    for minute in range(48 * 60):
+        now = T0 + minute * MIN
+        report = T0 + (minute // 60) * HOUR
+        value = round(truth((report - T0) / HOUR), 1)
+        raw = observe("w", Quantity.TEMPERATURE, value, received_ts=now, observed_ts=report)
+        estimate = est.update(
+            now,
+            probe=None,
+            weather=sources.admit(raw, POLICY_WEATHER),
+            activity=PlantActivity(),
+            prior=CLIMATOLOGY,
+        )
+        if estimate.trusted:
+            trusted.append((abs(estimate.value_c - truth(minute / 60.0)), estimate.sigma_k))
+    assert len(trusted) >= 0.9 * 48 * 60
+    assert all(error <= 2.0 * sigma for error, sigma in trusted)
+
+
+def test_probe_outage_falls_back_on_paired_hourly_weather_then_recovers():
+    rig = Rig(_constant(10.0), weather_every_s=HOUR, weather_offset_k=0.5)
+    rig.run(24 * 60, "quiet")
+    assert rig.est.weather_offset_k == pytest.approx(0.5, abs=0.05)
+    rig.probe_alive = False
+    outage = rig.run(6 * 60, "outage")
+    assert all(r["estimate"].trusted for r in outage)
+    assert max(r["error"] for r in outage) <= 0.2
+    assert {r["estimate"].source for r in outage} == {
+        AmbientSource.WEATHER,
+        AmbientSource.CARRIED,
+    }
+    rig.probe_alive = True
+    back = rig.run(30, "back")
+    assert back[-1]["estimate"].source is AmbientSource.PROBE
+    assert back[-1]["error"] <= 0.1
+
+
+def test_unpaired_weather_is_not_promoted_during_a_probe_outage():
+    """A configured probe defines the frame; unpaired weather keeps its site-offset prior."""
+    est, sources = AmbientEstimator(), SourceRegistry()
+    dead = sources.admit(
+        observe("p", Quantity.TEMPERATURE, "unavailable", received_ts=T0, observed_ts=T0),
+        POLICY_OUTDOOR_PROBE,
+    )
+    for minute in range(3 * 60):
+        now = T0 + minute * MIN
+        report = T0 + (minute // 60) * HOUR
+        raw = observe("w", Quantity.TEMPERATURE, 15.0, received_ts=now, observed_ts=report)
+        estimate = est.update(
+            now,
+            probe=dead,
+            weather=sources.admit(raw, POLICY_WEATHER),
+            activity=PlantActivity(),
+            prior=CLIMATOLOGY,
+        )
+        assert not estimate.trusted
 
 
 def test_repeated_polls_are_not_new_evidence():

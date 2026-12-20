@@ -192,29 +192,35 @@ def extraction_w(sensible_w: float, mode: str) -> float:
 
 @dataclass(frozen=True)
 class ParkObservation:
-    """What one parked tick may teach. ``extraction_w`` None = duty-only sample."""
+    """Independent observations of a thermal interval and the current duty."""
 
     extraction_w: float | None
-    compressing: bool
+    compressing: bool | None
 
 
 def park_observation(
-    *, solo: bool, settled_compressing: bool | None, extraction_w: float | None
+    *,
+    solo: bool,
+    settled_compressing: bool | None,
+    extraction_w: float | None,
+    interval_compressing: bool | None = None,
 ) -> ParkObservation | None:
     """Gate one parked tick (None = nothing to learn).
 
-    Solo: the house electrical evidence belongs to this park alone. Below the
-    floor it is fan-type and any thermal extraction is phantom (forced to 0);
-    compressing with no fresh room-rate is a duty-only sample, never a fake
-    0 W active one. With a sibling running, electrical attribution is
+    Solo duty is sampled at the settled electrical cadence. A fresh room fit
+    covers a longer interval: keep its extraction if the compressor cycled,
+    suppress phantom heat only for confirmed fan-only intervals, and withhold
+    an unverified fit. With a sibling running, electrical attribution is
     ambiguous: judge activity from a fresh extraction magnitude only.
     """
     if solo:
-        if settled_compressing is None:
+        if interval_compressing is None:
+            extraction_w = None
+        elif not interval_compressing and extraction_w is not None:
+            extraction_w = 0.0
+        if settled_compressing is None and extraction_w is None:
             return None
-        if not settled_compressing:
-            return ParkObservation(0.0, False)
-        return ParkObservation(extraction_w, True)
+        return ParkObservation(extraction_w, settled_compressing)
     if extraction_w is None:
         return None
     return ParkObservation(extraction_w, extraction_w > IDLE_MAX_W)
@@ -248,48 +254,52 @@ class ParkEstimator:
         # ~0 in the fan-type region, ~1 where hysteresis re-engages
         # compression. That map is the residual vs fan-type axis.
         self.margin_bins: dict[str, list[float]] = {}
+        # Keep duty from before the first thermal fit without publishing a
+        # bin with invented extraction. Rebuild this warm-up after restart.
+        self._initial_duty: dict[str, float] = {}
 
     def update(
-        self, extraction_w: float, action_active: bool, margin_k: float | None = None
+        self, extraction_w: float, action_active: bool | None, margin_k: float | None = None
     ) -> None:
+        if action_active is not None:
+            self.update_duty(action_active, margin_k)
         x = max(0.0, extraction_w)
         b = margin_bin(margin_k)
         if b is not None:
-            ext, duty, n = self.margin_bins.get(b, [x, 1.0 if action_active else 0.0, 0])
-            ext += self.alpha * (x - ext)
-            duty += self.alpha * ((1.0 if action_active else 0.0) - duty)
-            self.margin_bins[b] = [ext, duty, n + 1]
+            if b in self.margin_bins:
+                ext, duty, n = self.margin_bins[b]
+                self.margin_bins[b] = [ext + self.alpha * (x - ext), duty, n + 1]
+            elif b in self._initial_duty:
+                self.margin_bins[b] = [x, self._initial_duty.pop(b), 1]
         if self.extraction_w is None:
             self.extraction_w = x
         else:
             self.extraction_w += self.alpha * (x - self.extraction_w)
-        a = 1.0 if action_active else 0.0
+        self.samples += 1
+
+    def update_duty(self, action_active: bool, margin_k: float | None = None) -> None:
+        """One settled tick, independent of extraction and the thermal count."""
+        a = float(action_active)
         if self.active_ratio is None:
             self.active_ratio = a
         else:
             self.active_ratio += self.alpha * (a - self.active_ratio)
-        self.samples += 1
-
-    def update_duty(self, action_active: bool, margin_k: float | None = None) -> None:
-        """Electrical sample when thermal extraction is unknown (stale sensible).
-
-        Does not touch extraction EWMA / classification — a compressing tick
-        with no room-rate must not write ext=0 / active=True. Duty-only
-        samples must not create a virgin bin or increment thermal ``n``.
-        """
         b = margin_bin(margin_k)
-        if b is None or b not in self.margin_bins:
+        if b is None:
             return
-        ext, duty, n = self.margin_bins[b]
-        duty += self.alpha * ((1.0 if action_active else 0.0) - duty)
-        self.margin_bins[b] = [ext, duty, n]
+        if b in self.margin_bins:
+            entry = self.margin_bins[b]
+            entry[1] += self.alpha * (a - entry[1])
+        else:
+            duty = self._initial_duty.get(b, a)
+            self._initial_duty[b] = duty + self.alpha * (a - duty)
 
     def observe(self, observation: ParkObservation, margin_k: float | None) -> None:
-        """Feed one gated observation (thermal + duty, or duty only)."""
-        if observation.extraction_w is None:
-            self.update_duty(observation.compressing, margin_k=margin_k)
-        else:
+        """Advance each channel only when it has its own observation."""
+        if observation.extraction_w is not None:
             self.update(observation.extraction_w, observation.compressing, margin_k=margin_k)
+        elif observation.compressing is not None:
+            self.update_duty(observation.compressing, margin_k=margin_k)
 
     @property
     def classification(self) -> str:

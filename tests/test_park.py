@@ -1064,17 +1064,25 @@ def test_runout_falls_back_to_min_delta_when_park_learning_off():
 # --- power-gated observation and hysteresis learning ---------------------------
 
 
-def test_solo_park_is_judged_by_the_settled_electrical_side():
+def test_solo_park_distinguishes_interval_compression_from_current_duty():
     from custom_components.adaptive_comfort.core.park import ParkObservation, park_observation
 
-    # Fan-type: below the shared floor any thermal extraction is phantom.
+    # A single below-floor tick proves nothing about the fit.
     assert park_observation(
         solo=True, settled_compressing=False, extraction_w=250.0
-    ) == ParkObservation(0.0, False)
-    # Real compression with a fresh fit: extraction stands.
+    ) == ParkObservation(None, False)
     assert park_observation(
-        solo=True, settled_compressing=True, extraction_w=250.0
-    ) == ParkObservation(250.0, True)
+        solo=True, settled_compressing=False, extraction_w=250.0, interval_compressing=False
+    ) == ParkObservation(0.0, False)
+    # A cycling interval stands even on a below-floor tick or during an edge.
+    for settled in (True, False, None):
+        assert park_observation(
+            solo=True, settled_compressing=settled, extraction_w=250.0, interval_compressing=True
+        ) == ParkObservation(250.0, settled)
+    # A delayed fit from a fan-only interval cannot borrow a later start.
+    assert park_observation(
+        solo=True, settled_compressing=True, extraction_w=250.0, interval_compressing=False
+    ) == ParkObservation(0.0, True)
     # Compressing without a fresh fit is duty-only, never a fake 0 W active sample.
     assert park_observation(
         solo=True, settled_compressing=True, extraction_w=None

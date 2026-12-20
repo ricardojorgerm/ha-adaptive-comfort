@@ -99,9 +99,11 @@ def translate(
         # whole degree can otherwise leave the device at that value forever.
         sp = limits.quantize(raw)
         clipped = limits.saturates(raw)
-        # A fresh anchor already sits on the live reading: adopt the trim
-        # as its baseline so only later trims move it.
-        return HeadTarget(mode, sp, depth, clipped, 0.0 if clipped else raw - sp, trim)
+        # A clipped hold keeps the part the device could not express in its
+        # carry, so stepping back starts from the intended reference rather
+        # than the range edge. A fresh anchor already sits on the live
+        # reading: adopt the trim as its baseline so only later trims move it.
+        return HeadTarget(mode, sp, depth, clipped, raw - sp, trim)
     elif depth is not None and internal is not None:
         return _live_target(mode, internal, depth, limits)
     else:
@@ -150,11 +152,7 @@ def annotate(
         and target.depth_k is not None
         and obs.internal_c is not None
         and obs.device_sp_c is not None
-        and abs(
-            obs.device_sp_c
-            - _live_target(target.mode, obs.internal_c, target.depth_k, limits).device_sp_c
-        )
-        >= REANCHOR_EPS_K
+        and _reanchor_error(obs, target.mode, target.depth_k, limits)
     )
     return replace(
         obs,
@@ -162,6 +160,20 @@ def annotate(
         saturated=directed and target.saturated,
         reanchor_due=reanchor,
     )
+
+
+def _reanchor_error(obs: HeadObservation, mode: str, depth: float, limits: DeviceLimits) -> bool:
+    """Has the live chase drifted a re-send's worth from the device setpoint?
+
+    On a device coarser than ``REANCHOR_EPS_K`` a reading wobbling across a
+    rounding boundary flips the quantized ideal by a whole step every tick;
+    judge the unquantized ideal against a step plus margin there instead.
+    """
+    if limits.step_c <= REANCHOR_EPS_K + 1e-9:
+        ideal = _live_target(mode, obs.internal_c, depth, limits).device_sp_c
+        return abs(obs.device_sp_c - ideal) >= REANCHOR_EPS_K
+    raw = _realize(mode, obs.internal_c, depth)
+    return abs(obs.device_sp_c - raw) >= limits.step_c + REANCHOR_EPS_K / 2.0
 
 
 def attainable_depth(

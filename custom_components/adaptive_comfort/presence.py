@@ -14,7 +14,7 @@ def presence_state(hass: HomeAssistant, entity_id: str | None) -> bool | None:
     if not entity_id:
         return None
     state = hass.states.get(entity_id)
-    if state is None or state.state in (STATE_UNKNOWN, STATE_UNAVAILABLE):
+    if state is None:
         return None
     domain = entity_id.split(".", 1)[0]
     if domain == "zone":
@@ -22,9 +22,12 @@ def presence_state(hass: HomeAssistant, entity_id: str | None) -> bool | None:
             return float(state.state) > 0
         except (ValueError, TypeError):
             return None
-    lowered = state.state.lower()
+    lowered = state.state.strip().lower()
+    if not lowered or lowered in (STATE_UNKNOWN, STATE_UNAVAILABLE):
+        return None
     if lowered in HOME_STATES:
         return True
-    if lowered in AWAY_STATES:
+    # HA reports the zone name (for example "Work") instead of not_home.
+    if lowered in AWAY_STATES or domain in ("person", "device_tracker"):
         return False
     return None

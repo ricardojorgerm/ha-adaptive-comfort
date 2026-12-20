@@ -4,15 +4,19 @@ from __future__ import annotations
 
 import json
 import math
+from dataclasses import replace
 
 import pytest
 
+from custom_components.adaptive_comfort.core import planning
 from custom_components.adaptive_comfort.core.predictor import (
     ERROR_WINDOW,
     HORIZONS_MIN,
     MAX_DAYS,
+    MIN_CALIBRATION,
     STALE_AFTER_S,
     Action,
+    ErrorTally,
     EventKey,
     EventKind,
     Forecast,
@@ -309,6 +313,38 @@ def test_overlapping_windows_score_but_count_once_as_effective_events():
     assert stats.n - stats.events == 22
 
 
+def test_minute_forecasts_calibrate_like_independent_hourly_forecasts():
+    """A smooth error over a day should not be judged against the last two hours."""
+    scorer, hourly = PredictorScorer(), PredictorScorer()
+    scores = []
+    actual = linear(18.0, 0.8)
+    for day in range(5):
+        for minute in range(11 * 60):
+            ts = TS0 + day * DAY + minute * 60
+            temp = actual(minute * 60)
+            readings = {"z": Observation(temp, OFF, False)}
+            scores.extend(scorer.observe(ts, readings))
+            hourly.observe(ts, readings)
+            if minute < 10 * 60:
+                error = 0.15 * math.sin(math.tau * minute / 600)
+                path = ((3600.0, temp + 0.8 + error),)
+                prediction = Forecast(
+                    "z", ts, temp, path, QUIET, Phase.QUIET, Direction.HEAT, horizons=(60,)
+                )
+                scorer.register(prediction)
+                if minute % 60 == 0:
+                    hourly.register(prediction)
+
+    stats = scorer.stats(key(60))
+    assert (stats.n, stats.events) == (3000, 50)
+    assert stats.reference_mae_k > 8 * stats.mae_k
+    assert planning.skill_gate(scorer.evidence(key(60), ts), half_band_k=0.7).passed, stats
+    assert stats.error_interval_k == hourly.stats(key(60)).error_interval_k
+    assert stats.coverage == hourly.stats(key(60)).coverage
+    assert ErrorTally.of(scores).trials == stats.events - MIN_CALIBRATION
+    assert all(s.covered is None for s in scores if not s.independent)
+
+
 def test_west_one_hour_failure_is_scored_as_evidence_against_the_model():
     """15 Dec 06:00: West forecast 8.00 °C from 22.25 °C, actual 21.65 °C."""
     scorer = PredictorScorer()
@@ -499,6 +535,34 @@ def test_round_trip_keeps_evidence_and_expires_open_forecasts():
     assert restored.outcomes(key(60))[Outcome.EXPIRED] == 1
     assert restored.outcomes(key(60))[Outcome.SCORED] == 50
     assert restored.strata() == scorer.strata()
+
+
+def test_schema_two_relearns_only_calibration_exposed_to_overlap():
+    scorer = PredictorScorer()
+    run_days(scorer, 5)
+    # A second forecast five minutes later overlaps the hour but not the 5 min window.
+    ts = TS0 + 5 * DAY
+    actual = linear(22.0, -1.0)
+    scorer.register(forecast(actual, ts=ts))
+    feed(scorer, actual, start=ts, minutes=5)
+    scorer.register(forecast(linear(actual(300), -1.0), ts=ts + 300))
+    feed(scorer, lambda t: actual(t + 300), start=ts + 300, minutes=60)
+    old = scorer.to_dict()
+    old["schema"] = 2
+    hour = next(e for e in old["endpoints"] if e["key"][-1] == 60)
+    hour["miss_streak"] = 3  # independent misses judged against the old interval
+    restored = PredictorScorer.from_dict(old)
+    assert restored.stats(key(60)) == replace(
+        scorer.stats(key(60)), coverage=None, error_interval_k=None
+    )
+    assert restored.withdrawn(key(60), ts + 3900) is None
+    assert restored.stats(key(5)) == scorer.stats(key(5))
+    assert restored.outcomes(key(60)) == scorer.outcomes(key(60))
+    for event in scorer.event_strata():
+        assert restored.event_stats(event) == scorer.event_stats(event)
+    run_days(restored, 5, first_day=6)
+    assert restored.stats(key(60)).coverage is not None
+    assert PredictorScorer.from_dict(restored.to_dict()).stats(key(60)) == restored.stats(key(60))
 
 
 def test_serialization_is_bounded():

@@ -59,6 +59,7 @@ class AdvisoryRuntime:
             rt.hass, (h for z in rt.zones.values() for h in z.config.heads)
         )
         self._coils = channels.coil_by_head
+        self._compressor = telemetry.compressor_sources(channels)
         self._topology = AssessmentTopology(
             electrical_source=checkpoint.meter_fingerprint(rt.entry.data),
             zones={
@@ -72,6 +73,7 @@ class AdvisoryRuntime:
                 for zid, zone in rt.zones.items()
             },
             coil_sources=dict(channels.coil_by_head),
+            compressor_sources=dict(self._compressor),
             ambiguous_channels=channels.ambiguous,
         )
         self._restarted = True
@@ -84,20 +86,20 @@ class AdvisoryRuntime:
         The drive-off rollout runs in the executor like inference; the loop only
         assembles the observation.
         """
-        latest = rt.prediction.latest
-        path = None
-        if latest is not None:
-            path = await rt._bounded_job(
-                "assessment_forecast",
-                partial(
-                    model.passive_drift,
-                    latest.snapshot,
-                    latest.inputs,
-                    PASSIVE_GRID_S,
-                    uncertainty=True,
-                ),
-            )
         try:
+            latest = rt.prediction.latest
+            path = None
+            if latest is not None:
+                path = await rt._bounded_job(
+                    "assessment_forecast",
+                    partial(
+                        model.passive_drift,
+                        latest.snapshot,
+                        latest.inputs,
+                        PASSIVE_GRID_S,
+                        uncertainty=True,
+                    ),
+                )
             with rt.operations.measure("assessment"):
                 self.assessment.observe(self._observation(rt, now_ts, local_hour, path))
             self._restarted = False
@@ -105,7 +107,17 @@ class AdvisoryRuntime:
             _LOGGER.exception("Passive assessment skipped this sample")
 
     async def review(self, rt: AdaptiveComfortRuntime, decision: Decision, now_ts: float) -> None:
-        """Relax one user timer at a time on this sample's plan; nothing is issued."""
+        """Relax one user timer at a time on this sample's plan; nothing is issued.
+
+        Advice is diagnostic: a failure skips this sample's advice, keeps the
+        ledger and earlier findings, and never interrupts the control tick.
+        """
+        try:
+            await self._review(rt, decision, now_ts)
+        except Exception:
+            _LOGGER.exception("Timer advice skipped this sample")
+
+    async def _review(self, rt: AdaptiveComfortRuntime, decision: Decision, now_ts: float) -> None:
         review = decision.planning_review
         if not isinstance(review, planning.PlanReview):
             return
@@ -192,7 +204,10 @@ class AdvisoryRuntime:
             zones={zid: _zone(rt, zone, passive.get(zid)) for zid, zone in rt.zones.items()},
             ambient=rt.ambient_estimate,
             solar_clearness=solar[0],
-            corroboration=self._coil_readings(rt, now_ts),
+            corroboration=(
+                *self._coil_readings(rt, now_ts),
+                *self._compressor_readings(rt, now_ts),
+            ),
             counter_wh=rt.energy.house_wh if rt.energy.last_wh else None,
             counter_reset_unresolved=rt.energy.unresolved_reset,
             restarted=self._restarted,
@@ -236,6 +251,14 @@ class AdvisoryRuntime:
             Corroboration(CorroborationKind.COIL_TEMP, obs.source_id, obs.value, head_id=head)
             for head, obs in readings
             if obs.ok
+        )
+
+    def _compressor_readings(self, rt: AdaptiveComfortRuntime, now_ts: float) -> tuple:
+        """Designated outdoor-unit telemetry; stale or unit-less reports stay unknown."""
+        return tuple(
+            Corroboration(kind, entity, value)
+            for kind, entity in self._compressor.items()
+            if (value := telemetry.read_compressor(rt.hass, kind, entity, now_ts)) is not None
         )
 
 

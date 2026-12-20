@@ -219,7 +219,8 @@ async def test_real_debounce_preserves_proposals_before_a_30_minute_restart(
 
 
 @pytest.mark.parametrize("mode", ["heat", "cool", "off"])
-async def test_step_keeps_temperature_paths_but_never_supplies_energy(hass, mode):
+@pytest.mark.parametrize("gap", ["step", "missing_grid"])
+async def test_gap_keeps_temperature_paths_but_never_supplies_energy(hass, mode, gap):
     rt = house(hass)
     rt.t_out, rt.ambient_trusted = 16, True
     west, east = rt.zones["west"], rt.zones["east"]
@@ -230,9 +231,10 @@ async def test_step_keeps_temperature_paths_but_never_supplies_energy(hass, mode
     power = BASE + 900 * running
     for minute in range(-5, 6):
         now = TS0 + minute * 60
-        if minute == 2:
+        if minute == 2 and gap == "step":
             rt.electrical.observe(sample(now - 5, power, known=(700,), conditioning=running))
-        evidence = rt.electrical.observe(sample(now, power, known=(0,), conditioning=running))
+        grid = None if minute == 2 and gap == "missing_grid" else power
+        evidence = rt.electrical.observe(sample(now, grid, known=(0,), conditioning=running))
         room_sample(west, now, 22 + minute * 0.01)
         room_sample(east, now, 21 + minute * 0.02, mode)
         east.heads = tuple(replace(h, achieved_depth_k=-0.5) for h in east.heads)

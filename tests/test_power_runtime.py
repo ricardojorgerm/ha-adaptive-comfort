@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from homeassistant.core import State
@@ -36,6 +37,7 @@ from custom_components.adaptive_comfort.core.types import (
     ZoneConfig,
 )
 from tests.test_checkpoint import runtime as house_runtime
+from tests.test_electrical_evidence import BASE, sample
 
 NOW = 1_700_000_000.0
 HOUR = 14.0
@@ -97,6 +99,30 @@ def test_missing_grid_clears_load_instead_of_keeping_the_last_value():
     rt._sample_power(NOW + 60, HOUR)
     assert rt.p_grid is None and rt.p_load is None and rt.p_ac is None
     assert rt.electrical.latest.issues == (power.EvidenceIssue.NO_GRID,)
+
+
+async def test_draw_includes_confirmed_off_even_without_meter_but_skips_unknown(hass, freezer):
+    rt = house_runtime(hass)
+    rt.controller_state.mode = MODE_COOL
+    rt.draw = power.DrawAverage(window_s=240)
+    rt._async_control_locked = AsyncMock(return_value=None)
+    rt.entry.data[CONF_GRID_POWER] = GRID
+    rt.baseline.slots = [300.0] * 48
+    start = datetime(2026, 1, 1, 21, 0, tzinfo=UTC)
+    for i, (mode, action, grid) in enumerate(
+        [
+            ("cool", "cooling", "1300"),
+            ("cool", "cooling", "1300"),
+            ("cool", "cooling", "unavailable"),
+            ("unavailable", None, "unavailable"),
+            ("off", "off", "unavailable"),
+        ]
+    ):
+        freezer.move_to(start + timedelta(minutes=i))
+        hass.states.async_set("climate.head", mode, {"hvac_action": action})
+        hass.states.async_set(GRID, grid, {"unit_of_measurement": "W"})
+        await rt._async_tick()
+    assert rt.draw.mean_w(MODE_COOL) == 500.0
 
 
 def test_kilowatt_grid_meter_is_normalized():
@@ -183,13 +209,41 @@ def _park_rt(*zones: ZoneRuntime, margin: float = 1.0) -> AdaptiveComfortRuntime
     return rt
 
 
-def test_solo_fan_type_park_samples_zero_extraction_even_with_stale_sensible():
+@pytest.mark.parametrize("cycle", [[400, 400, 400, 20, 20], [20, 20, 400, 400, 400], [20] * 5])
+def test_solo_thermal_fit_uses_the_whole_cycle_and_duty_uses_each_settled_tick(cycle):
+    parked = _parked("p", sensible_w=-150.0, fresh=False)
+    rt = _park_rt(parked)
+    _settle(rt, cycle[0])
+    fits = park.CLASSIFY_MIN_SAMPLES
+    expected_duty = None
+    for i in range(fits * len(cycle)):
+        ts = NOW + 60 * (i + 1)
+        ev = rt.electrical.observe(sample(ts, BASE + cycle[i % len(cycle)]))
+        if ev.settled_above is not None:
+            active = float(ev.settled_above)
+            if expected_duty is None:
+                expected_duty = active
+            else:
+                expected_duty += parked.park.alpha * (active - expected_duty)
+        if (i + 1) % len(cycle) == 0:
+            parked.sensible_start_ts, parked.sensible_ts = ts - FIT_STEP_S, ts
+        rt._update_park_learners(ts)
+    expected = 150.0 if max(cycle) == 400 else 0.0
+    assert parked.park.extraction_w == expected
+    assert parked.park.samples == fits
+    assert parked.park.residuals is bool(expected)
+    assert parked.park.active_ratio == pytest.approx(expected_duty)
+    assert parked.park.margin_bins["1.0"] == pytest.approx([expected, expected_duty, fits])
+
+
+def test_solo_fan_type_park_with_stale_sensible_is_duty_only():
     parked = _parked("p", sensible_w=-500.0, fresh=False)
     rt = _park_rt(parked)
     _settle(rt, 10.0)  # below the fan floor
     rt._update_park_learners(NOW)
-    assert parked.park.samples == 1
-    assert parked.park.extraction_w == 0.0
+    assert parked.park.samples == 0
+    assert parked.park.extraction_w is None
+    assert parked.park.active_ratio == 0.0
 
 
 def test_solo_compressing_park_with_stale_sensible_is_duty_only():
