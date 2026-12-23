@@ -11,11 +11,12 @@ from itertools import pairwise
 
 import pytest
 
-from custom_components.adaptive_comfort.core import fan_sharing, power, tracker
+from custom_components.adaptive_comfort.core import fan_sharing, house, power, tracker
 from custom_components.adaptive_comfort.core.types import (
     MODE_COOL,
     MODE_FAN,
     MODE_HEAT,
+    HeadObservation,
     HeadSetting,
 )
 from tests.modulation_support import MINUTE, NOW, Loop, held_state, settings, zone
@@ -160,6 +161,129 @@ def test_a_far_room_starts_gently_and_steps_up_only_when_it_does_not_answer(mode
     assert min(gaps) >= tracker.RESPONSE_WAIT_DEFAULT_S
 
 
+def off_room(mode, short_k, **kw) -> Loop:
+    loop = one_room(mode, -0.7 - short_k, **kw)
+    room = loop.state.zone("z")
+    loop.on["z"] = room.on = False
+    room.setting = room.depth_changed_ts = loop.initial["z"] = loop.issued["z"] = None
+    return loop
+
+
+@BOTH
+def test_a_barely_short_room_opens_far_past_the_reading_and_learns_from_failure(mode):
+    loop = off_room(mode, 0.1)
+    for _ in range(7):  # nothing compresses
+        loop.tick({"z": c(mode, -0.8)}, electrical=evidence(loop.now, 5.0))
+    depths = [d for _, d in loop.depth_changes("z")]
+    assert depths == [tracker.START_DEPTH_K, 0.0]  # one try, then a normal start
+    room = loop.state.zone("z")
+    assert room.start_depths[mode][0] == tracker.START_DEPTH_K / 2.0
+    need = house.Need(mode, 0.0, 0.1, 1.5, 0.8)
+    plant = tracker.Plant(frozenset())
+
+    def opens(at, plant=plant, **kw):
+        return tracker.first_depth_k(room, need, plant, at, holds=True, **kw)
+
+    assert opens(loop.now) == 1.0
+    assert opens(loop.now + tracker.START_RETRY_S) == 1.5  # the weather may differ by then
+    # No experiments for a room that falls fast, or beside a running compressor.
+    assert opens(loop.now, rate=-1.5) == 0.0
+    assert opens(loop.now, plant=tracker.Plant(frozenset({"other"}))) == 0.0
+
+
+@BOTH
+def test_a_gentle_start_that_compresses_is_kept(mode):
+    loop = off_room(mode, 0.1)
+    for i in range(7):
+        loop.tick({"z": c(mode, -0.8)}, electrical=evidence(loop.now, 5.0 if i < 2 else 400.0))
+    assert [d for _, d in loop.depth_changes("z")] == [tracker.START_DEPTH_K]
+    assert loop.state.zone("z").start_depths[mode] == (tracker.START_DEPTH_K, None)
+
+
+@BOTH
+@pytest.mark.parametrize(("gap", "anchors"), [(-1.5, 1), (2.0, 0), (3.0, 0)])
+def test_a_start_is_anchored_again_once_only_if_its_head_calls_too_hard(mode, gap, anchors):
+    """The first reading is air that stood in the head; its fan then corrects it."""
+    head = HeadObservation(
+        "climate.z", True, mode, mode, NOW, NOW, 22.0, 22.0, achieved_depth_k=gap
+    )
+    loop = off_room(mode, 0.1, heads=(head,))
+    for _ in range(7):
+        loop.tick({"z": c(mode, -0.8)}, electrical=evidence(loop.now, 400.0))
+    assert sum(cmd.anchor for _, cmd in loop.commands("z")) == anchors
+
+
+# -- the two futures ------------------------------------------------------------
+
+
+@BOTH
+def test_a_fast_room_hands_over_earlier_than_a_slow_one(mode):
+    def stopped_at(k_h, coast):
+        loop = two_rooms(mode, 0.0, 0.0, other_on=True)
+        loop.state.zone("a").coast_h = {mode: [coast]}
+        for i in range(400):
+            level = k_h * i / 60.0 - (1.0 if k_h > 1.0 else 0.0)
+            loop.tick({"a": c(mode, level), "b": TARGET})
+            if not loop.state.zone("a").on:
+                return level
+        raise AssertionError("never handed over")
+
+    slow, fast = stopped_at(0.3, 0.05), stopped_at(6.0, 0.05)
+    assert slow == pytest.approx(0.6, abs=0.1)  # just short of the 0.7 K edge
+    assert fast < slow - 0.1
+    assert fast + 6.0 * 0.05 <= 0.75  # what still arrives stays in the band
+    assert stopped_at(6.0, 0.0) > fast  # a room measured not to coast runs on
+
+
+@BOTH
+def test_on_and_off_are_predicted_apart_for_the_same_moment(mode):
+    loop = one_room(mode, 0.0)
+    for i in range(12):
+        loop.tick({"z": c(mode, 0.1 * i)})
+    room, zone_now = loop.state.zone("z"), loop.snapshot().zones[0]
+    need = house.Need.of(zone_now, (21.8, 23.2), TARGET, mode)
+    room.coast_h = {mode: [0.02, 0.02, 0.02]}
+    ahead = house.outlook(room, zone_now, need, loop.now)
+    pace = house.pace_k_h(zone_now, mode, loop.now)
+    assert pace > 4.0
+    assert ahead.on == pytest.approx(need.level + pace * house.COAST_S / 3600.0)
+    assert ahead.off == pytest.approx(need.level + pace * 0.02)
+
+
+@BOTH
+@pytest.mark.parametrize(
+    ("rise_k", "disturbance", "kept"),
+    [
+        (0.2, None, True),
+        (0.0, None, True),
+        (-0.1, None, True),
+        (0.2, "fan", False),
+        (0.2, "restart", False),
+    ],
+)
+def test_only_undisturbed_real_stops_teach_what_stopping_does(mode, rise_k, disturbance, kept):
+    """The branch not taken is never scored, and no rise is as much evidence as a rise."""
+    loop = one_room(mode, 0.0)
+    room = loop.state.zone("z")
+    template = loop.snapshot().zones[0]
+    band = (21.8, 23.2)
+
+    def seen(level, at, **kw):
+        now_zone = replace(template, temp=c(mode, level), evidence=None, **kw)
+        house.learn_coast(room, now_zone, house.Need.of(now_zone, band, TARGET, mode), at)
+
+    seen(0.5, NOW)
+    assert room.pace[2] == pytest.approx(c(mode, 0.5) * (1 if mode == MODE_HEAT else -1))
+    room.pace = (*room.pace[:3], 6.0)
+    room.on, room.since = False, NOW + 1.0
+    if disturbance == "fan":
+        room.fan_since = NOW + MINUTE
+    seen(0.9, NOW + 120.0, is_on=False, head_state="standby")  # a peak on the way: not read
+    assert room.coast_h == {}
+    seen(0.5 + rise_k, NOW + 302.0, is_on=disturbance == "restart", head_state="standby")
+    assert room.coast_h == ({mode: [pytest.approx(rise_k / 6.0, abs=1e-3)]} if kept else {})
+
+
 # -- 4. a start costs more than a gentle run -----------------------------------
 
 
@@ -265,6 +389,30 @@ def test_cooling_shares_only_through_a_coil_measured_colder_than_the_room():
     assert not fans(sharing(MODE_COOL, coil_c=21.0))
     assert fans(sharing(MODE_COOL, coil_c=10.0))
     assert not fans(sharing(MODE_HEAT, coil_c=24.0))  # a lukewarm coil warms nothing
+
+
+def barely_short(mode, short_k=0.1, served_k=0.0, minutes=30, **kw) -> Loop:
+    loop = two_rooms(mode, served_k, -0.7 - short_k, occupied=True, coil_c=35.0, **kw)
+    hold(loop, minutes, a=c(mode, served_k), b=c(mode, -0.7 - short_k))
+    return loop
+
+
+def head_starts(loop, zid="b"):
+    return [ts for ts, cmd in loop.commands(zid) if cmd.hvac_mode == MODE_HEAT]
+
+
+def test_a_barely_short_room_gets_the_fans_full_run_before_its_head():
+    loop = barely_short(MODE_HEAT)
+    assert fans(loop)[0] == NOW
+    assert head_starts(loop)[0] - NOW == fan_sharing.FAN_MIN_RUN_S
+    # It changed nothing: the next time the head does not wait for it.
+    assert loop.state.zone("b").fan_backoff is not None
+
+
+def test_the_fan_does_not_delay_a_clearly_short_room_or_a_handover():
+    assert head_starts(barely_short(MODE_HEAT, short_k=0.5))[0] == NOW
+    # ``a`` is about to reach its edge: waiting would stop and restart the compressor.
+    assert head_starts(barely_short(MODE_HEAT, served_k=0.75, minutes=2))[0] == NOW
 
 
 def test_no_fan_in_quiet_hours_or_for_an_empty_room():

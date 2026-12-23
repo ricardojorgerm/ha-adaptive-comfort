@@ -674,10 +674,15 @@ def test_warm_biased_room_sensor_leaves_the_room_cooler(season):
     """
     means = []
     for offset_k in (0.0, 0.3, 0.6, 1.0):
-        loop = _loop(season, forecaster=OracleForecast(), bed_sensor=SensorSpec(offset_k=offset_k))
-        loop.run(8 * HOUR)
-        bed = next(r for r in loop.score().zones["west"].rooms if r.room == "bed")
-        means.append(bed.mean_c)
+        runs = []
+        # One run also depends on where its cycles happen to fall; average several.
+        for seed in range(5):
+            sensor = SensorSpec(offset_k=offset_k, noise_k=0.02)
+            loop = _loop(season, forecaster=OracleForecast(), bed_sensor=sensor, seed=seed)
+            loop.run(8 * HOUR)
+            bed = next(r for r in loop.score().zones["west"].rooms if r.room == "bed")
+            runs.append(bed.mean_c)
+        means.append(sum(runs) / len(runs))
     # Whole control steps blur the order of near-equal means by under 0.1 K.
     assert all(b <= a + 0.1 for a, b in itertools.pairwise(means))
     assert means[0] - means[-1] > 0.3

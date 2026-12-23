@@ -17,22 +17,22 @@ from __future__ import annotations
 from collections.abc import Mapping
 
 from . import comfort, night
-from .house import FALLING_K_H, HousePlan
+from .house import FALLING_K_H, HousePlan, pace_k_h
 from .need import Need, recent, sign
 from .tick_context import COIL_DRY_S, Context
-from .tracker import room_rate
+from .tracker import RATE_WINDOW_S, TOO_FAST_K_H, room_rate
 from .types import MODE_COOL, MODE_HEAT, ControllerState, ZoneSnapshot, ZoneState
 
 FAN_MIN_RUN_S = 20.0 * 60.0  # the owner's choice: shorter nudges do nothing
+FAN_FIRST_MAX_K = 0.3  # further under than this a room gets its head at once
+HANDOVER_S = 10.0 * 60.0  # a head must run before the one it relieves may stop
 FAN_EFFECT_S = 45.0 * 60.0  # time the room needs to show the fan at work
 FAN_EFFECT_MIN_K = 0.1
 FAN_BACKOFF_S = 6 * 3600.0
 FAN_ASSIST_MIN_DEV_K = 0.3
 HOUSE_HELP_K = 0.3  # house air this far on the helpful side is worth moving
-TOO_FAST_K_H = 1.0  # a room falling this fast needs its head, not a fan
 WARM_COIL_S = 10.0 * 60.0  # a coil that just heated still holds useful warmth
 COIL_HELP_K = 5.0
-RATE_WINDOW_S = 1200.0
 
 
 def _house_air_k(zone: ZoneSnapshot, mode: str) -> float | None:
@@ -117,10 +117,44 @@ def _wants_fan(room: ZoneState, zone: ZoneSnapshot, need: Need, now: float) -> b
     if room.fan_since is not None:
         return need.level < need.aim or now - room.fan_since < FAN_MIN_RUN_S
     rate = room_rate(zone, need.mode, now - RATE_WINDOW_S, now)
+    if need.short_k > 0.0:
+        return rate is None or rate > -TOO_FAST_K_H
     if rate is None:
-        return need.short_k > 0.0
+        return False
     lands = need.level + rate * FAN_EFFECT_S / 3600.0
     return rate < -FALLING_K_H / 3 and rate > -TOO_FAST_K_H and lands < need.under
+
+
+def _bent_course(room: ZoneState, need: Need, side: float, now: float) -> bool:
+    """The room is measurably better off than the course it was on would have left it."""
+    if room.fan_ref is None:
+        return True
+    level, rate = room.fan_ref
+    expected = level + rate * (now - room.fan_since) / 3600.0
+    return side * (need.level - expected) >= FAN_EFFECT_MIN_K
+
+
+def _fan_first(
+    ctx: Context, room: ZoneState, zone: ZoneSnapshot, need: Need, plan: HousePlan
+) -> bool:
+    """A room barely under its edge gives the fan its full run before its head starts.
+
+    Not when every running room would, by running on, reach its own edge before
+    this head could relieve it: the compressor would stop and start again.
+    """
+    if plan.why.get(zone.zone_id) == "resume" or not -1e-9 <= need.short_k <= FAN_FIRST_MAX_K:
+        return False
+    if room.fan_since is not None and ctx.now - room.fan_since >= FAN_MIN_RUN_S:
+        if not _bent_course(room, need, 1.0, ctx.now):
+            room.fan_backoff = ctx.now  # it changed nothing: next time the head starts at once
+        return False
+    lead_h = HANDOVER_S / 3600.0
+    return any(
+        (n := plan.needs[z.zone_id]) is not None
+        and n.level + pace_k_h(z, n.mode, ctx.now) * lead_h < n.over
+        for z in ctx.zones
+        if z.zone_id in plan.runs and z.zone_id in plan.plant.on
+    )
 
 
 def _effective(room: ZoneState, zone: ZoneSnapshot, need: Need, side: float, now: float) -> bool:
@@ -129,21 +163,21 @@ def _effective(room: ZoneState, zone: ZoneSnapshot, need: Need, side: float, now
     ``fan_ref`` holds the reading and its speed when the run began: the fan must
     have bent that course toward comfort by a measurable amount.
     """
-    elapsed = now - room.fan_since
-    if elapsed < FAN_EFFECT_S or room.fan_ref is None:
+    if now - room.fan_since < FAN_EFFECT_S or room.fan_ref is None:
         return True
-    level, rate = room.fan_ref
-    hours = elapsed / 3600.0
-    if side * (need.level - (level + rate * hours)) >= FAN_EFFECT_MIN_K:
+    if _bent_course(room, need, side, now):
         room.fan_since = room.fan_since if side > 0.0 else now
-        room.fan_ref = room.fan_ref if side > 0.0 else (need.level, rate)
+        room.fan_ref = room.fan_ref if side > 0.0 else (need.level, room.fan_ref[1])
         return True
     room.fan_backoff = now
     return False
 
 
 def share_fans(ctx: Context, state: ControllerState, plan: HousePlan) -> Mapping[str, str]:
-    """Switched-off rooms to run fan-only, and the source each draws on."""
+    """Switched-off rooms to run fan-only, and the source each draws on.
+
+    A start the fan may still make unnecessary is held back in ``plan``.
+    """
     s, now = ctx.settings, ctx.now
     if not (s.multisplit and s.fan_assist and ctx.conditioning):
         return {}
@@ -153,7 +187,7 @@ def share_fans(ctx: Context, state: ControllerState, plan: HousePlan) -> Mapping
         room, need = state.zone(zid), plan.needs[zid]
         if (
             need is None
-            or zid in plan.runs
+            or (zid in plan.runs and not _fan_first(ctx, room, zone, need, plan))
             or zid in plan.plant.on
             or zid in state.shed
             or comfort.effective_zone_occupied(s, zone.occupied) is False
@@ -175,4 +209,6 @@ def share_fans(ctx: Context, state: ControllerState, plan: HousePlan) -> Mapping
             room.fan_ref = (need.level, rate)
         if _effective(room, zone, need, side, now):
             picked[zid] = source
+            if zid in plan.runs:
+                plan.decide(zid, None, "fan_first")
     return picked

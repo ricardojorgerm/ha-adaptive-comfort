@@ -22,6 +22,7 @@ from .head_depth import (
     GENTLE_DEPTH_K,
     clamp_depth,
     deepest_k,
+    quantize_depth,
     quantize_setpoint,
     set_depth,
 )
@@ -58,7 +59,10 @@ DRAW_MARGIN = 1.1  # within 10 % of the owner's minimum draw there is nothing to
 FLAT_STEPS_MAX = 4  # output raised this often without the reading moving at all
 
 START_SHORT_K = 0.4  # clearly under-conditioned: start with a gentle request
-START_PROVEN_MAX_K = 1.0
+START_DEPTH_K = 2.0  # otherwise well past the reading; halved each time nothing starts
+TOO_FAST_K_H = 1.0  # a room falling this fast needs its head, not a fan or a trial
+RATE_WINDOW_S = 1200.0
+START_SETTLE_S = 180.0  # the head's fan has replaced the stagnant air at its sensor
 START_RETRY_S = 7 * 86400.0
 HEAD_REANCHOR_MIN_S = 60.0
 HOLD_RETRY_MAX_S = 1800.0  # longest wait between retries of a failed hold send
@@ -224,38 +228,53 @@ def lowest_output(
 
 
 def learn_from_plant(room: ZoneState, zid: str, mode: str, plant: Plant, now: float) -> None:
-    """Attribute a proven stop or start of the compressor to a head running alone."""
-    if not plant.solo(zid):
-        return
-    if plant.stopped and room.last_less is not None:
+    """Attribute a proven stop or start of the compressor to the head that caused it.
+
+    Only a head running alone can have stopped or started it; when several
+    asked and nothing started, none of their requests was enough.
+    """
+    solo = plant.solo(zid)
+    if solo and plant.stopped and room.last_less is not None:
         ts, gap = room.last_less
         if recent(ts, now, CUTOFF_WINDOW_S):
             room.cutoff = (mode, now, gap)
         room.last_less = None
-    if room.start_trial is not None and (plant.idle or plant.compressing):
-        tried, room.start_trial = room.start_trial, None
-        proven, failed = room.start_depths.get(mode, (0.0, None))
-        room.start_depths[mode] = (
-            (max(0.0, tried - DEPTH_STEP_K), now) if plant.idle else (max(proven, tried), failed)
-        )
+    if room.start_trial is None or not (plant.idle or plant.compressing):
+        return
+    tried, room.start_trial = room.start_trial, None
+    depth, failed = room.start_depths.get(mode, (0.0, None))
+    if plant.idle:
+        room.start_depths[mode] = (quantize_depth(tried / 2.0), now)
+    elif solo:
+        room.start_depths[mode] = (max(depth, tried), failed)
 
 
 def first_depth_k(
-    room: ZoneState, need: Need | None, plant: Plant, now: float, *, holds: bool
+    room: ZoneState,
+    need: Need | None,
+    plant: Plant,
+    now: float,
+    *,
+    holds: bool,
+    rate: float | None = None,
 ) -> float:
-    """Depth a start opens with: a positive one only where it proved to start the compressor."""
+    """Depth a start opens with: the gentlest that has not failed to start the compressor.
+
+    A head joining a running compressor starts nothing: it opens at its reading,
+    where it is served at once. So does a room falling too fast to wait and see.
+    """
     if need is None:
         return 0.0
     if need.short_k > START_SHORT_K:
         return GENTLE_DEPTH_K
-    if plant.on or not holds:
+    if plant.on or not holds or (rate is not None and rate <= -TOO_FAST_K_H):
         return 0.0
-    proven, failed = room.start_depths.get(need.mode, (None, None))
-    if proven is None:
-        return 0.0
+    proven, failed = room.start_depths.get(need.mode, (0.0, None))
+    if failed is None:
+        return START_DEPTH_K
     if recent(failed, now, START_RETRY_S):
         return proven
-    return min(proven + DEPTH_STEP_K, START_PROVEN_MAX_K)
+    return min(proven + DEPTH_STEP_K, START_DEPTH_K)
 
 
 # -- the step rule -------------------------------------------------------------
@@ -340,9 +359,18 @@ def track(
     now = ctx.now
     note: dict = {"action": "wait", "reason": "same_sample"}
     changed = starting
+    anchor = False
     if starting:
-        depth = first_depth_k(room, need, plant, now, holds=ctx.settings.park_learning)
+        depth = first_depth_k(
+            room,
+            need,
+            plant,
+            now,
+            holds=ctx.settings.park_learning,
+            rate=room_rate(zone, mode, now - RATE_WINDOW_S, now),
+        )
         room.start_trial = None if plant.on else depth
+        room.opening = depth > 0.0
         set_depth(room, HeadSetting(depth), now, zone.temp)
         note = {"action": "start", "reason": run.reason}
     elif room.setting is None:
@@ -355,11 +383,20 @@ def track(
     elif room.depth_changed_ts is None:
         room.depth_changed_ts, room.ref_temp = now, zone.temp
         note = {"action": "adopt", "reason": "await_evidence"}
+    elif ctx.snap.adapt and room.opening and now - room.depth_changed_ts >= START_SETTLE_S:
+        room.opening = False
+        gaps = [h.achieved_depth_k for h in zone.heads if h.achieved_depth_k is not None]
+        if gaps and min(gaps) <= room.setting.depth_k - DEPTH_STEP_K:
+            # The reading moved toward the room: the frozen setpoint asks for too much.
+            changed = anchor = True
+            set_depth(room, HeadSetting(room.setting.depth_k), now, zone.temp)
+        note = {"action": "anchor" if anchor else "wait", "reason": "reading_settled"}
     elif ctx.snap.adapt:
         setting, note = _decide(ctx, room, zone, need, run, mode, plant)
         changed = setting != room.setting
         if changed:
             _remember_step(room, zone, note["action"], now)
+            room.opening = False
             set_depth(room, setting, now, zone.temp)
     out.diag.setdefault("modulation", {})[zone.zone_id] = {
         "role": run.reason,
@@ -367,7 +404,7 @@ def track(
         **note,
     }
     if changed or _refresh_due(room, zone, now):
-        out.send(_command(zone.zone_id, mode, run, room.setting))
+        out.send(_command(zone.zone_id, mode, run, room.setting, anchor))
 
 
 def _decide(
@@ -404,6 +441,9 @@ def _decide(
     silent = plant.idle and setting.depth_k > GENTLE_DEPTH_K and resp.source != "await_report"
     if silent and need.level < need.aim - AIM_TOLERANCE_K:
         # A gentle request restarts it; asking for more meanwhile would restart it hard.
+        failed = room.start_depths.get(mode, (0.0, None))[1]
+        if setting.depth_k > 0.0 and failed is not None and failed >= (room.since or 0.0):
+            return result(HeadSetting(0.0), "more", "start_failed")  # the room has waited enough
         direction, reason = 1, "no_compression"
     elif not resp.ready:
         evidence["next_s"] = round(max(0.0, resp.wait_s - resp.elapsed_s))
@@ -446,11 +486,13 @@ def _remember_step(room: ZoneState, zone: ZoneSnapshot, action: str, now: float)
 # -- sending -------------------------------------------------------------------
 
 
-def _command(zid: str, mode: str, run: Run, setting: HeadSetting) -> Command:
+def _command(zid: str, mode: str, run: Run, setting: HeadSetting, anchor: bool = False) -> Command:
     depth = setting.depth_k
     if depth > 0.0:
         offset = setting.offset_k if setting.trim_k else None
-        return Command(zid, mode, None, run.reason, head_depth_k=depth, hold_offset_k=offset)
+        return Command(
+            zid, mode, None, run.reason, head_depth_k=depth, hold_offset_k=offset, anchor=anchor
+        )
     # The room setpoint only serves a head that lost its internal reading.
     return Command(zid, mode, quantize_setpoint(run.aim_c), run.reason, head_depth_k=depth)
 

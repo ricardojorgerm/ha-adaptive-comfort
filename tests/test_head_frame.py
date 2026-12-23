@@ -212,3 +212,13 @@ def test_a_coarse_device_is_not_reanchored_by_a_wobbling_reading():
     for internal in (22.95, 23.05, 22.9, 23.1):
         assert not annotate(obs(internal, sp=target.device_sp_c), target, coarse).reanchor_due
     assert annotate(obs(24.5, sp=target.device_sp_c), target, coarse).reanchor_due
+
+
+@pytest.mark.parametrize("mode", [MODE_COOL, MODE_HEAT])
+def test_an_anchoring_hold_takes_each_heads_present_reading(mode):
+    sign = 1.0 if mode == MODE_COOL else -1.0
+    limits = DeviceLimits()
+    before = translate(hold(mode, 2.0), obs(24.0, mode), None, limits, 22.0)
+    again = Command("z", mode, None, head_depth_k=2.0, anchor=True)
+    after = translate(again, obs(22.0, mode), before, limits, 22.0)
+    assert after.frozen and after.device_sp_c == 22.0 + sign * 2.0

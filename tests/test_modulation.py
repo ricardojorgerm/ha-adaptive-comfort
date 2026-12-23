@@ -570,7 +570,7 @@ def test_predictive_start_uses_response_lead_and_requires_trust(mode, sign):
         decision = controller.tick(snap, loop.state)
         assert bool(decision.commands) == starts
         if starts:
-            assert decision.commands[0].head_depth_k == 0.0  # not short yet
+            assert decision.commands[0].head_depth_k == tracker.START_DEPTH_K  # not short yet
 
 
 @pytest.mark.parametrize(("mode", "temp"), [(MODE_COOL, 23.6), (MODE_HEAT, 21.4)])

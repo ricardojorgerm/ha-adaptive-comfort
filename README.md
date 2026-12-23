@@ -144,7 +144,7 @@ With **auto regime** on, the controller picks `ventilate` / `continuous` / `cycl
 
 With **Tracking** on, the controller adjusts each head's setpoint relative to its internal temperature. Negative depth requests more output, zero matches the internal reading, and positive depth eases off. A head can cross zero and stay on. The existing “park” names remain in Home Assistant for compatibility.
 
-Ordinary starts request a gentle 0.5 K chase. The controller normally waits 8 minutes for a response, or 5–14 minutes once it has learned the equipment timing, before adjusting by 0.5 K. A steady room can keep its current setting. An ordinary predictive start needs a trusted forecast of an imminent breach. Deliberate efficiency timing and validated planner decisions can start earlier.
+A room clearly outside its band starts with a gentle 0.5 K request. A room only just outside starts lower still, and first gets the fan alone for 20 minutes when another running head can help. Each room learns how low a start still works, and how much it keeps moving after its heads stop, so that it stops in time. The controller normally waits 8 minutes for a response, or 5–14 minutes once it has learned the equipment timing, before adjusting by 0.5 K. A steady room can keep its current setting. An ordinary predictive start needs a trusted forecast of an imminent breach. Deliberate efficiency timing and validated planner decisions can start earlier.
 
 In heating, a running head already at +3 K can ease off by a final 0.5 K if the room is warming too quickly toward its upper comfort limit. The 3.5 K offset is measured from the head’s frozen reference when the hold began. Starts and cooling stay capped at +3 K.
 

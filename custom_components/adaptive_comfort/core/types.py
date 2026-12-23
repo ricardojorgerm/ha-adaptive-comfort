@@ -460,6 +460,8 @@ class Command:
     # sit from its anchor, when that differs from the depth
     # (``HeadSetting.offset_k``).
     hold_offset_k: float | None = None
+    # Take a fresh reference for a positive hold from each head's reading.
+    anchor: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -523,10 +525,17 @@ class ZoneState:
     last_less: tuple[float, float] | None = None
     cutoff: tuple[str, float, float] | None = None
     flat_steps: int = 0  # steps to more output the reading never answered
-    # Depth the running start was opened with, until the compressor answers,
-    # and per mode the deepest that worked with the last failure's time.
+    # Depth the running start was opened with, until the compressor answers, and
+    # per mode the depth to open with next and when one last started nothing.
     start_trial: float | None = None
     start_depths: dict[str, tuple[float, float | None]] = field(default_factory=dict)
+    # A start's frozen setpoint rests on a reading its own fan has yet to correct.
+    opening: bool = False
+
+    # Last (mode, when, level, speed) of the run, and per mode the hours of that
+    # speed the room still moved after recent stops.
+    pace: tuple[str, float, float, float] | None = None
+    coast_h: dict[str, list[float]] = field(default_factory=dict)
 
     covered_since: float | None = None  # a neighbour was given until a deadline
     paused_ts: float | None = None  # a power limit interrupted this run
@@ -585,6 +594,10 @@ _STORED = {
         lambda v: {
             str(m): (float(d), None if ts is None else float(ts)) for m, (d, ts) in v.items()
         },
+    ),
+    "zone_coast_h": (
+        "coast_h",
+        lambda v: {str(m): [float(h) for h in hours] for m, hours in v.items()},
     ),
     "zone_paused_ts": ("paused_ts", float),
     "zone_last_cool": ("last_cool", float),

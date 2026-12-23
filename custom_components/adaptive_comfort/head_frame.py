@@ -77,7 +77,7 @@ def translate(
     internal = obs.internal_c
     if depth is not None and depth > 0.0:
         offset = depth if command.hold_offset_k is None else float(command.hold_offset_k)
-        if frozen is not None and frozen.frozen and frozen.mode == mode:
+        if frozen is not None and frozen.frozen and frozen.mode == mode and not command.anchor:
             # One number moves the frozen setpoint, whether the controller
             # changed the depth or only shifted the hold.
             step = offset - frozen.hold_offset_k

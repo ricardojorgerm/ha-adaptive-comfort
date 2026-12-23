@@ -203,6 +203,8 @@ def test_quiet_night_banks_conditioning_hold_edge_before_night():
     east = make_zone("east", 22.6, occupied=False)
     snap = make_snapshot([bed, east], settings, local_hour=20.5)
     state = warmed_state([bed, east])
+    # Only a request at the reading carries a room setpoint; a gentler one failed here.
+    state.zone("bed").start_depths = {MODE_COOL: (0.0, snap.now_ts)}
     decision = controller.tick(snap, state)
     by_zone = {c.zone_id: c for c in decision.commands}
     assert by_zone["bed"].hvac_mode == MODE_COOL

@@ -16,6 +16,7 @@ from . import comfort, night
 from .need import Need, forecast_shortfall, recent, running, sign, wants_run
 from .tick_context import Context
 from .tracker import (
+    RATE_WINDOW_S,
     Plant,
     Run,
     learn_from_plant,
@@ -39,7 +40,12 @@ from .types import (
 START_DELAY_S = 240.0
 MIN_RUN_S = 600.0  # a joining head runs at least this long
 STOP_EARLY_K = 0.1  # a room another head can take over stops just short of its edge
-CYCLE_EARLY_K = 0.15  # heat still in the coil arrives after a cycling stop
+COAST_S = 300.0  # coil heat has reached the room by then: when both futures are read
+COAST_PRIOR_H = 2.0 / 60.0  # until this room's own stops say
+COAST_KEPT = 5
+COAST_MAX_H = 0.25
+COAST_MIN_K_H = 1.0  # slower rooms coast by less than their readings resolve
+PACE_WINDOW_S = 600.0
 OVERRUN_K = 0.3  # past the edge even with output left to give up: stop anyway
 FALLING_K_H = 0.15
 # A neighbour may bring a room back within this fixed time; watching it longer
@@ -52,7 +58,6 @@ RESTART_SOON_H = 2.0  # a stop this short was not worth it
 QUIET_KEPT = 5
 QUIET_NEEDED = 3
 SETTLED_RUN_S = 3 * 3600.0  # a cycling run this long shows the load sustains it
-RATE_WINDOW_S = 1200.0
 
 
 @dataclass
@@ -162,6 +167,69 @@ def _spare_k(ctx: Context, state: ControllerState, zone: ZoneSnapshot, need: Nee
     return max(0.0, min(s.vacant_allowance_k, outer - need.over))
 
 
+# -- the two futures of a run -------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Outlook:
+    """A running room's level ``COAST_S`` from now if its heads keep on, and if they stop."""
+
+    on: float
+    off: float
+
+
+def pace_k_h(zone: ZoneSnapshot, mode: str, now: float) -> float:
+    """Measured speed for predicting: the plain estimate, zero when it is only noise.
+
+    ``room_rate`` leans toward zero, which suits deciding on a step but would
+    place every prediction too low.
+    """
+    trend = (
+        None if zone.evidence is None else zone.evidence.trend(since=now - PACE_WINDOW_S, now=now)
+    )
+    if trend is None or abs(trend.slope_k_h) <= trend.sigma_k_h:
+        return 0.0
+    return sign(mode) * trend.slope_k_h
+
+
+def outlook(room: ZoneState, zone: ZoneSnapshot, need: Need, now: float) -> Outlook:
+    """Running on continues the measured speed; stopping leaves only what coasts in.
+
+    The two are learned apart: the speed from this run, the coasting only from
+    stops that happened (``learn_coast``). A falling room gets no credit from either.
+    """
+    pace = pace_k_h(zone, need.mode, now)
+    kept = room.coast_h.get(need.mode)
+    coast_h = min(max(median(kept), 0.0), COAST_MAX_H) if kept else COAST_PRIOR_H
+    return Outlook(
+        need.level + pace * COAST_S / 3600.0,
+        need.level + max(pace, 0.0) * coast_h,
+    )
+
+
+def learn_coast(room: ZoneState, zone: ZoneSnapshot, need: Need | None, now: float) -> None:
+    """Measure what a real, undisturbed stop still brought.
+
+    Read once at a fixed delay, never at the peak: the highest of several noisy
+    readings is always too high. A stop cut short by a restart or a fan says
+    nothing and is dropped, not counted as zero.
+    """
+    if need is None:
+        room.pace = None
+        return
+    if room.on:
+        room.pace = (need.mode, now, need.level, pace_k_h(zone, need.mode, now))
+        return
+    if room.pace is None or now - (room.since or now) < COAST_S:
+        return
+    (mode, ts, level, pace), room.pace = room.pace, None
+    disturbed = zone.is_on or room.fan_since is not None or zone.head_state == "fan_only"
+    timely = now - ts <= COAST_S + 180.0
+    if mode == need.mode and timely and not disturbed and pace >= COAST_MIN_K_H:
+        hours = round((need.level - level) / pace, 4)
+        room.coast_h[mode] = [*room.coast_h.get(mode, []), hours][-COAST_KEPT:]
+
+
 # -- who asks ------------------------------------------------------------------
 
 
@@ -269,17 +337,19 @@ def _stop_reason(
     rate = room_rate(zone, mode, since, now)
     if rate is not None and rate < -FALLING_K_H:
         return None
+    # Heat already on its way arrives whatever is decided now.
+    excess_k = outlook(room, zone, need, now).off - need.over
     others = [z for z in ctx.zones if z.zone_id in plan.runs and z.zone_id != zid and z.is_on]
     if others and ctx.settings.coordination:
         long_enough = now - (room.since or 0.0) >= MIN_RUN_S
-        return "handed_over" if long_enough and need.excess_k >= -STOP_EARLY_K else None
+        return "handed_over" if long_enough and excess_k >= -STOP_EARLY_K else None
     lowest = lowest_output(ctx.snap, room, zone, mode, plan.plant)
-    if economy and need.excess_k >= -CYCLE_EARLY_K:
+    if economy and excess_k >= -STOP_EARLY_K:
         return "cycled"
     if suffering and lowest and need.level > need.aim:
         return "neighbour_overconditioned"
     spare = _spare_k(ctx, state, zone, need)
-    if need.excess_k >= spare + OVERRUN_K or (lowest and need.excess_k >= spare):
+    if excess_k >= spare + OVERRUN_K or (lowest and excess_k >= spare):
         if lowest and not others:
             state.cycling = mode  # proven: the lowest output is still too much
         return "overconditioned"
@@ -303,6 +373,7 @@ def decide(
     if ctx.snap.adapt:
         _observe_quiet(ctx, state)
         for zone in ctx.zones:
+            learn_coast(state.zone(zone.zone_id), zone, needs[zone.zone_id], now)
             if zone.zone_id in plant.on:
                 mode = _mode_of(ctx, zone)
                 learn_from_plant(state.zone(zone.zone_id), zone.zone_id, mode, plant, now)
@@ -373,6 +444,16 @@ def decide(
             plan.decide(zid, run(zone, reason))
     diag["strategy"] = "cycling" if economy else "continuous"
     diag["plant_idle"] = plant.idle
+    diag["outlook"] = {
+        z.zone_id: {
+            "if_on_c": round(abs(ahead.on), 2),
+            "if_off_c": round(abs(ahead.off), 2),
+            "stops_measured": len(state.zone(z.zone_id).coast_h.get(need.mode, [])),
+        }
+        for z in on
+        if (need := needs[z.zone_id]) is not None
+        for ahead in [outlook(state.zone(z.zone_id), z, need, now)]
+    }
     return plan
 
 

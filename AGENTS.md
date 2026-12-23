@@ -311,13 +311,21 @@ The owner's rules. `tests/test_core_truths.py` enforces them; do not trade them 
   A frozen setpoint only ever moves by the step (`HeadSetting.trim_k` carries the
   difference between depth and offset); when its head already calls, it is raised by one
   step rather than re-anchored past the reading.
-  **Starts** (`first_depth_k`): −0.5 when clearly short, else 0, and a positive depth only
-  where it proved to start the compressor (`start_depths`).
+  **Starts** (`first_depth_k`): −0.5 when clearly short. A barely short room that starts the
+  compressor opens at +2 (`START_DEPTH_K`). If nothing compresses for `START_DELAY_S` it goes
+  straight to 0 and the next start tries half as deep (`start_depths`, retried deeper after
+  7 days). A room falling ≥1 K/h, or joining a running compressor, opens at 0. Three
+  minutes into a start the hold is anchored once more (`Command.anchor`) if its head calls
+  harder than asked: the first reading was air standing in the head.
   An unchanged positive depth is re-sent only after a failed delivery, on spacing that
   doubles up to `HOLD_RETRY_MAX_S`. Same-sample callbacks (`snap.adapt` False) never step.
   After a restart the running depth is adopted and observed for one wait.
 - **When a run ends** (`house._stop_reason`): never while the room falls. With another head
-  running it hands over just short of its edge. Alone it continues while output can still go
+  running it hands over just short of its edge. Edges are judged on `outlook().off`: where
+  the room ends up if stopped now, its level plus `pace × coast_h`. `coast_h` is learned
+  per room and direction (`learn_coast`) only from real stops left undisturbed, read at a
+  fixed `COAST_S` (never the peak), zero and negative rises included. `outlook().on` is the
+  same moment if it keeps running. Never score the branch not taken (diag: `outlook`). Alone it continues while output can still go
   lower; past the edge at its lowest output it stops and the house switches to cycling
   (`ControllerState.cycling`) until a run settles for 3 h or needs a −1 K request. A cycling
   run goes to near the far edge, so pauses are long. An unoccupied room may go up to
@@ -330,8 +338,10 @@ The owner's rules. `tests/test_core_truths.py` enforces them; do not trade them 
 - **Fan sharing** (`fan_sharing.py`): another running head keeps refrigerant in switched-off
   coils. In heating an unmeasured coil counts as warm; in cooling only a coil *measured*
   ≥5 K colder than the room counts. House air needs a learned mixing link and a neighbour
-  that can spare it (and is not itself past the same edge). It starts on a falling trend
-  before the edge, runs ≥20 min, is judged after 45 min against the course it began on, and
+  that can spare it (and is not itself past the same edge). A room at most
+  0.3 K short waits for the fan's full run before its head starts (`fan_first`), unless
+  every running room would reach its own edge first and strand the compressor. It starts on
+  a falling trend before the edge, runs ≥20 min, is judged after 45 min against the course it began on, and
   backs off 6 h without a gain. Never in quiet hours or an empty room, and never moving
   house air over a wet coil.
 - **Room evidence protects every comfort decision.** Control reads

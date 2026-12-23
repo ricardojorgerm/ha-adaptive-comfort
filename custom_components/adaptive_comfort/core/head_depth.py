@@ -53,6 +53,7 @@ def release_hold(state: ControllerState, zid: str) -> None:
     room.setting = room.depth_changed_ts = room.ref_temp = room.last_setpoint = None
     room.last_less = None
     room.flat_steps = 0
+    room.opening = False
 
 
 def quantize_setpoint(

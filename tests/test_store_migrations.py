@@ -227,7 +227,7 @@ def as_08af5f6(saved: dict) -> dict:
     controller = saved["controller"]
     for key in ("cycling", "quiet_h", "quiet_since"):
         controller.pop(key, None)
-    for name in ("cutoff", "fan_since", "fan_start", "paused_ts", "start_depths"):
+    for name in ("coast_h", "cutoff", "fan_since", "fan_start", "paused_ts", "start_depths"):
         controller.pop(f"zone_{name}", None)
     controller |= {f"zone_{name}": {} for name in RETIRED_ZONE_MAPS}
     controller |= {"anchor_zone": None, "anchor_since": 0.0, "sibling_sustain": {}}
