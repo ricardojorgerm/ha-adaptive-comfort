@@ -1,43 +1,47 @@
-"""Contracted-power shedding, and withdrawing what it removes from a selection."""
+"""Contracted-power shedding: pause heads over the limit, resume with real headroom."""
 
 from __future__ import annotations
 
-from collections.abc import Collection
-
 from . import power
-from .band_edges import _comfort_error
-from .selection import _record_selection
-from .tick_context import _Context, _Selection
-from .types import (
-    ControllerState,
-)
+from .house import room_need
+from .tick_context import Context
+from .types import ControllerState, ZoneSnapshot
 
 SHED_ACTION_SPACING_S = 30.0
 SHED_URGENT_SPACING_S = 3.0
 
 
-def _restore_one(ctx: _Context, state: ControllerState, p_demand: float | None) -> None:
-    """Restore the neediest shed zone when headroom allows."""
-    s = ctx.settings
-    restorable = sorted(
-        (z for z in ctx.zones if z.zone_id in state.shed),
-        key=lambda z: -_comfort_error(z, ctx.bands.centers[z.zone_id], ctx.mode),
-    )
-    for zone in restorable:
-        if power.restore_allowed(p_demand, s.limit_w, s.shed_restore_pct, zone.draw_w):
+def _shortfall_k(ctx: Context, zone: ZoneSnapshot) -> float:
+    """How much conditioning the room still wants before its aim."""
+    need = room_need(ctx, zone)
+    return 0.0 if need is None else max(0.0, need.aim - need.level)
+
+
+def _restore_one(ctx: Context, state: ControllerState, p_demand: float | None) -> None:
+    """Restore the neediest shed zone when headroom allows.
+
+    With the compressor stopped the first head back restarts it, so the
+    headroom must hold the learned start draw, not the gentle running draw.
+    """
+    s, snap = ctx.settings, ctx.snap
+    restarting = snap.electrical is not None and snap.electrical.compressing is False
+    waiting = [z for z in ctx.zones if z.zone_id in state.shed]
+    for zone in sorted(waiting, key=lambda z: -_shortfall_k(ctx, z)):
+        draw = zone.draw_w
+        if restarting and snap.start_draw_w is not None:
+            draw = max(draw or 0.0, snap.start_draw_w)
+        if power.restore_allowed(p_demand, s.limit_w, s.shed_restore_pct, draw):
             del state.shed[zone.zone_id]
             state.last_shed_action = ctx.now
             return
 
 
-def _update_shedding(ctx: _Context, state: ControllerState) -> bool:
+def update_shedding(ctx: Context, state: ControllerState) -> bool:
     """Shed or restore one step of contracted-power load (overrides everything).
 
     Returns whether shedding was active this tick.
     """
-    s = ctx.settings
-    snap = ctx.snap
-    now = ctx.now
+    s, snap, now = ctx.settings, ctx.snap, ctx.now
     if not s.shedding_enabled:
         state.shed.clear()
         return False
@@ -53,40 +57,11 @@ def _update_shedding(ctx: _Context, state: ControllerState) -> bool:
         return active
     candidates = sorted(
         (z for z in ctx.zones if state.zone(z.zone_id).on and z.zone_id not in state.shed),
-        key=lambda z: (
-            z.occupied is not False,
-            _comfort_error(z, ctx.bands.centers[z.zone_id], ctx.mode),
-        ),
+        key=lambda z: (z.occupied is not False, _shortfall_k(ctx, z)),
     )
     victims = candidates if snap.shed_urgent else candidates[:1]
     for victim in victims:
         state.shed[victim.zone_id] = now
+        state.zone(victim.zone_id).paused_ts = now
         state.last_shed_action = now
     return active or bool(victims)
-
-
-def _withdraw(sel: _Selection, ids: Collection[str], want_on: dict[str, bool]) -> _Selection:
-    for zid in ids:
-        want_on[zid] = False
-    return sel.without(ids)
-
-
-def _withdraw_shed_and_overshoot(
-    ctx: _Context,
-    state: ControllerState,
-    sel: _Selection,
-    want_on: dict[str, bool],
-    diag: dict,
-) -> _Selection:
-    """Shed zones leave every role; an overshooting Tevap coil rolls all Tevap back."""
-    sel = _withdraw(sel, set(state.shed), want_on)
-    state.tevap_active = set(sel.tevap_ids)
-    walking = [zid for zid, over in ctx.overshoot.items() if over]
-    if walking:
-        diag["depth_overshoot_walk"] = walking
-    if any(ctx.overshoot[zid] for zid in sel.tevap_ids):
-        state.tevap_blocked = True
-        sel = _withdraw(sel, sel.tevap_ids, want_on)
-        state.tevap_active = set()
-    _record_selection(diag, sel, state)
-    return sel

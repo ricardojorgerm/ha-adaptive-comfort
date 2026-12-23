@@ -48,27 +48,23 @@ LAYERS = {
     # Decisions and advice built on the model.
     "planner": {
         "advice",
-        "anchor",
-        "band_edges",
         "comfort",
-        "conditioning",
         "controller",
         "cop_timing",
         "daily",
-        "demand",
         "election",
-        "fan_assist",
-        "free_ride",
-        "hold_limits",
-        "holds",
-        "modulation",
+        "fan_sharing",
+        "house",
+        "need",
+        "night",
         "plan_seam",
         "planning",
-        "quiet_night",
         "regime",
-        "selection",
         "shedding",
+        "strategy",
         "tick_context",
+        "tracker",
+        "windows",
     },
     # Head command paths, signed depth and equipment guards.
     "actuator": {"direction", "head_depth", "heads", "plant"},
@@ -171,3 +167,17 @@ def test_core_direct_imports(module):
     for name in _imports(tree):
         assert not forbidden.intersection(name.split(".")), name
         assert not name.startswith("custom_components.") or name.startswith(PACKAGE), name
+
+
+def test_only_the_tracker_sets_how_far_a_running_head_is_set():
+    """One rule moves every running head; nothing else may write its setting."""
+    writers = set()
+    for stem in MODULES:
+        for node in ast.walk(_tree(stem)):
+            if isinstance(node, ast.Call) and getattr(node.func, "id", "") == "set_depth":
+                writers.add(stem)
+            targets = node.targets if isinstance(node, ast.Assign) else []
+            if any(isinstance(t, ast.Attribute) and t.attr == "setting" for t in targets):
+                writers.add(stem)
+    # head_depth holds the writer itself; types restores a stored setting.
+    assert writers - {"head_depth", "types"} == {"tracker"}

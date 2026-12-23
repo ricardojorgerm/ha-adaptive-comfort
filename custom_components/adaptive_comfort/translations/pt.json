@@ -181,6 +181,10 @@
   },
   "entity": {
     "select": {
+      "night_noise": {
+        "name": "Ruído noturno",
+        "state": { "normal": "Normal", "quieter": "Mais silencioso", "silent": "Silencioso" }
+      },
       "predictive_control": {
         "name": "Controlo preditivo",
         "state": {
@@ -314,23 +318,20 @@
       },
       "learning_progress": { "name": "Progresso da aprendizagem" },
       "allocated_power": { "name": "Potência AC atribuída" },
+      "comfort_band_min": { "name": "Mínimo da banda de conforto" },
+      "comfort_band_max": { "name": "Máximo da banda de conforto" },
       "head_internal_temp": { "name": "Temperatura interna da cabeça" },
       "zone_want": {
         "name": "Desejo",
         "state": {
           "off": "Desligado",
-          "demand": "Procura",
-          "helper": "Auxiliar",
-          "anchor": "Âncora",
-          "free_ride": "Boleia"
+          "demand": "Procura"
         }
       },
       "control_state": {
         "name": "Ação",
         "state": {
           "off": "Desligado",
-          "demand": "Procura",
-          "helper": "Auxiliar",
           "park": "Park",
           "runout": "A terminar ciclo",
           "fan_assist": "Ventilação auxiliar",
@@ -339,7 +340,6 @@
           "manual": "Manual"
         }
       },
-      "track_delta": { "name": "Profundidade de tracking" },
       "park_classification": {
         "name": "Classificação de park",
         "state": { "unknown": "Desconhecido", "idle": "Idle", "residual": "Residual" }
@@ -365,7 +365,8 @@
       "contracted_kva": { "name": "Potência contratada" },
       "shed_start": { "name": "Limite para iniciar limitação" },
       "shed_restore": { "name": "Limite para repor conforto" },
-      "adaptive_blend": { "name": "Peso da adaptação sazonal" },
+      "vacant_allowance": { "name": "Climatização extra permitida em divisões vazias" },
+      "weather_band": { "name": "Banda extra pelo clima (até)" },
       "comfort_offset": { "name": "Desvio de conforto" },
       "fan_floor_per_head": { "name": "Piso de ventilador por cabeça aberta" },
       "min_heat_draw": { "name": "Consumo mínimo em aquecimento (contínuo)" },
@@ -383,11 +384,10 @@
       "park_learning": { "name": "Aprendizagem de comportamento em park" },
       "auto_regime": { "name": "Regime automático (ventilar / contínuo / ciclos)" },
       "night_ventilate": { "name": "Prioridade à ventilação noturna (ar exterior fresco)" },
-      "prefer_continuous": { "name": "Preferir contínuo (cabeça âncora carrega a casa)" },
+      "prefer_continuous": { "name": "Preferir continuar a baixa potência, até aprender" },
       "window_suggest": { "name": "Aguardar ventilação manual" },
       "manual_control": { "name": "Controlo manual (pausar adaptativo)" },
-      "zone_enabled": { "name": "Zona ativa" },
-      "zone_quiet_night": { "name": "Preferir climatizar outras zonas à noite" }
+      "zone_enabled": { "name": "Zona ativa" }
     }
   }
 }

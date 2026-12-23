@@ -181,6 +181,10 @@
   },
   "entity": {
     "select": {
+      "night_noise": {
+        "name": "Night noise",
+        "state": { "normal": "Normal", "quieter": "Quieter", "silent": "Silent" }
+      },
       "predictive_control": {
         "name": "Predictive control",
         "state": {
@@ -332,6 +336,12 @@
       "allocated_power": {
         "name": "Allocated AC power"
       },
+      "comfort_band_min": {
+        "name": "Comfort band minimum"
+      },
+      "comfort_band_max": {
+        "name": "Comfort band maximum"
+      },
       "head_internal_temp": {
         "name": "Head internal temperature"
       },
@@ -339,8 +349,6 @@
         "name": "Action",
         "state": {
           "off": "Off",
-          "demand": "Demand",
-          "helper": "Helper",
           "park": "Parked",
           "runout": "Run-out",
           "fan_assist": "Fan assist",
@@ -348,9 +356,6 @@
           "conditioning": "Conditioning",
           "manual": "Manual"
         }
-      },
-      "track_delta": {
-        "name": "Tracking depth"
       },
       "park_classification": {
         "name": "Park classification",
@@ -380,10 +385,7 @@
         "name": "Want",
         "state": {
           "off": "Off",
-          "demand": "Demand",
-          "helper": "Helper",
-          "anchor": "Anchor",
-          "free_ride": "Free ride"
+          "demand": "Demand"
         }
       },
       "learning_status": {
@@ -462,8 +464,9 @@
       "shed_restore": {
         "name": "Shed restore threshold"
       },
-      "adaptive_blend": {
-        "name": "Seasonal adaptation weight"
+      "vacant_allowance": { "name": "Extra conditioning allowed in empty rooms" },
+      "weather_band": {
+        "name": "Extra band for the weather (up to)"
       },
       "comfort_offset": {
         "name": "Comfort offset"
@@ -513,16 +516,13 @@
         "name": "Night outdoor gating (prefer free cooling overnight)"
       },
       "prefer_continuous": {
-        "name": "Prefer continuous (anchor head carries house load)"
+        "name": "Prefer running on at low output, until learned"
       },
       "window_suggest": {
         "name": "Wait for manual ventilation"
       },
       "zone_enabled": {
         "name": "Zone enabled"
-      },
-      "zone_quiet_night": {
-        "name": "Prefer conditioning other zones at night"
       },
       "manual_control": {
         "name": "Manual control (pause adaptive)"

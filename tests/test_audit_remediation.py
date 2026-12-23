@@ -8,11 +8,10 @@ import time
 import pytest
 
 from custom_components.adaptive_comfort.core import controller, power
-from custom_components.adaptive_comfort.core.fan_assist import WINDOW_GRACE_S, _window_would_help
 from custom_components.adaptive_comfort.core.head_depth import quantize_setpoint
 from custom_components.adaptive_comfort.core.moisture import MoistureBaseline
 from custom_components.adaptive_comfort.core.passive_fit import PRIOR_CONFIGURED, PassiveFit
-from custom_components.adaptive_comfort.core.regime import _select_regime
+from custom_components.adaptive_comfort.core.regime import select_regime
 from custom_components.adaptive_comfort.core.rls import RLS
 from custom_components.adaptive_comfort.core.thermal import ThermalModel
 from custom_components.adaptive_comfort.core.types import (
@@ -22,6 +21,7 @@ from custom_components.adaptive_comfort.core.types import (
     ControllerState,
     Settings,
 )
+from custom_components.adaptive_comfort.core.windows import WINDOW_GRACE_S, _window_would_help
 from tests.test_controller import NOW, make_snapshot, make_zone, warmed_state
 from tests.thermal_fixtures import Moisture, trained_model
 
@@ -77,7 +77,7 @@ def test_ventilate_blocked_when_t_out_synthetic():
         t_out_synthetic=True,
     )
     centers = {"bed": 22.5}
-    assert _select_regime(snap, MODE_COOL, centers) != "ventilate"
+    assert select_regime(snap, MODE_COOL, centers) != "ventilate"
 
 
 def test_window_not_suggested_when_t_out_synthetic():
@@ -132,8 +132,7 @@ def test_controller_state_persists_restart_fields():
     st = ControllerState()
     st.zone("a").last_cool = 123.0
     st.zone("a").mode_changes = [1.0, 2.0]
-    st.zone("a").park_ref = 24.0
-    st.zone("a").fan = True
+    st.zone("a").fan_since = 40.0
     st.zone("a").window_since = 50.0
     st.zone("a").window_out_since = 60.0
     st.override_mode = MODE_HEAT
@@ -142,8 +141,7 @@ def test_controller_state_persists_restart_fields():
     restored = ControllerState.from_dict(st.to_dict())
     assert restored.zone("a").last_cool == 123.0
     assert restored.zone("a").mode_changes == [1.0, 2.0]
-    assert restored.zone("a").park_ref == 24.0
-    assert restored.zone("a").fan is True
+    assert restored.zone("a").fan_since == 40.0
     assert restored.zone("a").window_since == 50.0
     assert restored.zone("a").window_out_since == 60.0
     assert restored.override_mode == MODE_HEAT
@@ -154,11 +152,6 @@ def test_controller_state_persists_restart_fields():
     del legacy["override_zone"]
     unscoped = ControllerState.from_dict(legacy)
     assert (unscoped.override_mode, unscoped.override_since) == (None, 0.0)
-    st.tevap_blocked = True
-    st.tevap_active = {"edge"}
-    restored = ControllerState.from_dict(st.to_dict())
-    assert restored.tevap_blocked is True
-    assert restored.tevap_active == {"edge"}
 
 
 def test_process_power_events_drops_concurrent_same_ts():
@@ -241,18 +234,6 @@ def test_react_runs_on_shed_engage():
     assert not AdaptiveComfortRuntime._shed_needed_now(rt)
     rt.grid_over_since = time.time() - 30.0
     assert AdaptiveComfortRuntime._react_should_run_control(rt)
-
-
-def test_clear_park_unexpressible_charges_abort():
-    from custom_components.adaptive_comfort.core.head_depth import release_hold
-    from custom_components.adaptive_comfort.core.types import ControllerState
-
-    state = ControllerState()
-    state.zone("z").parked_since = NOW
-    state.zone("z").park_probe_entry = 0
-    release_hold(state, "z", NOW + 10.0)
-    assert state.zone("z").parked_since is None
-    assert state.zone("z").last_park_abort == NOW + 10.0
 
 
 def test_honest_pac_positive_without_active_heads():

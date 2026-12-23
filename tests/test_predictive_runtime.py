@@ -19,7 +19,7 @@ def setup(hass):
     devices = Devices(hass, {"climate.head": ("off", 22.5, 22.5)})
     rt = runtime(hass)
     rt.settings.hvac_mode = "heat"
-    rt.settings.adaptive_blend = 0
+    rt.settings.weather_band_k = 0
     hass.states.async_set("sensor.indoor", "22.5", {"unit_of_measurement": "°C"})
     return rt, devices
 

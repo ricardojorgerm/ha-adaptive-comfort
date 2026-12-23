@@ -23,7 +23,7 @@ NIGHT_VENT_MARGIN_K = 0.0  # at night, outdoor at/below coolest target is enough
 NIGHT_SKIP_CONT_K = 2.0  # outdoor within this of coolest → prefer cycling over continuous
 
 
-def _is_night(local_hour: float) -> bool:
+def is_night(local_hour: float) -> bool:
     return local_hour >= NIGHT_START_H or local_hour < NIGHT_END_H
 
 
@@ -45,7 +45,7 @@ def min_draw_w(settings: Settings, mode: str, t_out: float | None) -> float | No
     return floor if floor > 0.0 else None
 
 
-def _select_regime(snap: HouseSnapshot, mode: str, centers: dict[str, float]) -> str:
+def select_regime(snap: HouseSnapshot, mode: str, centers: dict[str, float]) -> str:
     s = snap.settings
     if not s.auto_regime or mode not in (MODE_COOL, MODE_HEAT):
         return "cycling"
@@ -56,7 +56,7 @@ def _select_regime(snap: HouseSnapshot, mode: str, centers: dict[str, float]) ->
     if mode == MODE_COOL and snap.t_out is not None and not snap.t_out_synthetic and centers:
         coolest = min(centers.values())
         vent_margin = REGIME_VENT_MARGIN_K
-        if s.night_ventilate and _is_night(snap.local_hour):
+        if s.night_ventilate and is_night(snap.local_hour):
             vent_margin = NIGHT_VENT_MARGIN_K
         if snap.t_out <= coolest - vent_margin:
             return "ventilate"
@@ -64,7 +64,7 @@ def _select_regime(snap: HouseSnapshot, mode: str, centers: dict[str, float]) ->
         # chewing the compressor floor when free cooling is almost as good.
         if (
             s.night_ventilate
-            and _is_night(snap.local_hour)
+            and is_night(snap.local_hour)
             and snap.t_out <= coolest + NIGHT_SKIP_CONT_K
         ):
             return "cycling"
@@ -83,7 +83,7 @@ def _select_regime(snap: HouseSnapshot, mode: str, centers: dict[str, float]) ->
     return "cycling"
 
 
-def _apply_regime_dwell(state: ControllerState, proposed: str, now: float, mode: str) -> str:
+def apply_regime_dwell(state: ControllerState, proposed: str, now: float, mode: str) -> str:
     """Hysteresis within one conditioning direction.
 
     The dwell belongs to the direction that selected the regime: a cool

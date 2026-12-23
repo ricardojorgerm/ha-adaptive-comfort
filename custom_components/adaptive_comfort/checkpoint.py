@@ -18,6 +18,9 @@ from .core.types import (
     MODE_COOL,
     MODE_HEAT,
     MODE_OFF,
+    NIGHT_NORMAL,
+    NIGHT_OPTIONS,
+    NIGHT_QUIETER,
     PRESET_AWAY,
     PRESET_BOOST,
     PRESET_ECO,
@@ -38,12 +41,13 @@ _RANGES = {
     "contracted_kva": (1.15, 41.4),
     "shed_start_pct": (0.5, 1),
     "shed_restore_pct": (0.3, 0.95),
-    "adaptive_blend": (0, 1),
+    "weather_band_k": (0, 2),
     "fan_floor_per_head_w": (20, 120),
     "min_heat_draw_w": (0, 3000),
     "min_cool_draw_w": (0, 3000),
     "min_cool_draw_mild_w": (0, 3000),
     "cool_mild_outdoor_c": (0, 40),
+    "vacant_allowance_k": (0, 3),
 }
 _PRESETS = (PRESET_NONE, PRESET_AWAY, PRESET_BOOST, PRESET_ECO, PRESET_MANUAL)
 
@@ -64,7 +68,12 @@ def bounded(value: Any, low: float, high: float) -> float | None:
 
 def settings_dict(settings: Settings) -> dict:
     # Topology belongs to the config entry, never to a user-override snapshot.
-    return {f.name: getattr(settings, f.name) for f in fields(settings) if f.name != "multisplit"}
+    data = {f.name: getattr(settings, f.name) for f in fields(settings) if f.name != "multisplit"}
+    # What an earlier release reads after a downgrade.
+    noise = settings.zone_night_noise.items()
+    data["zone_quiet_night"] = {zid: option != NIGHT_NORMAL for zid, option in noise}
+    data["adaptive_blend"] = 0.3 if settings.weather_band_k > 0.0 else 0.0
+    return data
 
 
 def shed_restore_limit(settings: Settings) -> float:
@@ -110,10 +119,17 @@ def restore_settings(settings: Settings, data: Any, configured_settings: Any = N
                 for k, item in mapping(value).items()
                 if (v := bounded(item, -3, 3)) is not None
             }
-        elif name in ("zone_enabled", "zone_quiet_night"):
-            setattr(
-                settings, name, {k: v for k, v in mapping(value).items() if isinstance(v, bool)}
-            )
+        elif name == "zone_enabled":
+            settings.zone_enabled = {k: v for k, v in mapping(value).items() if isinstance(v, bool)}
+        elif name == "zone_night_noise":
+            settings.zone_night_noise = {
+                k: v for k, v in mapping(value).items() if v in NIGHT_OPTIONS
+            }
+    if "zone_night_noise" not in values:  # releases before it had an on/off quiet night
+        old = mapping(values.get("zone_quiet_night"))
+        settings.zone_night_noise = {k: NIGHT_QUIETER for k, v in old.items() if v is True}
+    if values.get("adaptive_blend") == 0 and "weather_band_k" not in values:
+        settings.weather_band_k = 0.0  # earlier releases switched weather adaptation off here
     settings.shed_restore_pct = min(settings.shed_restore_pct, shed_restore_limit(settings))
 
 
@@ -217,6 +233,7 @@ def compatible(data: dict, current: dict[str, str]) -> dict:
     changed = {key for key in old.keys() | current.keys() if old.get(key) != current.get(key)}
     clean = dict(data)
     clean.pop("daily", None)
+    clean.pop("strategy", None)
     clean.pop("exchange", None)
     for section_name in ("zones", "shutdowns"):
         if section_name in data:

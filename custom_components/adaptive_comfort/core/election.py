@@ -5,20 +5,16 @@ from __future__ import annotations
 import dataclasses
 from collections.abc import Mapping
 
-from . import comfort, plant
-from .band_edges import _unintentional_overshoot
+from . import comfort, night, plant
 from .cop_timing import (
     _apply_cop_widen_bands,
     _clear_cop_widen,
     _outside_base_band_on_widen_side,
     _update_cop_widen,
 )
-from .head_depth import (
-    release_hold,
-)
+from .head_depth import release_hold
 from .plant import GuardLimits
-from .quiet_night import _quiet_night_bands
-from .tick_context import _Bands, _Context, _enabled_zones
+from .tick_context import Bands, Context, enabled_zones
 from .types import (
     MODE_AUTO,
     MODE_COOL,
@@ -35,7 +31,7 @@ from .types import (
 def resolve_mode_inputs(snap: HouseSnapshot, mode: str) -> HouseSnapshot:
     """The snapshot carrying ``mode``'s direction-specific inputs (plan M6).
 
-    Applied once after election, so COP ledgers and standing loads read by
+    Applied once after election, so band COP and standing loads read by
     everything downstream belong to the elected direction;
     a direction without evidence gets none (priors), never the other season.
     """
@@ -53,30 +49,9 @@ def resolve_mode_inputs(snap: HouseSnapshot, mode: str) -> HouseSnapshot:
     return dataclasses.replace(
         snap,
         zones=zones,
-        cop_by_head_count=dict(inputs.cop_by_head_count),
-        cop_by_head_count_banded=dict(inputs.cop_by_head_count_banded),
-        cop_by_depth=dict(inputs.cop_by_depth),
         cop_by_band=dict(inputs.cop_by_band),
         cop_by_band_mode=mode,
     )
-
-
-def _release_direction(
-    state: ControllerState, zid: str, now: float, zone: ZoneSnapshot | None = None
-) -> None:
-    """Drop one zone's direction-bound intentions: hold, chase and frozen base."""
-    release_hold(state, zid, now, zone)
-    state.zone(zid).track_delta = None
-    state.zone(zid).last_setpoint = None
-
-
-def _clear_superseded(state: ControllerState, zones: list[ZoneSnapshot], now: float) -> None:
-    """The elected direction reversed: earlier holds and helpers no longer apply."""
-    for zone in zones:
-        _release_direction(state, zone.zone_id, now, zone)
-    state.tevap_active.clear()
-    state.anchor_zone = None
-    state.anchor_since = 0.0
 
 
 def _force_mode(state: ControllerState, mode: str, now: float) -> None:
@@ -94,23 +69,23 @@ def _auto_elects(s: Settings) -> bool:
 
 
 def _stretched(
-    bands: _Bands,
+    bands: Bands,
     snap: HouseSnapshot,
     zones: list[ZoneSnapshot],
     preset: str,
     mode: str,
     widen_k: float,
     timing: str,
-) -> _Bands:
+) -> Bands:
     """``bands`` with the COP efficiency widen for ``mode`` stretched from base."""
     active = dict(bands.base)
     _apply_cop_widen_bands(zones, active, bands.centers, snap, preset, mode, widen_k)
-    return _Bands(bands.centers, bands.base, active, widen_k, timing)
+    return Bands(bands.centers, bands.base, active, widen_k, timing)
 
 
 def _pre_election_bands(
     snap: HouseSnapshot, state: ControllerState, zones: list[ZoneSnapshot], preset: str
-) -> _Bands:
+) -> Bands:
     """Comfort bands with the COP widen of the forced, latched or last direction.
 
     Mode arbitration must see the widened edges — otherwise a cool-advance
@@ -119,14 +94,16 @@ def _pre_election_bands(
     """
     s = snap.settings
     centers = {
-        z.zone_id: comfort.band_center(s, snap.t_rm, s.zone_offsets.get(z.zone_id, 0.0))
+        z.zone_id: comfort.band_center(s, snap.t_rm, s.zone_offsets.get(z.zone_id, 0.0), preset)
         for z in zones
     }
     base = {
-        z.zone_id: comfort.zone_band(s, centers[z.zone_id], z.occupied, snap.house_occupied)
+        z.zone_id: comfort.zone_band(
+            s, centers[z.zone_id], z.occupied, snap.house_occupied, snap.t_rm
+        )
         for z in zones
     }
-    bands = _Bands(centers, base, dict(base))
+    bands = Bands(centers, base, dict(base))
     widen_mode = next(
         (m for m in (s.hvac_mode, state.cop_widen_mode, state.mode) if m in (MODE_HEAT, MODE_COOL)),
         None,
@@ -241,11 +218,11 @@ def _confirm_crossings(
     return out
 
 
-def _settle_context(snap: HouseSnapshot, state: ControllerState, diag: dict) -> _Context:
+def settle_context(snap: HouseSnapshot, state: ControllerState, diag: dict) -> Context:
     """Bands, elected direction and plant clock: what every later phase reads."""
     s = snap.settings
     now = snap.now_ts
-    zones = _enabled_zones(snap)
+    zones = enabled_zones(snap)
     preset = comfort.effective_preset(s, snap.house_occupied)
     bands = _pre_election_bands(snap, state, zones, preset)
     previous_mode = state.mode
@@ -253,30 +230,30 @@ def _settle_context(snap: HouseSnapshot, state: ControllerState, diag: dict) -> 
     # same confirmed readings as selection, even before a direction restretch.
     election_snap = snap
     if s.hvac_mode == MODE_AUTO:
+        voters = [z for z in snap.zones if not night.silent(s, z.zone_id, snap.local_hour)]
         election_snap = dataclasses.replace(
-            snap, zones=_confirm_crossings(snap.zones, bands.active, now, {})
+            snap, zones=_confirm_crossings(voters, bands.active, now, {})
         )
     election = _elect_mode(election_snap, state, bands.active)
     mode = election.mode
     if {previous_mode, mode} == {MODE_HEAT, MODE_COOL}:
-        _clear_superseded(state, zones, now)
+        for zone in zones:  # settings made for the other direction no longer apply
+            release_hold(state, zone.zone_id)
     if mode in (MODE_HEAT, MODE_COOL):
         snap = resolve_mode_inputs(snap, mode)
-        zones = _enabled_zones(snap)
+        zones = enabled_zones(snap)
     if s.hvac_mode == MODE_OFF:
         # The hub cleared its widen: tight bands.
-        bands = _Bands(bands.centers, bands.base, dict(bands.base))
+        bands = Bands(bands.centers, bands.base, dict(bands.base))
     elif _restretch_due(snap, state, zones, bands.centers, mode):
         widen_k, timing = _update_cop_widen(state, snap, mode, bands.centers, zones)
         bands = _stretched(bands, snap, zones, preset, mode, widen_k, timing)
-    bands = dataclasses.replace(
-        bands, active=_quiet_night_bands(zones, bands.active, s, snap, mode)
-    )
+    bands = dataclasses.replace(bands, active=night.bands(bands.active, snap))
     zones = _confirm_crossings(zones, bands.active, now, diag)
     limits = GuardLimits.from_settings(s)
     # Plant compression clock (min_on keys off this, not zone_since).
     plant_guard = plant.plant_min_on(plant.update_plant_clock(state, snap), limits, now)
-    ctx = _Context(
+    ctx = Context(
         snap=snap,
         zones=zones,
         preset=preset,
@@ -285,12 +262,6 @@ def _settle_context(snap: HouseSnapshot, state: ControllerState, diag: dict) -> 
         bands=bands,
         limits=limits,
         plant_min_on=not plant_guard.allowed,
-        overshoot={
-            z.zone_id: _unintentional_overshoot(
-                z, mode, *bands.base[z.zone_id], timing=bands.timing, widen_k=bands.widen_k
-            )
-            for z in zones
-        },
     )
     diag["bands"] = dict(bands.active)
     diag["base_bands"] = dict(bands.base)

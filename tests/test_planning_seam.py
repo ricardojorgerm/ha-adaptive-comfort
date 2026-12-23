@@ -82,7 +82,7 @@ def planner(approved, stats=PASSING, **kw) -> planning.PlanningInputs:
 
 def decide(plan_inputs):
     hot = make_zone("hot", 23.3)
-    snap = make_snapshot([hot], Settings(hvac_mode=MODE_COOL))
+    snap = make_snapshot([hot], Settings(hvac_mode=MODE_COOL, weather_band_k=0.0))
     return controller.tick(snap, warmed_state([hot]), plan_inputs)
 
 
@@ -130,7 +130,7 @@ def test_adapter_faults_withhold_every_stage_with_their_reason():
 
 def test_reversal_tick_is_not_planned():
     hot = make_zone("hot", 23.3, head_mode="heat")
-    snap = make_snapshot([hot], Settings(hvac_mode=MODE_COOL))
+    snap = make_snapshot([hot], Settings(hvac_mode=MODE_COOL, weather_band_k=0.0))
     decision = controller.tick(snap, warmed_state([hot]), planner(START_TIMING))
     assert decision.diag["planning"] == {"skipped": "direction_handoff"}
     assert decision.planning_review is None

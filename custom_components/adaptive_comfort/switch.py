@@ -13,7 +13,7 @@ from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
 from .const import DOMAIN
-from .coordinator import AdaptiveComfortRuntime, ZoneRuntime
+from .coordinator import AdaptiveComfortRuntime
 from .core.types import PRESET_MANUAL, Settings
 from .entity import AdaptiveComfortEntity, AdaptiveComfortZoneEntity
 from .intent import UserIntent
@@ -120,32 +120,8 @@ async def async_setup_entry(
     )
     for zone in runtime.zones.values():
         async_add_entities(
-            [
-                ZoneEnabledSwitch(runtime, zone),
-                ZoneQuietNightSwitch(runtime, zone),
-            ],
-            config_subentry_id=zone.config.zone_id,
+            [ZoneEnabledSwitch(runtime, zone)], config_subentry_id=zone.config.zone_id
         )
-
-
-def _zone_edit(
-    mapping: Callable[[Settings], dict[str, bool]], zone: ZoneRuntime, value: bool
-) -> UserIntent:
-    """Intent setting one zone's entry in a per-zone ``Settings`` mapping."""
-    zid = zone.config.zone_id
-
-    def edit(settings: Settings) -> None:
-        mapping(settings)[zid] = value
-
-    return UserIntent(edit=edit)
-
-
-def _enabled(settings: Settings) -> dict[str, bool]:
-    return settings.zone_enabled
-
-
-def _quiet_night(settings: Settings) -> dict[str, bool]:
-    return settings.zone_quiet_night
 
 
 class HouseSwitch(AdaptiveComfortEntity, SwitchEntity):
@@ -204,31 +180,13 @@ class ZoneEnabledSwitch(AdaptiveComfortZoneEntity, SwitchEntity):
         return self.runtime.settings.zone_enabled.get(self.zone.config.zone_id, True)
 
     async def async_turn_on(self, **kwargs: Any) -> None:
-        await self.runtime.async_apply_intent(_zone_edit(_enabled, self.zone, True))
+        await self._async_set(True)
 
     async def async_turn_off(self, **kwargs: Any) -> None:
-        await self.runtime.async_apply_intent(_zone_edit(_enabled, self.zone, False))
+        await self._async_set(False)
 
-
-class ZoneQuietNightSwitch(AdaptiveComfortZoneEntity, SwitchEntity):
-    """Prefer other zones at night so this room's heads stay off (dryness / snoring).
-
-    Two hours before night the zone may still run, banking to the
-    conditioning hold edge of the existing band.
-    """
-
-    _attr_translation_key = "zone_quiet_night"
-    _attr_entity_category = EntityCategory.CONFIG
-
-    def __init__(self, runtime: AdaptiveComfortRuntime, zone) -> None:
-        super().__init__(runtime, zone, "quiet_night")
-
-    @property
-    def is_on(self) -> bool:
-        return bool(self.runtime.settings.zone_quiet_night.get(self.zone.config.zone_id, False))
-
-    async def async_turn_on(self, **kwargs: Any) -> None:
-        await self.runtime.async_apply_intent(_zone_edit(_quiet_night, self.zone, True))
-
-    async def async_turn_off(self, **kwargs: Any) -> None:
-        await self.runtime.async_apply_intent(_zone_edit(_quiet_night, self.zone, False))
+    async def _async_set(self, value: bool) -> None:
+        zid = self.zone.config.zone_id
+        await self.runtime.async_apply_intent(
+            UserIntent(edit=lambda s: s.zone_enabled.__setitem__(zid, value))
+        )

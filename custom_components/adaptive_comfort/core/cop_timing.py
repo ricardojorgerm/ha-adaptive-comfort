@@ -17,22 +17,12 @@ COP_TIMING_LOOKAHEAD_H = 6
 COP_ADVANTAGE_ENTER = 1.3
 COP_ADVANTAGE_EXIT = 1.15
 COP_WIDEN_MAX_K = 0.7
-DEFAULT_BAND_COP_COOL = {"mild": 2.4, "warm": 1.6, "hot": 1.1}
 _BAND_RANK = {"mild": 0, "warm": 1, "hot": 2}
 
 
 def _band_cop(snap: HouseSnapshot, band: str, mode: str) -> float | None:
-    """Learned COP for ``band`` in ``mode``; cool priors only as cool fallback.
-
-    Reads the direction's own ledger (``HouseSnapshot.inputs_for``), so a
-    cool↔heat flip never arbitrages on the other season's table.
-    """
-    learned = snap.inputs_for(mode).cop_by_band
-    if band in learned:
-        return learned[band]
-    if mode == MODE_COOL:
-        return DEFAULT_BAND_COP_COOL.get(band)
-    return None
+    """This house's own measured COP for ``band`` in ``mode``; never an assumed one."""
+    return snap.inputs_for(mode).cop_by_band.get(band)
 
 
 def _arbitrage_ratios(
@@ -132,7 +122,9 @@ def _outside_base_band_on_widen_side(
     for zone in zones:
         if zone.temp is None or zone.zone_id not in centers:
             continue
-        lo, hi = comfort.zone_band(s, centers[zone.zone_id], zone.occupied, snap.house_occupied)
+        lo, hi = comfort.zone_band(
+            s, centers[zone.zone_id], zone.occupied, snap.house_occupied, snap.t_rm
+        )
         if (mode == MODE_COOL and zone.temp < lo) or (mode == MODE_HEAT and zone.temp > hi):
             return True
     return False
@@ -226,6 +218,7 @@ def _apply_cop_widen_bands(
             centers[zone.zone_id],
             zone.occupied,
             snap.house_occupied,
+            snap.t_rm,
             extra_lo_k=extra_lo,
             extra_hi_k=extra_hi,
         )

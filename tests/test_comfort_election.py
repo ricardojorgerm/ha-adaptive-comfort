@@ -35,7 +35,7 @@ def test_fallback_skips_recent_cooling_per_zone_until_it_expires():
     overshoot = make_zone("z", 19.0, free_float_trusted=False)
     assert elect(state, [overshoot]).mode == MODE_COOL
     assert state.override_zone is None
-    other = make_zone("other", 21.5, free_float_trusted=False)
+    other = make_zone("other", 21.2, free_float_trusted=False)
     assert elect(state, [overshoot, other]).mode == MODE_HEAT
     state = ControllerState(mode=MODE_COOL)
     state.zone("z").last_cool = NOW
@@ -56,7 +56,7 @@ def test_automatic_reversal_waits_through_idle_and_restart(trusted):
 
 def test_fallback_respects_model_dwell_without_manufactured_excursion():
     state = ControllerState(mode=MODE_COOL, mode_since=NOW - 900.0)
-    cold = make_zone("z", 21.7, free_float_trusted=False)
+    cold = make_zone("z", 21.4, free_float_trusted=False)
     held = elect(state, [cold])
     assert (held.mode, held.source) == (MODE_COOL, "dwell")
 

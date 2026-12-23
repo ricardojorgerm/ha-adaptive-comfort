@@ -22,6 +22,7 @@ last one writing that store layout:
 * ``dcc8d1e`` overlapping scorer calibration (schema 2), before configured-settings
   baselines, duplicate-counter lag and the Auto dwell record.
 * ``c3b0cf7`` undated park evidence, before idle verdicts expire.
+* ``08af5f6`` hold sessions, anchor and helper latches, an on/off quiet night.
 """
 
 import json
@@ -31,7 +32,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from custom_components.adaptive_comfort.core import drift, park
+from custom_components.adaptive_comfort.core import drift
 from custom_components.adaptive_comfort.core.cop import LedgerEntry
 from custom_components.adaptive_comfort.core.heads import HeadTarget
 from custom_components.adaptive_comfort.core.passive_fit import PRIOR_DEFAULT, PRIOR_LEGACY
@@ -115,6 +116,7 @@ def test_every_released_generation_has_a_fixture():
             "8660015",
             "dcc8d1e",
             "c3b0cf7",
+            "08af5f6",
         ]
     )
 
@@ -125,7 +127,8 @@ async def test_released_store_migrates(hass, rev):
     data = released(rev)
     rt = restored(hass, data)
     assert_user_state(rt)
-    assert rt.settings.zone_quiet_night == data["settings"].get("zone_quiet_night", {})
+    quiet = data["settings"].get("zone_quiet_night", {})
+    assert rt.settings.zone_night_noise == {zid: "quieter" for zid, on in quiet.items() if on}
     plant_since = data["controller"].get("plant_compress_since", 0)
     assert rt.controller_state.plant_compress_since == plant_since
 
@@ -155,10 +158,8 @@ async def test_released_store_migrates(hass, rev):
     assert set(head.counts.values()) == {drift.LEGACY_MAX_COUNT}
     assert set(head.variances.values()) == {drift.LEGACY_VAR}
 
-    # Pre-split park evidence is kept for audit; the controller's margin wins.
+    # Pre-split park evidence is kept for audit.
     assert zone.parks.legacy == data["zones"]["room"].get("park")
-    working = data["controller"].get("zone_park_preferred", {}).get("room", 0.0)
-    assert zone.park.preferred_margin_k == max(park.DEFAULT_MARGIN_K, working)
 
     # No release persisted delivery state: nothing is replayed after restart.
     assert rt.actuator.links[HEAD].frozen is None
@@ -190,6 +191,7 @@ def drop_response(saved: dict) -> None:
 
 def drop_settling_check(saved: dict) -> None:
     """What a release before ``SettlingCheck`` writes back: it ignores the key."""
+    as_08af5f6(saved)
     drop_response(saved)
     for key in ("fit_open", "fit_closed"):
         saved["zones"]["room"]["thermal"][key].pop("settling_check")
@@ -203,6 +205,73 @@ DRAW_SETTINGS = (
 )
 
 
+RETIRED_ZONE_MAPS = (
+    "fan",
+    "fan_ref",
+    "force_chase_until",
+    "last_park_abort",
+    "last_park_probe",
+    "park_preferred",
+    "park_probe_entry",
+    "parked_since",
+    "track_delta",
+)
+
+
+def as_08af5f6(saved: dict) -> dict:
+    """What 08af5f6 writes back after reading a newer store (checked against its code).
+
+    It ignores the tracker's memory and the new settings, and starts its own
+    sessions, latches and learned entry margin afresh.
+    """
+    controller = saved["controller"]
+    for key in ("cycling", "quiet_h", "quiet_since"):
+        controller.pop(key, None)
+    for name in ("cutoff", "fan_since", "fan_start", "paused_ts", "start_depths"):
+        controller.pop(f"zone_{name}", None)
+    controller |= {f"zone_{name}": {} for name in RETIRED_ZONE_MAPS}
+    controller |= {"anchor_zone": None, "anchor_since": 0.0, "sibling_sustain": {}}
+    controller |= {"tevap_active": [], "tevap_blocked": False}
+    for key in ("vacant_allowance_k", "weather_band_k", "zone_night_noise"):
+        saved["settings"].pop(key, None)
+    saved["starts"].pop("peaks", None)
+    saved.pop("strategy", None)
+    return relearns_margin(saved)
+
+
+def relearns_margin(stored: dict) -> dict:
+    """``stored`` with the one learned value a downgrade loses at its default."""
+    for zid, zone in stored["zones"].items():
+        for park in zone.get("park", {}).get("modes", {}).values():
+            park["preferred_margin_k"] = 1.0
+        if "zone_park_preferred" in stored["controller"]:
+            stored["controller"]["zone_park_preferred"][zid] = 1.0
+    return stored
+
+
+async def test_08af5f6_store_upgrades_round_trips_and_downgrades(hass):
+    original = released("08af5f6")
+    assert original["settings"]["zone_quiet_night"] == {"room": True}
+    rt = restored(hass, original)
+    assert_user_state(rt)
+    assert rt.settings.zone_night_noise == {"room": "quieter"}
+    saved = json.loads(json.dumps(rt._persist(), allow_nan=False))
+    assert restored(hass, saved)._persist() == saved
+    # Either quiet option reads as the old switch being on.
+    rt.settings.zone_night_noise["room"] = "silent"
+    saved = json.loads(json.dumps(rt._persist(), allow_nan=False))
+    assert restored(hass, saved).settings.zone_night_noise == {"room": "silent"}
+    assert as_08af5f6(saved) == relearns_margin(original)
+
+
+async def test_weather_adaptation_switched_off_stays_off_across_versions(hass):
+    original = released("08af5f6")
+    assert restored(hass, original).settings.weather_band_k == 0.7
+    original["settings"]["adaptive_blend"] = 0.0
+    saved = json.loads(json.dumps(restored(hass, original)._persist(), allow_nan=False))
+    assert saved["settings"]["weather_band_k"] == saved["settings"]["adaptive_blend"] == 0.0
+
+
 def as_dcc8d1e(saved: dict) -> dict:
     """What dcc8d1e writes back after reading a newer store.
 
@@ -210,6 +279,7 @@ def as_dcc8d1e(saved: dict) -> dict:
     record, and rewrites an empty scorer under its own schema 2 (a non-empty
     schema 3 scorer is discarded there: forecast skill relearns on downgrade).
     """
+    as_08af5f6(saved)
     saved.pop("configured_settings", None)
     saved["actuation"].pop("rounding", None)
     saved["energy"].pop("lag_wh", None)
@@ -237,7 +307,7 @@ async def test_dcc8d1e_store_upgrades_round_trips_and_downgrades(hass):
     assert "lag_wh" in saved["energy"]
     assert "configured_settings" in saved
     assert restored(hass, saved)._persist() == saved
-    assert as_dcc8d1e(saved) == original
+    assert as_dcc8d1e(saved) == relearns_margin(original)
 
 
 async def test_c3b0cf7_store_upgrades_round_trips_and_downgrades(hass):
@@ -247,13 +317,14 @@ async def test_c3b0cf7_store_upgrades_round_trips_and_downgrades(hass):
     assert rt.actuator.links[HEAD].frozen.rounding_k == 0.25
     heat = rt.zones["room"].parks.by_mode["heat"]
     assert {"1.0", "3.5"} <= set(heat.margin_bins) and not heat.seen
-    assert json.loads(json.dumps(rt._persist(), allow_nan=False)) == original
+    relearns_margin(original)
+    assert as_08af5f6(json.loads(json.dumps(rt._persist(), allow_nan=False))) == original
     heat.expire_idle(GUARD_TS)  # the first tick dates the evidence
     saved = json.loads(json.dumps(rt._persist(), allow_nan=False))
     assert restored(hass, saved)._persist() == saved
     modes = saved["zones"]["room"]["park"]["modes"]
     assert modes["heat"].pop("seen")  # c3b0cf7 ignores and drops the dates
-    assert saved == original
+    assert as_08af5f6(saved) == original
 
 
 def populated(hass):
@@ -338,7 +409,7 @@ async def test_predictive_modes_migrate_without_expanding_access_and_downgrade(h
     saved = rt._persist()
     assert saved["settings"]["predictive_control"] == mode
     drop_settling_check(saved)
-    assert saved["zones"] == original["zones"]
+    assert saved["zones"] == relearns_margin(original)["zones"]
     # 4a76476 ignores an unrecognised "automatic" token and saves its
     # default Shadow on downgrade. Re-upgrading honours that decision.
     saved["settings"]["predictive_control"] = "shadow"
@@ -385,7 +456,7 @@ async def test_settling_check_restores_fresh_and_downgrades(hass):
     saved = rt._persist()
     assert restored(hass, saved)._persist() == saved
     drop_settling_check(saved)
-    assert saved["zones"] == original["zones"]
+    assert saved["zones"] == relearns_margin(original)["zones"]
     again = restored(hass, saved)
     assert_user_state(again)
     assert again.zones["room"].model.fits[True].settling_check.offset() is None
@@ -417,6 +488,7 @@ async def test_joint_trajectory_upgrade_downgrade_and_isolated_corruption(hass):
     original = released("8660015")
     rt = restored(hass, original)
     assert_user_state(rt)
+    relearns_margin(original)
     assert drop_draw_settings(rt._persist()) == original
     tm = rt.zones["room"].model
     assert not tm.shutdowns[True].curves
@@ -446,4 +518,5 @@ async def test_minimum_draw_settings_upgrade_round_trip_and_downgrade(hass):
     # Out-of-range values reset alone; the outgoing reader ignores the keys.
     saved["settings"]["min_cool_draw_w"] = -5
     assert restored(hass, saved).settings.min_cool_draw_w == 0.0
-    assert drop_draw_settings(restored(hass, original)._persist()) == original
+    expected = relearns_margin(original)
+    assert drop_draw_settings(restored(hass, original)._persist()) == expected

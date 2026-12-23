@@ -25,7 +25,7 @@ def heat_runtime(hass, temp: float, mode: str = "shadow"):
     devices = Devices(hass, {"climate.head": ("off", 22.5, 22.5)})
     rt = runtime(hass)
     rt.settings.hvac_mode = "heat"
-    rt.settings.adaptive_blend = 0
+    rt.settings.weather_band_k = 0
     rt.settings.predictive_control = mode
     hass.states.async_set("sensor.indoor", str(temp), {"unit_of_measurement": "°C"})
     return rt, devices
@@ -56,7 +56,7 @@ async def test_snapshot_carries_forecast_and_trust_follows_quiet_skill(hass, mon
     await sample(hass, rt)
     zone, snap = rt.zones["room"], seen[-1][0].zones[0]
     assert len(snap.free_float) == 9
-    assert snap.free_float == zone.free_float and snap.pred_60m == zone.free_float[1]
+    assert snap.free_float == zone.free_float and zone.pred_60m == zone.free_float[1]
     assert not snap.free_float_trusted  # no scored evidence yet
 
     scorer = rt.prediction.scorer

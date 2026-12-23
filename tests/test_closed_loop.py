@@ -90,10 +90,9 @@ def test_cold_start_summer_day_controls_decently():
                     transitions[cmd.zone_id].append((now, False, cmd.reason))
             else:
                 sp = cmd.setpoint
-                if sp is None and cmd.track_delta is not None:
-                    # Approximate room-frame target from tracking depth.
+                if sp is None:  # a hold: approximate the head's own reading by the room
                     room = next(r for r in rooms if r.name == cmd.zone_id)
-                    sp = room.temp - cmd.track_delta
+                    sp = room.temp + cmd.head_depth_k
                 active[cmd.zone_id] = (cmd.hvac_mode, sp)
                 if not was_on:
                     transitions[cmd.zone_id].append((now, True, cmd.reason))

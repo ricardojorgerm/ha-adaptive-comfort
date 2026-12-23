@@ -12,7 +12,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field, replace
 
 from custom_components.adaptive_comfort.core import controller
-from custom_components.adaptive_comfort.core.head_depth import HeadDepth
+from custom_components.adaptive_comfort.core.head_depth import set_depth
 from custom_components.adaptive_comfort.core.room_evidence import RoomEvidence
 from custom_components.adaptive_comfort.core.types import (
     MODE_COOL,
@@ -23,6 +23,7 @@ from custom_components.adaptive_comfort.core.types import (
     STATE_STANDBY,
     ControllerState,
     Decision,
+    HeadSetting,
     HouseSnapshot,
     Settings,
     ZoneSnapshot,
@@ -39,7 +40,7 @@ def settings(mode: str, **kw) -> Settings:
         hvac_mode=mode,
         target=22.5,
         band_k=0.7,
-        adaptive_blend=0.0,
+        weather_band_k=0.0,
         prefer_continuous=True,
     )
     base.update(kw)
@@ -63,23 +64,15 @@ def zone(zid: str, temp: float, mode: str, *, on: bool = True, **kw) -> ZoneSnap
     return ZoneSnapshot(**defaults)
 
 
-def held_state(
-    zid: str, depth: float, mode: str, now: float = NOW, *, anchor: bool = True
-) -> ControllerState:
-    """A head running for an hour in a kept-loaded session at ``depth``."""
+def held_state(zid: str, depth: float, mode: str, now: float = NOW) -> ControllerState:
+    """A head running for two hours, the last one at ``depth``."""
     st = ControllerState()
     st.mode = mode
     st.mode_since = now - 86400.0
     st.zone(zid).on = True
     st.zone(zid).since = now - 7200.0
-    st.zone(zid).parked_since = now - 3600.0
-    HeadDepth(st, zid).sync(depth)
-    st.zone(zid).depth_changed_ts = now - 3600.0
-    st.zone(zid).park_preferred = max(depth, 0.5)
+    set_depth(st.zone(zid), HeadSetting(depth), now - 3600.0)
     st.zone(zid).last_cmd = now - 3600.0
-    if anchor:
-        st.anchor_zone = zid
-        st.anchor_since = now - 3600.0
     return st
 
 
@@ -163,8 +156,6 @@ class Loop:
                 self.on[cmd.zone_id] = True
                 if cmd.head_depth_k is not None:
                     self.issued[cmd.zone_id] = cmd.head_depth_k
-                elif cmd.track_delta is not None:
-                    self.issued[cmd.zone_id] = -cmd.track_delta
         check_issued(self)
         self.now += MINUTE
         return decision

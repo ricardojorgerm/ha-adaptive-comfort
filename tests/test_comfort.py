@@ -1,3 +1,5 @@
+import pytest
+
 from custom_components.adaptive_comfort.core import comfort
 from custom_components.adaptive_comfort.core.types import (
     MODE_COOL,
@@ -34,12 +36,6 @@ def make_snapshot(zones, t_rm=None, now=1_000_000.0, aux=()):
     )
 
 
-def test_adaptive_target_clamped():
-    assert comfort.adaptive_target(30.0) == 26.2
-    assert comfort.adaptive_target(0.0) == 18.8
-    assert abs(comfort.adaptive_target(20.0) - (0.33 * 20 + 18.8)) < 1e-9
-
-
 def test_house_envelope_matches_away_rails():
     s = Settings(target=22.5, band_k=0.7)
     assert comfort.house_envelope(s) == (18.8, 26.2)
@@ -56,19 +52,44 @@ def test_away_does_not_stack_vacant_widen():
     assert abs(hi - 26.2) < 1e-9
     s_eco = Settings(target=22.5, band_k=0.7, preset=PRESET_ECO)
     lo_e, hi_e = comfort.zone_band(s_eco, 22.5, zone_occupied=True, house_occupied=True)
-    assert abs((hi_e - lo_e) / 2 - 2.2) < 1e-9
+    assert abs((hi_e - lo_e) - 2.9) < 1e-9
     assert lo_e >= 18.8 and hi_e <= 26.2
 
 
-def test_band_center_blend():
-    s = Settings(target=22.5, adaptive_blend=0.0)
-    assert comfort.band_center(s, 25.0) == 22.5
-    s.adaptive_blend = 1.0
-    assert abs(comfort.band_center(s, 25.0) - comfort.adaptive_target(25.0)) < 1e-9
+COLD, HOT, BETWEEN = 11.4, 23.4, 17.4
+
+
+@pytest.mark.parametrize(
+    ("preset", "cold", "hot", "between"),
+    [
+        ("none", (20.6, 22.7), (21.3, 23.4), (20.95, 23.05)),
+        ("eco", (19.8, 22.7), (21.3, 24.2), (20.55, 23.45)),  # the same edge, further
+        ("boost", (21.3, 23.4), (20.6, 22.7), (20.95, 23.05)),  # conditioned further, never less
+        ("away", (18.3, 25.7), (18.3, 25.7), (18.3, 25.7)),
+    ],
+)
+def test_the_outdoor_mean_and_the_preset_choose_which_edge_reaches_further(
+    preset, cold, hot, between
+):
+    s = Settings(target=22.0, band_k=0.7, weather_band_k=0.7, preset=preset)
+
+    def band(t_rm):
+        return comfort.zone_band(s, comfort.band_center(s, t_rm), True, True, t_rm)
+
+    assert band(COLD) == pytest.approx(cold)
+    assert band(HOT) == pytest.approx(hot)
+    assert band(BETWEEN) == band(None) == pytest.approx(between)
+
+
+def test_without_a_weather_stretch_the_band_is_the_setpoints_own():
+    s = Settings(target=22.0, band_k=0.7, weather_band_k=0.0)
+    for t_rm in (None, COLD, HOT):
+        band = comfort.zone_band(s, comfort.band_center(s, t_rm), True, True, t_rm)
+        assert band == pytest.approx((21.3, 22.7))
 
 
 def test_band_widens_when_unoccupied_and_away():
-    s = Settings(band_k=0.7)
+    s = Settings(band_k=0.7, weather_band_k=0.0)
     lo, hi = comfort.zone_band(s, 22.5, zone_occupied=None, house_occupied=None)
     assert abs((hi - lo) / 2 - 0.7) < 1e-9
     lo, hi = comfort.zone_band(s, 22.5, zone_occupied=False, house_occupied=None)
@@ -83,7 +104,7 @@ def test_boost_overrides_presence_away():
     s = Settings(band_k=0.7, preset=PRESET_BOOST, presence_adaptation=True)
     assert comfort.effective_preset(s, house_occupied=False) == PRESET_BOOST
     lo, hi = comfort.zone_band(s, 22.5, zone_occupied=True, house_occupied=False)
-    assert abs((hi - lo) / 2 - 0.35) < 1e-9  # half * 0.5, no away widen
+    assert abs((hi - lo) / 2 - 1.05) < 1e-9  # its own 0.7 K reach, no away widen
 
 
 def test_boost_skips_vacant_widen():
@@ -91,8 +112,8 @@ def test_boost_skips_vacant_widen():
 
     s = Settings(band_k=0.7, preset=PRESET_BOOST)
     lo, hi = comfort.zone_band(s, 22.5, zone_occupied=False, house_occupied=True)
-    assert abs((hi - lo) / 2 - 0.35) < 1e-9  # not 0.35+1.5
-    s_none = Settings(band_k=0.7, preset=PRESET_NONE)
+    assert abs((hi - lo) / 2 - 1.05) < 1e-9  # not 1.05+1.5
+    s_none = Settings(band_k=0.7, weather_band_k=0.0, preset=PRESET_NONE)
     lo_n, hi_n = comfort.zone_band(s_none, 22.5, zone_occupied=False, house_occupied=True)
     assert abs((hi_n - lo_n) / 2 - 2.2) < 1e-9
 
@@ -100,7 +121,7 @@ def test_boost_skips_vacant_widen():
 def test_zone_presence_adaptation_off_skips_vacant_paths():
     from custom_components.adaptive_comfort.core.types import PRESET_NONE
 
-    s = Settings(band_k=0.7, zone_presence_adaptation=False)
+    s = Settings(band_k=0.7, weather_band_k=0.0, zone_presence_adaptation=False)
     assert comfort.effective_zone_occupied(s, False) is None
     lo, hi = comfort.zone_band(s, 22.5, zone_occupied=False, house_occupied=True)
     assert abs((hi - lo) / 2 - 0.7) < 1e-9  # no vacant widen

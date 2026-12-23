@@ -39,6 +39,23 @@ When uncertainty grows, fall back conservatively, keep safety protections intact
 recover automatically when reliable evidence returns. Make degraded behavior visible
 and test both disruption and recovery.
 
+## Core truths of control
+
+The owner's rules. `tests/test_core_truths.py` enforces them; do not trade them away.
+
+1. **Position in the band drives output.** Leaning to the under-conditioned edge raises it,
+   leaning to the other lowers it. One rule for every running head, one writer (`tracker`).
+2. **Run on while it can, else cycle.** Cycling follows from a *proven* lowest output that
+   still over-conditions the room, or from measured cost (`strategy`).
+3. **Start gently, step up by room latency**, only while the room does not answer.
+4. **A gentle request is not a gentle start.** Start draw and usable depths are measured.
+5. **Efficiency is Wh per room-hour inside the band**, restarts included. Never assume a COP.
+6. **Reversing is the last resort. A power limit is a pause**, not a decision to stop.
+7. **Rooms state need (`need`), the house resolves it (`house`)**: the fewest heads that keep
+   the rooms comfortable. An empty room may run on past its edge when that saves a restart.
+8. **Fans share before heads start**, only from a source known to help, and only while the
+   room measurably gains.
+
 ## Map
 
 | Path | What lives there |
@@ -60,8 +77,8 @@ and test both disruption and recovery.
 | `core/response.py` | Delivery path (delay, ramp, coil store, duty), timing posteriors, episodes; owns `Direction` / `ZoneMode`. |
 | `core/moisture.py` | Zone moisture balance; indoor generation learned on qualified passive intervals (outdoor ACH only). |
 | `core/predictor.py` | `PredictorScorer`, the one forecast-skill pipeline: factual scores per (zone, `Phase`, direction, horizon) vs persistence; `late` / `missing` / `interrupted` / `counterfactual` / … counted, never scored. |
-| `core/cop.py` | House COP windows (`CopAccumulator`), mode-split `CopLedgers` / `CopHints`; legacy tables audit-only. |
-| `core/power.py` | `signed_load_w`, compression evidence (`ElectricalTracker`), `StartCounter`, `EnergyMerge`, `BaselineModel`, `DrawEstimator`, allocation, shedding math, `outdoor_band()`. |
+| `core/cop.py` | House COP windows (`CopAccumulator`), mode-split `CopLedgers` (`by_band` is the only part that decides); legacy tables audit-only. |
+| `core/power.py` | `signed_load_w`, compression evidence (`ElectricalTracker`), `StartCounter` (starts and their peak draw), `EnergyMerge`, `BaselineModel`, `DrawEstimator`, allocation, shedding math, `outdoor_band()`. |
 | `core/ambient.py` | Ambient vs equipment-biased outdoor (Kalman over the outdoor-unit probe's bias and weather), forecast prior, unconditioned-room boundaries. |
 | `core/source.py` | Source validity (`Observation` + `Quality`) and age / cadence (`SourceTracker`). |
 | `core/room_evidence.py` | `RoomEvidence` per zone (runtime, not persisted): distinct report times only, isolated-spike suspects, `EvidenceView.level` (control reading), `crossing()` confirmation, Theil-Sen `trend()` with sigma. Per-source history survives switches and dropouts. |
@@ -71,28 +88,28 @@ and test both disruption and recovery.
 | `core/rls.py`, `core/series.py`, `core/psychro.py` | RLS + box-ridge solver; time-series ring buffer; psychrometrics. |
 | `core/persisted.py` | Section-wise decode helpers for learner state. |
 | **core: planner layer** | |
-| `core/controller.py` | `tick(snapshot, state, planner=None) → Decision`: phase order only. `_settle_context` → `_select_zones` → `_consult_planner` → Manual / Off exits → regime, windows, fan assist, shedding → `_reconcile_direction` → `_emit_zone`. Also `enter_manual`, `disable_zone`. Import every other name from the module that owns it; nothing is re-exported here. |
-| `core/election.py` | Comfort bands, `_confirm_crossings`, house direction election (`_settle_context`). |
-| `core/selection.py` | Who runs: demand, helpers, pack, coil-loading (Tevap) extras, COP consolidation, `energy_wait`. |
-| `core/demand.py` | Whether one room wants conditioning, now or by a trusted forecast. |
+| `core/controller.py` | `tick(snapshot, state, planner=None) → Decision`: phase order only. `settle_context` → hands off (Manual / Off) → regime, windows, shedding → `house.decide` → `consult_planner` → `share_fans` → direction → `_emit_zone`. Also `enter_manual`, `disable_zone`. Import every other name from the module that owns it. |
+| `core/election.py` | Comfort bands, `_confirm_crossings`, house direction election (`settle_context`). |
+| `core/need.py` | `Need`: one room against its band in one coordinate for heat and cool (`level`, `under`, `over`, `aim`); `wants_run`: observed need or a trusted forecast. |
+| `core/house.py` | House level: who runs, each `Run`'s aim, when a run ends (`_stop_reason`), cycling, handing over, covering, the empty-room allowance, resuming after a power limit. |
+| `core/tracker.py` | Room level: the only code that moves a running head. `lean` (the step rule), `response` (evidence since the change), `lowest_output`, cutoff memory, start depths, refresh. |
+| `core/fan_sharing.py` | Fan-only on a switched-off head, from its own warm (measured-cold) coil or the house air. |
+| `core/night.py` | Night noise per room: `quieter` (bank, wider band) and `silent` (never at night). |
+| `core/strategy.py` | `StrategyLedger`: always-on record of Wh per comfortable room-hour by weather and strategy; picks the day's strategy. |
 | `core/plan_seam.py` | Where `planning.py` may replace the first run / stop action. |
-| `core/anchor.py`, `core/free_ride.py`, `core/quiet_night.py` | Prefer-continuous anchor; rooms carried by a sibling; quiet-night cover and bank. |
-| `core/fan_assist.py`, `core/shedding.py` | Fan assist and window suggestions; contracted-power shedding. |
-| `core/conditioning.py` | Emission for wanted rooms: target, depth bounds, command. |
-| `core/holds.py`, `core/hold_limits.py` | Kept-loaded holds: enter, keep, release; learned depth ceilings and entry estimates. |
-| `core/modulation.py` | Signed-depth modulation (`_response`, `_demand_step`, `_hold_step`, `_seek_lower`, `_apply_step`): one path for demand, holds, helpers and walks. |
-| `core/tick_context.py`, `core/band_edges.py` | `_Context` / `_Selection` / `_Plan` passed between phases and the `_Dispatch` command collector; pure band predicates. |
+| `core/windows.py`, `core/shedding.py` | Window suggestions and their grace; contracted-power shedding. |
+| `core/tick_context.py` | `Context` / `Bands` settled once per tick and the `Dispatch` command collector. |
 | `core/planning.py` | Receding-horizon planner over `model.forecast` (`PlanReview`); gates `skill_gate` / `passive_gate` / `zone_gates` / `enabled_stages`; never mutates state. |
 | `core/comfort.py` | Bands, presets, envelope, demand setpoints, `effective_zone_occupied`, `forecast_trusted`, mode arbitration (`dominant_mode`). |
-| `core/cop_timing.py` | COP-timed efficiency-band widen (center fixed): band COP vs forecast, hysteretic `cop_widen_k`, Boost stretches only the conditioning edge. |
+| `core/cop_timing.py` | COP-timed efficiency-band widen (center fixed): *learned* band COP vs forecast, hysteretic `cop_widen_k`, Boost stretches only the conditioning edge. No assumed COP. |
 | `core/regime.py` | Operating regime: `ventilate` / `continuous` / `cycling`, 15 min dwell, night-ventilate gating. |
 | `core/advice.py` | Diagnostic min-time advice: re-plans with one user timer relaxed; cannot command. |
-| `core/daily.py` | Read-only daily zone-minutes and AC energy. Uses the controller's base bands and `comfort.path_excursion`. |
+| `core/daily.py` | Read-only daily zone-minutes, AC energy and Wh per comfortable room-hour. Uses the controller's base bands and `comfort.path_excursion`. |
 | **core: actuator, assessment, kernel** | |
 | `core/plant.py` | The one owner of timing guards: plant run clock / `plant_min_on`, per-zone start / stop legality. |
 | `core/heads.py` | `house_action`, the `Delivery` state machine (waiting → pending → confirmed / mismatch / timed_out / rejected), `direction_interlock`. |
 | `core/direction.py` | Shared-compressor direction reconciliation (switch / stop / hold) and `hub_off`. |
-| `core/head_depth.py` | `HeadDepth`: signed depth plus distinct chase floor, hold_since (kept-loaded session), hold_ref, probe clocks. `sync` is the only writer of a room's `HeadSetting` (depth + trim); sessions start/end explicitly (`end_session`, `clear_hold`). |
+| `core/head_depth.py` | The 0.5 K depth grid and its limits; `set_depth` (called by `tracker` alone) and `release_hold`. |
 | `core/assessment.py` | `PassiveAssessment`: read-only equipment assessment → findings. |
 | `core/assessment_segment.py` | Episode segmentation from shared electrical evidence. |
 | `core/assessment_match.py` | Covariate matching vs reference episodes, day-block bootstrap. |
@@ -111,12 +128,12 @@ and test both disruption and recovery.
 | `readings.py` | The one HA state → qualified `Observation` reader. |
 | `checkpoint.py` | Settings save / validated restore, section isolation, config fingerprints. |
 | `storage.py` | Atomic store with a `previous` rollback checkpoint. |
-| `telemetry.py` | Optional coil / compressor sensors (corroboration only). |
+| `telemetry.py` | Optional coil / compressor sensors: assessment corroboration, and `read_coils` for fan sharing. |
 | `operations.py` | In-memory timings and decision trace. |
 | `presence.py`, `fans.py` | HA state readers for presence and ventilation fans. |
 | `diagnostics.py` | Anonymized diagnostics export. |
 | `config_flow.py` | Hub entry plus zone / unconditioned-room subentries. |
-| `select.py` | `predictive_control` exposes `automatic` (new-install default) and `shadow`. |
+| `select.py` | `predictive_control` exposes `automatic` (new-install default) and `shadow`; `night_noise` per zone. |
 | `climate.py`, `sensor.py`, `binary_sensor.py`, `switch.py`, `number.py`, `entity.py` | Hub climate, sensors, switches, tunables; entity bases. |
 | `__init__.py`, `const.py` | Entry setup / unload; constants. |
 | `tests/` | Pytest suite. `conftest.py` loads `pytest-homeassistant-custom-component` for the whole suite; most `core/` tests do not exercise HA APIs. |
@@ -201,7 +218,7 @@ and test both disruption and recovery.
   `PredictorScorer` (forecasts resolve *before* estimators learn the sample), judged by
   `planning.skill_gate`. `ZoneSnapshot.free_float_trusted` = `planning.passive_gate`, read
   only via `comfort.forecast_trusted`: untrusted zones get the conservative observed-demand
-  policy (no speculative starts, helpers, opposite-mode changes or fan assist).
+  policy (no speculative starts, opposite-mode changes or fan assist).
 - **Predictive capabilities require Automatic and sufficient evidence.** `automatic`
   approves all stages and `shadow` approves none. On restore only `automatic` and the old
   `efficiency_timing` allow automatic control. `planning.enabled_stages` checks `zone_gates`
@@ -244,31 +261,18 @@ and test both disruption and recovery.
   `"{mode}|{conditioning|park|mixed}"` from signed depth (`depth_k ≤ 0` → conditioning,
   `> 0` → park); `depth` `"{mode}|{±0.5}"` learns chase / zero-hold / hysteresis COP on
   the continuum grid. Pre-qualification `cop_table*` (`cop_schema` ≤ 4; schema 2 bare keys
-  → `cool|…`) restore **audit-only** and never decide. Hints (`CopLedgers.hints`, ≥
-  `HINT_MIN_WINDOWS`) reach the controller per direction as `ModeInputs`
+  → `cool|…`) restore **audit-only** and never decide. Band COP (`CopLedgers.by_band`, ≥
+  `HINT_MIN_WINDOWS`) reaches the controller per direction as `ModeInputs`
   (`snap.inputs_for(mode)`); a direction without a record has no evidence. Windows file
   only when an active head reports the matching `hvac_action` (`cop_sample_mode`) — mode-change
   lag skips the row rather than contaminating the other season. Head count and
   weather stay confounded inside a mode (3 heads ↔ hot afternoons) — never draw
-  head-count conclusions from the unbanded table alone. Helper drop uses
-  `cop_by_head_count_banded` (live outdoor band, demand vs demand+helpers).
-  Missing either N key → spread (evaporator-first prior). Unbanded keys never
-  decide. Cold-start / thin tables: pack extra in-band coils (occupancy-blind, including
-  past center toward the far edge) so a burst is not a solo cold coil. Learned
-  banded `cop(N_demand) > cop(N_spread) × COP_TABLE_ADVANTAGE` consolidates.
-  **Tevap-loading helpers** recruit off, in-band coils (including at-floor and
-  free-ride) while a sibling is in demand or residual hold, commanded at
-  zero-hold / +0.5 K never a chase, released when that sibling load ends.
-  Quiet-night still wins; Eco/Away skip. Gate: live-band
-  `cop(N+k) ≥ cop(N) × COP_TEVAP_ADVANTAGE` (1.15); rollback if a Tevap helper
-  overshoots or `starts_per_hour > 1.5`.
-  None-preset demand holds the **reactive** band edge (cool: warm / higher Tevap;
-  heat: cold); `cop_by_depth` may raise the in-band chase cap. After demand rooms
-  return in-band, N≥2 already-on coils residual-park together (`pack_stay`) rather
-  than peeling to one leftover. Eco/Away share an energy-only run (`energy_wait`):
-  wait **to start** until every zone needs conditioning, then pack stay-on; skip
-  quiet-night cover-first and extra in-band coils. House envelope is
-  `target ± (band_k + 3)` (default **18.8–26.2 °C**).
+  head-count conclusions from the unbanded table alone. No head-count or
+  depth COP decides anything: the fewest heads that keep the rooms comfortable run.
+  Eco/Away wait
+  **to start** until every zone needs conditioning (`energy_wait`); a room more than
+  `OVERRIDE_DELTA_K` out does not wait. House envelope is
+  `target ± (band_k + 3)` (default **18.9–26.1 °C**).
   Warning-band shed stays over `SHED_SUSTAINED_S` (30 s); critical/urgent is
   immediate.
 - **Persistence**: everything that must survive a restart goes through `coordinator._persist()`
@@ -290,81 +294,46 @@ and test both disruption and recovery.
 
 - **Head depth is a signed 0.5 K continuum and the one control variable.**
   Cool device setpoint is `internal + head_depth_k` (heat: `internal − depth`).
-  Negative = chase (`track_delta = −depth`), `0` = SP at the live internal,
-  positive = reduced output / hysteresis hold. **The sign is not on/off and
-  not a session**: crossing zero never stops a head, never clears a useful
-  anchor and is never a reason to jump. On/off stays explicit (selection,
-  guards, releases). "Parking" survives only as a *kept-loaded session*
-  (`ZoneState.parked_since`): a running head nobody wants on that is kept
-  (prefer-continuous anchor, pack, probe, sibling exploit, run-out). Being
-  wanted again ends the session (`hold_to_demand`). Changing between
-  demand and hold in either direction keeps the live depth and response
-  clock on an already modulating head.
-  **Responsive modulation** (`_response` → `_demand_step` / `_hold_step` →
-  `_apply_step`): one 0.5 K step at a time, only after the equipment had a
-  response wait since the last **issued** change (learned delivery delay +
-  trend span, currently 5–14 minutes with an 8 minute fallback) and only
-  on room evidence that arrived since. Use the robust trend, then a ≥0.2 K
-  level move within one source, then the point estimate after `PERSISTENT_WAITS`. Every decided change is sent the
-  same tick, so state never shows a depth the heads were not asked for.
-  Starts open gently (`pick_depth_k` at `TRACK_DELTA_DEFAULT_K`, or a covering
-  residual hold in-band); demand steps up only while recovery is credibly
-  inadequate (`RECOVERY_H`) and tapers on approach. Holds keep the band: ease
-  on credible shortfall, deepen on credible excess (raising the learned entry
-  estimate), steady otherwise. A learned depth is only the initial estimate;
-  no evidence at the shallower depth is needed to try it. Floors: a hold that
-  must stay loaded (anchor, pack, min-on) may ease through zero to a gentle
-  −0.5 chase; a discretionary hold stops at zero and is released
-  (`hold_exhausted`). Demand floors at the live chase cap on the 0.5 grid;
-  ceilings are the deepest COP/residual-useful depth
-  (`park_residual_max_margin_k` / edge, `PARK_MARGIN_MAX_K` = 3 K while unmapped, `0` for
-  out-of-band or non-residual demand). Reserve the last grid step (`DEPTH_MAX_K` =
-  3.5 K) for running heat at +3 K with measured excessive warming. Preserve
-  that step across restart and in the response model. Exclude it from starts,
-  cooling, preferred margins and planner equilibrium choices. Two prompt paths skip the wait: a
-  positive depth the map shows moves no heat drops to the demand ceiling, and a
-  confirmed excursion past the edge by `large_k` goes straight to the gentle
-  chase (never deeper). Same-sample callbacks (`snap.adapt` False) never step.
-  A head's own thermostat may stop calling at zero or shallow depth: a
-  settled no-compression solo plant makes a need-ward point trend credible
-  (`no_delivery`); with siblings only the room trend counts (a sibling's
-  compression proves nothing about this head). An acknowledged setpoint is not
-  proof of delivery. The pacing clock (`ZoneState.depth_changed_ts`) is transient:
-  after a restart a running depth is adopted and re-observed for one wait.
-  Failed hold sends retry on spacing that doubles per failure up to
-  `HOLD_RETRY_MAX_S`, never stopping; a confirmation resets it.
-  **Idle evidence** is judged per depth (`park.depth_is_idle`): a depth's own
-  bin, else a shallower idle bin; the all-depth class decides only without any
-  mature bin. Idle verdicts not renewed for `IDLE_EVIDENCE_MAX_AGE_S` (7 days)
-  are forgotten, because a blocked depth could never correct itself.
-  **Seek lower** (`_seek_lower`, holds only): a heavy room holds its
-  temperature at almost any output, so `equilibrium` is not minimum power.
-  After `PERSISTENT_WAITS` steady waits with qualified, settled compression
-  and `SEEK_HEADROOM_K` inside the need edge, give up one half step: when
-  every head's `achieved_depth_k` has shrunk at least a step below the
-  commanded depth (its reading followed the falling output), raise the
-  transient `HeadSetting.trim_k`, depth unchanged (`Command.hold_offset_k` = depth + trim
-  is the one offset `head_frame.translate` steps each frozen setpoint by) — else deepen within the
-  ceiling. Rest within `SEEK_DRAW_MARGIN` of the owner's minimum draw, for
-  `SEEK_BACKOFF_S` after any hold `more` step, and without electrical proof.
-  The probe clock starts at the later of the hold's first tick and the last
-  issued change (an inherited response clock never counts). Every configured
-  head must report (a lost mirror blocks), and a known fan-type shelf one step
-  deeper blocks a depth probe. A probe followed by a settled solo
-  no-compression reading restores exactly the depth and trim it changed
-  (`seek_stopped_compressor`) and records the reading-to-setpoint gap that
-  stopped it; that gap is not approached again for `SEEK_CUTOFF_S` (24 h),
-  since simulated retries every 3 h multiplied compressor starts. A probe with
-  no verdict lapses after `SEEK_PENDING_MAX_S`; any other step that moves the
-  hold, a hold becoming demand, shed, hub Off and Manual cancel it (demand
-  keeps the trim already issued: dropping it would jump the setpoint). No
-  probe while a head's send is failing. A hold that
-  inherits a chase deeper than its floor eases one paced step at a time
-  (`ease_inherited_chase`). Trim only ever moves toward less
-  output; it is dropped with the positive hold and after a restart.
-  Coil-wet fan-type holds step down rather than hard-release. Shed zones never
-  hold. Overcorrection release sits `PARK_OVERCOOL_BUFFER_K` below the floor
-  (cool).
+  Negative = live request past the reading, `0` = at the reading (rounded to the demand
+  side when the device cannot express it, or one of two mirrored heads never starts),
+  positive = a frozen setpoint on the satisfied side. **The sign is not on/off**:
+  crossing zero never stops a head. `tracker` owns the setting; `house` owns on/off.
+  **One step at a time** (`_decide` → `lean` → `stepped`), only after a response wait
+  since the last change (learned delay + trend span, 5–14 min, 8 min fallback) or since the
+  compressor resumed from a pause, and only on reports that arrived since. The aim is the
+  band middle (hold edges for banking, Quieter, COP timing and Away). A confirmed shortfall
+  of `large_k` goes straight to the gentle request, never deeper.
+  **Lowest output** (`lowest_output`) is evidence, never a prior: the deepest grid step
+  (3.5 K heat, 3 K cool), a depth seen to move no heat (`park.depth_is_idle`), the owner's
+  minimum draw, or the remembered *reading-to-setpoint gap* that stopped the compressor
+  (`ZoneState.cutoff`, 24 h, learned solo from a settled stop within 20 min of a step down).
+  The gap, not the depth: a head stops far below its setpoint and restarts much higher.
+  A frozen setpoint only ever moves by the step (`HeadSetting.trim_k` carries the
+  difference between depth and offset); when its head already calls, it is raised by one
+  step rather than re-anchored past the reading.
+  **Starts** (`first_depth_k`): −0.5 when clearly short, else 0, and a positive depth only
+  where it proved to start the compressor (`start_depths`).
+  An unchanged positive depth is re-sent only after a failed delivery, on spacing that
+  doubles up to `HOLD_RETRY_MAX_S`. Same-sample callbacks (`snap.adapt` False) never step.
+  After a restart the running depth is adopted and observed for one wait.
+- **When a run ends** (`house._stop_reason`): never while the room falls. With another head
+  running it hands over just short of its edge. Alone it continues while output can still go
+  lower; past the edge at its lowest output it stops and the house switches to cycling
+  (`ControllerState.cycling`) until a run settles for 3 h or needs a −1 K request. A cycling
+  run goes to near the far edge, so pauses are long. An unoccupied room may go up to
+  `vacant_allowance_k` further when a restart is expected within 2 h or someone sleeps.
+- **Strategy learning** (`strategy.py`): evidence is filed on every sample with qualified
+  energy while the controller is in charge (never Manual / Off), per direction, 3 °C bin of
+  the 24 h mean outdoor temperature and strategy. Under 72 h of either, the less observed one
+  runs that day; then the cheaper by ≥5 % if it is not less comfortable, else
+  `prefer_continuous`. The other is retried after 21 days.
+- **Fan sharing** (`fan_sharing.py`): another running head keeps refrigerant in switched-off
+  coils. In heating an unmeasured coil counts as warm; in cooling only a coil *measured*
+  ≥5 K colder than the room counts. House air needs a learned mixing link and a neighbour
+  that can spare it (and is not itself past the same edge). It starts on a falling trend
+  before the edge, runs ≥20 min, is judged after 45 min against the course it began on, and
+  backs off 6 h without a gain. Never in quiet hours or an empty room, and never moving
+  house air over a wet coil.
 - **Room evidence protects every comfort decision.** Control reads
   `EvidenceView.level` (median of the last ≤3 reports within 150 s, or the
   latest once it has stood 150 s); raw readings still feed learning and
@@ -376,17 +345,10 @@ and test both disruption and recovery.
   calibration offset or grants predictive authority; history is rebuilt within
   minutes after a restart (a first lone report of a breach waits for the
   second or a sustained reading). Diag: `room_evidence`, `breach_pending`, `modulation`.
-- **Run-out is the free probe window (when in-band).** A zone wanting off while `min_on`
-  forces it to run enters a hold immediately if already in-band. It keeps its
-  current depth when known and may learn at a confirmed positive depth without
-  a sibling or a probe budget. Out-of-band run-out keeps tracking
-  (unfinished pull-down must not fan-type park). Parked releases honor `min_on`; continued
-  exploitation beyond it requires a live sibling (`want_on`); park direction follows
-  `head_mode` when the house's dominant mode goes idle; overcorrected-but-unstoppable zones
-  hold at `PARK_MARGIN_MAX_K` rather than being released into a forbidden off. Tracked
-  `runout` commands are the `park_learning`-off fallback only.
+- **Run-out.** A zone that should stop while `min_on` forbids it eases output instead
+  (`Run("min_on", ease=True)`); a room still short keeps its request.
 - **Manual vs HVAC Off.** Hub climate preset `manual` (mirrored switch) stops **all**
-  adaptive actuation — comfort commands, parking, fan assist, **and contracted-power
+  adaptive actuation — comfort commands, fan sharing, **and contracted-power
   shedding** — and leaves heads as-is. Thermal/COP/drift estimators still run; park
   learning and park sessions are suspended. Hub HVAC **Off** still force-stops children
   even under Manual (the one exception). Clearing Manual restores the prior preset.
@@ -455,7 +417,7 @@ and test both disruption and recovery.
   the lock. Head reports only advance deliveries and release held sends — no
   decision. Never await an HA state event while holding the lock. Unload marks
   the runtime closed, shuts the debouncers, and saves under the lock.
-- **Regime policy owns the macro decision.** `_select_regime` picks per tick (15 min dwell):
+- **Regime policy owns the macro decision.** `select_regime` picks per tick (15 min dwell):
   `ventilate` when outdoor beats the coolest target by `REGIME_VENT_MARGIN_K` (advice only:
   widens window suggestions to every warm zone; only the `window_suggest` option delays a
   start, for `WINDOW_GRACE_S`), `continuous` when aggregate
@@ -470,9 +432,7 @@ and test both disruption and recovery.
   `auto_regime` off restores pre-regime semantics exactly. Heat shares the `continuous` path
   when load can feed the floor; `ventilate` remains cool-only. Opt-in `night_ventilate`
   (22:00–08:00) widens the ventilate margin to 0 K and suppresses continuous when outdoor
-  is within `NIGHT_SKIP_CONT_K` of the coolest target. Park entry prefers
-  `residual_edge_k()` (between residual max and fan-type min) once the map has evidence —
-  not the fan-type shelf. `t_out_synthetic` (climatology after a
+  is within `NIGHT_SKIP_CONT_K` of the coolest target. `t_out_synthetic` (climatology after a
   configured outdoor dropout) blocks ventilate entry and window suggestions; virgin installs
   without an outdoor entity may still use climatology. Window grace clocks survive brief
   disqualification and re-arm only after `WINDOW_GRACE_S` continuously out of the pool.
@@ -483,7 +443,7 @@ and test both disruption and recovery.
   `COP_ADVANTAGE_ENTER`, the controller sets a hysteretic `cop_widen_k` (capped
   at `COP_WIDEN_MAX_K`) and rebuilds zone bands — **center fixed**. Non-Boost
   widens both edges; **Boost stretches only the conditioning side** (cool: lower
-  `lo`; heat: raise `hi`) so the far reactive edge stays Boost-tight — advance
+  `lo`; heat: raise `hi`) so the far reactive edge stays put — advance
   banks deeper without letting defer float a boosted room warmer/cooler past
   the tight threshold. Timing is `advance` / `defer`; predictive horizons
   stretch/shrink accordingly. Withdraw only after the advantage falls below
@@ -492,29 +452,25 @@ and test both disruption and recovery.
   up and look like heat). Mode arbitration runs on the efficiency bands.
   Predictive demand stops at the far edge (cool `temp ≤ lo` / heat `temp ≥ hi`)
   so advance horizons cannot keep digging past the floor — that overshoot was
-  what made a later heat flip look like the bug. Cool priors fill gaps; heat
-  requires learned `cop_by_band`. Diag: `cop_band_widen_k`, `cop_timing`. Park
-  overcool uses the efficiency band. A present breach creates reactive demand in
-  the elected direction. In-band demand uses `_prediction_justifies_run`.
+  what made a later heat flip look like the bug. Both directions require
+  learned `cop_by_band`: assumed COPs once cost comfort and saved nothing. Diag: `cop_band_widen_k`, `cop_timing`. A present breach creates reactive demand in
+  the elected direction. In-band demand uses `need.wants_run`.
   An ordinary predictive start needs a trusted, meaningful breach with
   onset within one response wait. Deliberate COP advance keeps its longer
   horizon. The planner can change the run or stop decision within approved,
   validated stages.
-  Pack extras residual-hold together so N and Tevap stay high;
-  None-preset starts at the breach and modulates (reactive-edge hold, shallow
-  chase) — Eco/Away keep `energy_wait`. Quiet night vs pack: quiet wins on the
-  sleeper; Eco/Away skip quiet. Coil temps never enter `tick`; ledgers adjudicate.
+  Coil temperatures decide
+  fan sharing only.
 - **Cooling COP counts latent.** Delivery intervals carry `latent_w` from the moisture
   balance, and heat moved is sensible + latent; a cooling window whose latent is undefended
   is rejected (`LATENT_UNKNOWN`), never filed sensible-only — that undercounts humid-room
   cooling by 30–50% and falls below `delivery.COP_MIN`.
-- **Control history is want vs action.** Zone `want` is controller desire
-  (`off`/`demand`/`helper`/`anchor`/`free_ride`); `control_state` is action (`off`/`demand`/`helper`/`park`/
-  `runout`/`manual`/…). Action attributes carry `last_reason`, park margins/classification,
-  and track depth. Also chart `zone_occupied`, house `effective_preset` / `house_occupied`,
-  plus `head_internal_temp`, `head_depth_k`, `track_delta`, `park_margin`,
-  `park_extraction`, `park_classification`, `parked_zones`, `operating_regime`,
-  `compressor_starts_per_hour`.
+- **Control history is want vs action.** Zone `want` is controller desire (`off`/`demand`);
+  `control_state` is action (`off`/`conditioning`/`park`/`runout`/`fan_assist`/`shed`/`manual`).
+  `diag["why"]` gives the house's reason per room and `diag["modulation"]` the tracker's
+  (action, reason, evidence, rate). Also chart `head_internal_temp`, `head_depth_k`,
+  `operating_regime` (with `strategy`, `strategy_learning`) and `compressor_starts_per_hour`
+  (with `start_draw_w`).
 - **Mode integrals include on zones.** `demand_integrals` uses the model's all-off forecast
   (including while conditioning — `free_float` is the counterfactual) over `MODE_HORIZON_H`
   (8 h), with flat temperature persistence for untrusted zones (for mixed houses).
@@ -531,32 +487,27 @@ and test both disruption and recovery.
   `fallback_mode` (outdoor season + indoor deviation), not flat persistence alone — so a
   winter sunlit room cannot command house cooling. Boost beats presence-Away and skips
   vacant band widen; Away/vacant demand setpoints hold near the band edge (not center).
-  **House presence** (`presence_adaptation`): vacant house → Away preset; homecoming
-  clears track deltas; off disables auto-Away only.   **Zone presence**
+  **House presence** (`presence_adaptation`): vacant house → Away preset; off disables auto-Away only.   **Zone presence**
   (`zone_presence_adaptation`, default on): vacant widen, vacant band-hold,
-  skip vacant fan-assist, and unoccupied weight in mode integrals; pack
-  recruitment is occupancy-blind. Off treats
+  no fan sharing, the run-on allowance, and unoccupied weight in mode integrals. Off treats
   zone occupancy as unknown (`effective_zone_occupied` → `None`) for those paths
   while sensors still update for diagnostics.
-  **Eco vs Away** share that energy-only when/who; Eco is +1.5 K center-seek
+  **Eco vs Away** share that energy-only when/who; Eco reaches 1.5 K on the side the weather excuses, center-seek
   (occupied-house cheap), Away is +3 K band-hold (house empty). They do not
   stack; presence Away replaces Eco; vacant +1.5 K does not stack on Away.
-  Edges clamp into `target ± (band_k + 3)` (18.8–26.2 at defaults).
-  **Quiet night** (`zone_quiet_night`, per zone, default off): 22:00–08:00,
-  heat or cool, **None only** (Boost skips; Eco/Away skip this). The sleeper's
-  band grows by `QUIET_NIGHT_WIDEN_K` (0.5 K extra half-band, center fixed) —
-  missing-coil slack, not a cover-room change. Other rooms cover first and may
-  chase the extended far edge (vacant-widen slack on the
-  conditioning side); recruit the sleeper after that (or `OVERRIDE_DELTA_K`),
-  then keep the pack. This zone is not selected as helper / fan-assist /
-  preferred anchor until cover is spent. Pre-sleep bank still uses the
-  unwidened conditioning hold edge.
-  In-band standing load may be carried by another zone (vacant cover allowed).
-  Two hours before night (`QUIET_NIGHT_BANK_H`), this zone may run to the
-  **conditioning hold edge** of the unwidened band (cool: `lo + BAND_HOLD_MARGIN_K`;
-  heat: `hi − BAND_HOLD_MARGIN_K`) so mix can hold overnight. Boost
-  center-seeks and skips quiet-night. Mirrored heads all defer — no office-only
-  command.
+  Edges clamp into `target ± (band_k + 3)` (18.9–26.1 at defaults).
+  **Night noise** (`zone_night_noise`, per zone, 22:00–08:00): `quieter` (None
+  preset only) banks to the conditioning hold edge for two hours before, then widens the
+  room's band by `QUIETER_WIDEN_K` and runs it only outside that. `silent` never runs that
+  room's heads at night in any preset; its need is shown but starts nothing and elects no
+  direction. The store still writes `zone_quiet_night` for downgrade.
+- **The band is asymmetric** (`comfort.weather_stretch`). `target ± band_k` is the owner's. The
+  outdoor running mean chooses the edge that reaches further out by `weather_band_k`: the lower
+  one when cold (≤11.4 °C), the upper one when hot (≥23.4 °C), balanced at 17.4 °C. Eco reaches
+  1.5 K that same way instead; Boost reaches 0.7 K the *other* way, so it conditions further and
+  never tolerates less. Away is ±3 K more. `band_center` is the middle of the result, so
+  everything downstream stays symmetric about it. The store still writes `adaptive_blend` for
+  downgrade.
 
 ## Control-loop cheatsheet (what happens each 60 s tick)
 
@@ -605,11 +556,11 @@ ruff check . && ruff format .
   (`n_rooms > 1`): per-head power is `allocated_w / n_rooms`, and thermal totals multiply
   back by `n_rooms`. Keep the two consistent. Park learning stays in the per-head
   frame (`park_extraction_w`, residual thresholds); `standing_load_w` is zone-total, so
-  exploit compares extraction to `standing_load_w / n_rooms`. Solo-park electrical
+  compare per-head values with `standing_load_w / n_rooms`. Solo-park electrical
   gating uses `fan_floor_w(n_rooms)` (`20 + fan_floor_per_head_w × N`) so multi-head
   fan draw is not mistaken for compression. `StartCounter` uses the same floor.
   Climate entity ids can be swapped vs rooms — coil / EEV / indoor `energy_usage_total`
-  follow the physical head, not the HA name. Mixing is observation only
-  (`_mixing_free_rider`); a vacant sibling is not a house plant, and indoor kWh
+  follow the physical head, not the HA name. Learned mixing may cover
+  a room for a bounded time (`house._covered`); a vacant sibling is not a house plant, and indoor kWh
   counters that duplicate outdoor must be merged with `max`, never summed into watts.
 - Timezone: runtime uses `local_hour` for diurnal models; timestamps are epoch seconds.

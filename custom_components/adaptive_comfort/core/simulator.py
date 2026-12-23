@@ -292,6 +292,14 @@ class HeadSpec:
     setpoint_step_k: float = 0.5
     setpoint_min_c: float = 16.0
     setpoint_max_c: float = 30.0
+    # Heat (W) refrigerant carries into this head's coil while the head is off
+    # and the plant heats for others: the expansion valve of a switched-off
+    # head stays part open. Taken from the served heads' share.
+    off_leak_w: float = 0.0
+    # The same with the head set to fan only, which blows the heat into the room.
+    fan_leak_w: float = 0.0
+    # Some heads stop their fan when their thermostat is satisfied or they are switched off.
+    fan_stops_idle: bool = False
 
 
 @dataclass(frozen=True)
@@ -307,6 +315,10 @@ class PlantSpec:
     min_off_s: float = 180.0  # anti-short-cycle
     standby_w: float = 5.0
     starting_w: float = 120.0
+    # Start-up run: for ``start_boost_s`` after spin-up the inverter delivers at
+    # least ``start_boost_w`` however little the heads ask for.
+    start_boost_w: float = 0.0
+    start_boost_s: float = 0.0
     carnot_fraction: float = 0.4
     defrost_below_c: float = 4.0
     defrost_interval_s: float = 2700.0  # heating runtime between defrosts
@@ -412,7 +424,15 @@ class _Head:
     def fan_running(self, now: float, defrosting: bool) -> bool:
         if self.mode == HEAT and defrosting:
             return False
+        if self.spec.fan_stops_idle and self.mode in (OFF, HEAT, COOL):
+            return self.calling
         return self.mode != OFF or now < self.fan_until_s
+
+    def leak_w(self) -> float:
+        """Heat this head's coil takes from a plant that is heating other rooms."""
+        if self.mode == OFF:
+            return self.spec.off_leak_w
+        return self.spec.fan_leak_w if self.mode == FAN_ONLY else 0.0
 
     def error_k(self) -> float:
         if self.setpoint_c is None:
@@ -456,6 +476,7 @@ class _Plant:
     phase_since: float = -math.inf
     off_since: float = -math.inf
     level_w: float = 0.0
+    boost_until: float = -math.inf
     heating_runtime_s: float = 0.0
     probe_bias_k: float = 0.0
     starts: int = 0
@@ -490,6 +511,7 @@ class _Plant:
             self._stop(now)
         if self.phase == "starting" and now - self.phase_since >= spec.start_delay_s:
             self._enter("running", now)
+            self.boost_until = now + spec.start_boost_s
         if self.phase == "defrost" and now - self.phase_since >= spec.defrost_s:
             self._enter("running", now)
         if self.phase == "running" and self.mode == HEAT and t_out < spec.defrost_below_c:
@@ -504,7 +526,11 @@ class _Plant:
         electrical = spec.standby_w
         requested = sum(r.watts for r in served)
         if self.phase == "running":
-            target = min(requested, spec.capacity_w(self.mode, t_out, indoor_c))
+            if now < self.boost_until:
+                asked = max(requested, spec.start_boost_w)
+            else:
+                asked = requested
+            target = min(asked, spec.capacity_w(self.mode, t_out, indoor_c))
             tau = spec.ramp_up_tau_s if target > self.level_w else spec.ramp_down_tau_s
             self.level_w = _relax(self.level_w, target, dt_s, tau)
             sign = 1.0 if self.mode == HEAT else -1.0
@@ -712,6 +738,7 @@ class OracleHouse:
         if self.plant.mode is not None and any(r.mode != self.plant.mode for r in requests):
             self.conflict_s += dt_s
         defrosting = self.plant.phase == "defrost"
+        self._leak_into_off_heads(injected)
         fans = {name: h.fan_running(now, defrosting) for name, h in self.heads.items()}
         coil_links = [
             (
@@ -748,6 +775,20 @@ class OracleHouse:
             sensor.relax(self.air_c(name), dt_s)
         self.t_s = now + dt_s
         self.history.append(self._sample())
+
+    def _leak_into_off_heads(self, injected: dict[str, float]) -> None:
+        """Move part of a heating plant's output into the coils of switched-off heads."""
+        served_w = sum(injected.values())
+        if self.plant.mode != HEAT or self.plant.phase != "running" or served_w <= 0.0:
+            return
+        leaks = {name: watts for name, head in self.heads.items() if (watts := head.leak_w()) > 0.0}
+        share = min(sum(leaks.values()) / served_w, 0.5)
+        if share <= 0.0:
+            return
+        moved = share * served_w / sum(leaks.values())
+        for name in injected:
+            injected[name] *= 1.0 - share
+        injected.update({name: watts * moved for name, watts in leaks.items()})
 
     def _envelope_links(self) -> list[Link]:
         links: list[Link] = []

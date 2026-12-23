@@ -1,6 +1,6 @@
 """Fans, window advice and regime are separate actuators/advice (plan A7)."""
 
-from custom_components.adaptive_comfort.core import controller, fan_assist, regime
+from custom_components.adaptive_comfort.core import controller, fan_sharing, regime
 from custom_components.adaptive_comfort.core.types import (
     MODE_AUTO,
     MODE_COOL,
@@ -50,8 +50,8 @@ def test_ventilate_label_does_not_survive_direction_change():
 def test_regime_dwell_still_applies_within_one_direction():
     state = warmed_state([])
     state.regime, state.regime_since, state.regime_mode = "cycling", NOW - 60.0, MODE_COOL
-    assert regime._apply_regime_dwell(state, "continuous", NOW, MODE_COOL) == "cycling"
-    assert regime._apply_regime_dwell(state, "continuous", NOW, MODE_HEAT) == "continuous"
+    assert regime.apply_regime_dwell(state, "continuous", NOW, MODE_COOL) == "cycling"
+    assert regime.apply_regime_dwell(state, "continuous", NOW, MODE_HEAT) == "continuous"
 
 
 def test_no_recirculation_fans_for_two_cold_rooms():
@@ -61,9 +61,9 @@ def test_no_recirculation_fans_for_two_cold_rooms():
     settings = Settings(hvac_mode=MODE_COOL, target=22.0, band_k=0.6)
     state = warmed_state([west, east])
     state.mode = MODE_COOL
-    state.zone("W").fan = state.zone("E").fan = True
+    state.zone("W").fan_since = state.zone("E").fan_since = NOW - 3600.0
     decision = controller.tick(make_snapshot([west, east], settings, t_out=16.5), state)
-    assert decision.diag["fan_assist"] == []
+    assert decision.diag["fan_assist"] == {}
     assert sorted((c.zone_id, c.hvac_mode) for c in decision.commands) == [
         ("E", MODE_OFF),
         ("W", MODE_OFF),
@@ -78,7 +78,7 @@ def test_fan_assist_needs_predicted_benefit():
     coupled = make_zone("cold", 21.0, occupied=True, **_mixing(21.0, 25.5))
     decision = controller.tick(make_snapshot([hot, coupled]), warmed_state([hot, coupled]))
     assert _fans(decision) == ["cold"]
-    assert decision.diag["fan_assist_effect_w"]["cold"] > 0.0
+    assert decision.diag["fan_assist"]["cold"] == "house"
 
 
 def test_no_fan_for_hot_room_while_sibling_heats():
@@ -92,7 +92,7 @@ def test_no_fan_for_hot_room_while_sibling_heats():
     assert "W" not in decision.diag["fan_assist"]
     idle = make_zone("E", 21.5, True)
     decision = controller.tick(make_snapshot([hot, idle], settings), warmed_state([hot, idle]))
-    assert decision.diag["fan_assist"] == ["W"]
+    assert list(decision.diag["fan_assist"]) == ["W"]
 
 
 def test_warm_coil_is_a_useful_source_for_a_cold_room():
@@ -111,7 +111,7 @@ def test_fan_cancelled_when_predicted_effect_fails():
     decision = controller.tick(make_snapshot([hot, cold]), state)
     assert _fans(decision) == ["cold"]
     still = make_zone("cold", 21.0, occupied=True, head_state=STATE_FAN_ONLY, **_mixing(21.0, 25.5))
-    later = NOW + fan_assist.FAN_EFFECT_WINDOW_S
+    later = NOW + fan_sharing.FAN_EFFECT_S
     decision = controller.tick(make_snapshot([hot, still], now=later), state)
     assert "cold" not in decision.diag["fan_assist"]
     assert ("cold", MODE_OFF) in [(c.zone_id, c.hvac_mode) for c in decision.commands]
@@ -123,11 +123,12 @@ def test_fan_cancelled_when_predicted_effect_fails():
 def test_fan_kept_while_effect_appears():
     hot = make_zone("hot", 25.5)
     cold = make_zone("cold", 21.0, occupied=True, **_mixing(21.0, 25.5))
+    settings = Settings(hvac_mode=MODE_AUTO, weather_band_k=0.0)
     state = warmed_state([hot, cold])
-    controller.tick(make_snapshot([hot, cold]), state)
+    controller.tick(make_snapshot([hot, cold], settings), state)
     better = make_zone(
         "cold", 21.3, occupied=True, head_state=STATE_FAN_ONLY, **_mixing(21.3, 25.5)
     )
-    later = NOW + fan_assist.FAN_EFFECT_WINDOW_S
-    decision = controller.tick(make_snapshot([hot, better], now=later), state)
+    later = NOW + fan_sharing.FAN_EFFECT_S
+    decision = controller.tick(make_snapshot([hot, better], settings, now=later), state)
     assert "cold" in decision.diag["fan_assist"]

@@ -21,10 +21,13 @@ from .types import (
 )
 
 RUNNING_MEAN_TAU_H = 7.0 * 24.0
-# House envelope rails at default target 22.5: +/- (band_k + Away +3 K) -> 18.8-26.2.
-ADAPTIVE_MIN_C = 18.8
-ADAPTIVE_MAX_C = 26.2
-ECO_EXTRA_K = 1.5
+# House envelope rails at default target 22.5: +/- (band_k + Away +3 K) -> 18.9-26.1.
+# The band is balanced at this outdoor running mean (Lisbon's yearly average) and has
+# slid fully to its cold or hot side this far from it (its coldest and hottest months).
+WEATHER_CENTER_C = 17.4
+WEATHER_SPAN_K = 6.0
+ECO_EXTRA_K = 1.5  # replaces the ordinary weather stretch
+BOOST_EXTRA_K = 0.7  # further conditioned, never less
 AWAY_EXTRA_K = 3.0
 
 # Lisbon climatological normals used as the outdoor fallback when neither an
@@ -90,15 +93,10 @@ def update_running_mean(t_rm: float | None, t_out: float, dt_h: float) -> float:
     return t_rm + (dt_h / RUNNING_MEAN_TAU_H) * (t_out - t_rm)
 
 
-def adaptive_target(t_rm: float) -> float:
-    """EN 16798 style adaptive comfort temperature, clamped to sane bounds."""
-    return min(max(0.33 * t_rm + 18.8, ADAPTIVE_MIN_C), ADAPTIVE_MAX_C)
-
-
 def house_envelope(settings: Settings) -> tuple[float, float]:
     """Absolute indoor rails: ``target ± (band_k + Away extra)``.
 
-    Default 22.5 +/- 3.7 -> 18.8-26.2 C. Seasonal center may move inside;
+    Default 22.5 +/- 3.6 -> 18.9-26.1 C. Seasonal center may move inside;
     Eco/Away widens cannot command outside.
     """
     half = settings.band_k + AWAY_EXTRA_K
@@ -114,12 +112,34 @@ def clamp_to_envelope(lo: float, hi: float, settings: Settings) -> tuple[float, 
     return lo_c, hi_c
 
 
-def band_center(settings: Settings, t_rm: float | None, zone_offset: float = 0.0) -> float:
-    center = settings.target
-    if t_rm is not None and settings.adaptive_blend > 0:
-        w = min(max(settings.adaptive_blend, 0.0), 1.0)
-        center = (1.0 - w) * settings.target + w * adaptive_target(t_rm)
-    center = center + zone_offset
+def weather_stretch(settings: Settings, t_rm: float | None, preset: str) -> tuple[float, float]:
+    """How much further the band reaches (below, above) the setpoint's own edges.
+
+    People dress for the weather, so the edge it excuses moves: the lower one
+    when the outdoor running mean is cold, the upper one when it is hot, sliding
+    across in between. The calendar plays no part.
+    Eco reaches further that way. Boost reaches the other way: it lets a room be
+    conditioned further, never less. Away is wide on both sides already.
+    """
+    if preset == PRESET_AWAY:
+        return 0.0, 0.0
+    hot = 0.5
+    if t_rm is not None:
+        hot = min(max(0.5 + (t_rm - WEATHER_CENTER_C) / (2.0 * WEATHER_SPAN_K), 0.0), 1.0)
+    if preset == PRESET_BOOST:
+        return hot * BOOST_EXTRA_K, (1.0 - hot) * BOOST_EXTRA_K
+    reach = settings.weather_band_k
+    if preset == PRESET_ECO:
+        reach = max(reach, ECO_EXTRA_K)
+    return (1.0 - hot) * reach, hot * reach
+
+
+def band_center(
+    settings: Settings, t_rm: float | None, zone_offset: float = 0.0, preset: str | None = None
+) -> float:
+    """Middle of the comfort band; ``preset`` defaults to the owner's choice."""
+    below, above = weather_stretch(settings, t_rm, preset or settings.preset)
+    center = settings.target + zone_offset + (above - below) / 2.0
     elo, ehi = house_envelope(settings)
     return min(max(center, elo), ehi)
 
@@ -139,6 +159,7 @@ def zone_band(
     center: float,
     zone_occupied: bool | None,
     house_occupied: bool | None,
+    t_rm: float | None = None,
     extra_half_k: float = 0.0,
     extra_lo_k: float | None = None,
     extra_hi_k: float | None = None,
@@ -152,12 +173,10 @@ def zone_band(
     """
     half = settings.band_k
     preset = effective_preset(settings, house_occupied)
-    if preset == PRESET_ECO:
-        half += ECO_EXTRA_K
-    elif preset == PRESET_AWAY:
+    if preset == PRESET_AWAY:
         half += AWAY_EXTRA_K
-    elif preset == PRESET_BOOST:
-        half = max(0.3, half * 0.5)
+    else:
+        half += sum(weather_stretch(settings, t_rm, preset)) / 2.0
     # Manual uses the underlying band for diagnostics; it does not command.
     # Boost overrides vacant widen (same as it overrides presence-Away).
     # Away already prices in empty-house slack — do not stack vacant +1.5 K.
@@ -281,7 +300,7 @@ def fallback_mode(
     t_rm: float | None,
     current: str,
     indoor_dev: float | None = None,
-    band_k: float = 0.7,
+    band_k: float = 0.6,
 ) -> str:
     """Cold-start rule: live indoor evidence bounded by seasonal sanity.
 
@@ -485,14 +504,6 @@ def _mode_trajectory(zone: ZoneSnapshot, horizon_h: float = MODE_HORIZON_H) -> t
 # -- manufactured excursions (plan A6) ----------------------------------------
 
 
-def _zone_positive_hold(state: ControllerState, zid: str) -> bool:
-    """True when this zone is in a frozen positive-depth (park) hold."""
-    if state.zone(zid).parked_since is not None:
-        return True
-    depth = state.zone(zid).head_depth_k
-    return depth is not None and float(depth) > 0.0
-
-
 def excursion_manufactured(
     zone: ZoneSnapshot,
     *,
@@ -514,7 +525,7 @@ def excursion_manufactured(
         return True
     if state is None:
         return False
-    if state.mode == direction and _zone_positive_hold(state, zone.zone_id):
+    if state.mode == direction and state.zone(zone.zone_id).park_margin is not None:
         return True
     room = state.zone(zone.zone_id)
     last = room.last_cool if cold else room.last_heat
@@ -754,7 +765,16 @@ def dominant_mode(
     # seasonal guard cannot demote (max_hot_k > 0 by construction).
     if not any(forecast_trusted(r.zone) for r in rooms):
         dev = _indoor_deviation(rooms, bands, snap.aux_indoor)
-        mode = fallback_mode(snap.t_rm, state.mode, dev, snap.settings.band_k)
+        half_width = (
+            snap.settings.band_k
+            + sum(
+                weather_stretch(
+                    snap.settings, snap.t_rm, effective_preset(snap.settings, snap.house_occupied)
+                )
+            )
+            / 2.0
+        )
+        mode = fallback_mode(snap.t_rm, state.mode, dev, half_width)
         return _elect(state, mode, now, "fallback")
 
     warm, cold = _integrals(rooms, MODE_HORIZON_H, snap.settings)

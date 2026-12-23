@@ -9,6 +9,8 @@ from .comfort import path_excursion
 from .numeric import finite_float
 from .power import MAX_SAMPLE_GAP_S
 
+ENERGY_COVERAGE = 0.9  # energy must cover this much of the observed comfort
+
 
 @dataclass
 class ComfortTotals:
@@ -47,6 +49,16 @@ class Sample:
     counter_wh: float | None = None
 
 
+@dataclass(frozen=True)
+class Stretch:
+    """One observed interval: its hours, electricity and room-hours."""
+
+    hours: float
+    wh: float
+    inside_h: float
+    observed_h: float
+
+
 @dataclass
 class DailyComfort:
     day: date | None = None
@@ -57,22 +69,26 @@ class DailyComfort:
 
     def observe(
         self, sample: Sample, midnight: float, day: date, *, estimated_w: float | None
-    ) -> None:
-        """Integrate adjacent samples only. Never count downtime as comfort."""
+    ) -> Stretch | None:
+        """Integrate adjacent samples only. Never count downtime as comfort.
+
+        Returns what this sample added, once its energy is known too.
+        """
         previous = self._previous
         if previous and sample.ts <= previous.ts:
-            return
+            return None
         if self.day != day:
             self.day = day
             self.zones.clear()
             self.energy_wh = self.energy_h = 0.0
         self._previous = sample
         if not previous or sample.ts - previous.ts > MAX_SAMPLE_GAP_S:
-            return
+            return None
 
         seconds = sample.ts - max(previous.ts, midnight)
         if seconds <= 0:
-            return
+            return None
+        before = self.total
         fraction = seconds / (sample.ts - previous.ts)
         hours = seconds / 3600
         for zid in previous.rooms.keys() & sample.rooms.keys():
@@ -84,12 +100,16 @@ class DailyComfort:
         # The merged counter is cumulative. A reset, dropout or missing first
         # reading breaks the pair. Qualified residual watts use step-hold.
         if estimated_w is not None:
-            self.energy_wh += estimated_w * hours
+            wh = estimated_w * hours
         elif sample.counter_wh is not None and previous.counter_wh is not None:
-            self.energy_wh += max(0, sample.counter_wh - previous.counter_wh) * fraction
+            wh = max(0, sample.counter_wh - previous.counter_wh) * fraction
         else:
-            return
+            return None
+        self.energy_wh += wh
         self.energy_h += hours
+        observed = self.total.observed_h - before.observed_h
+        outside = self.total.outside_h - before.outside_h
+        return Stretch(hours, wh, observed - outside, observed)
 
     @property
     def total(self) -> ComfortTotals:
@@ -101,12 +121,22 @@ class DailyComfort:
             max((z.peak_cold_k for z in zones), default=0),
         )
 
+    @property
+    def wh_per_comfort_h(self) -> float | None:
+        """Electricity per room-hour spent inside the band; None on a patchy record."""
+        observed = max((z.observed_h for z in self.zones.values()), default=0.0)
+        inside = self.total.observed_h - self.total.outside_h
+        if inside < 1.0 or self.energy_h < ENERGY_COVERAGE * observed:
+            return None
+        return round(self.energy_wh / inside, 1)
+
     def attributes(self) -> dict:
         return {
             "date": self.day.isoformat() if self.day else None,
             **self.total.attributes(),
             "ac_energy_kwh": round(self.energy_wh / 1000, 4) if self.energy_h else None,
             "energy_observed_minutes": round(self.energy_h * 60, 1),
+            "wh_per_comfort_room_hour": self.wh_per_comfort_h,
             "zones": {zid: {"score": z.score, **z.attributes()} for zid, z in self.zones.items()},
         }
 

@@ -32,6 +32,11 @@ PRESET_AWAY = "away"
 PRESET_BOOST = "boost"
 PRESET_MANUAL = "manual"
 
+NIGHT_NORMAL = "normal"
+NIGHT_QUIETER = "quieter"
+NIGHT_SILENT = "silent"
+NIGHT_OPTIONS = (NIGHT_NORMAL, NIGHT_QUIETER, NIGHT_SILENT)
+
 ROOM_TYPE_REGULAR = "regular"
 ROOM_TYPE_WET = "wet"
 
@@ -220,14 +225,15 @@ class Settings:
     """Runtime-tunable settings, backed by HA number/switch/climate entities."""
 
     target: float = 22.5
-    band_k: float = 0.7
+    band_k: float = 0.6
+    # The edge the outdoor mean excuses (cooler when cold, warmer when hot) reaches this far out.
+    weather_band_k: float = 0.7
     min_on_min: float = 20.0
     min_off_min: float = 10.0
     contracted_kva: float = 3.45
     power_factor: float = 1.0
     shed_start_pct: float = 0.88
     shed_restore_pct: float = 0.75
-    adaptive_blend: float = 0.3
     coordination: bool = True
     # House-level: vacant house → Away preset; homecoming clears track deltas.
     presence_adaptation: bool = True
@@ -259,10 +265,8 @@ class Settings:
     # ventilate / cycling path instead of continuous park-holds (opt-in;
     # field data showed ~280 W overnight compression against cool outdoor air).
     night_ventilate: bool = False
-    # Opt-in: keep already-loaded heads parked instead of releasing to off
-    # so the compressor keeps running for house standing load when every
-    # zone is in-band. N≥2 stay as a pack; N=1 elects a leftover anchor.
-    # See anchor._update_anchor / selection._pack_residual_ids.
+    # Opt-in: run on at the lowest output instead of stopping a satisfied head,
+    # so the compressor restarts as rarely as the load allows.
     prefer_continuous: bool = False
     # Per-open-head electrical fan floor (W). Gate = 20 + this * heads.
     fan_floor_per_head_w: float = 55.0
@@ -282,11 +286,10 @@ class Settings:
     preset: str = PRESET_NONE
     zone_offsets: dict[str, float] = field(default_factory=dict)
     zone_enabled: dict[str, bool] = field(default_factory=dict)
-    # Per-zone: at night (heat or cool), prefer other zones so this room's
-    # heads stay off (dryness / snoring). Out-of-band still uses the normal
-    # comfort band. Two hours before night, bank this zone to the
-    # conditioning hold edge (cool lo / heat hi). Mirrored heads defer together.
-    zone_quiet_night: dict[str, bool] = field(default_factory=dict)
+    # Per zone, 22:00-08:00: "normal" (absent), "quieter" or "silent" (``night``).
+    zone_night_noise: dict[str, str] = field(default_factory=dict)
+    # How far (K) an empty room may run past its band when that saves a restart.
+    vacant_allowance_k: float = 1.0
 
     # Automatic uses only capabilities supported by the current evidence.
     predictive_control: PredictiveMode = PredictiveMode.AUTOMATIC
@@ -311,19 +314,13 @@ class ZoneSnapshot:
     is_on: bool = False  # any head actively conditioning
     head_state: str = STATE_STANDBY
     # The house model's all-off forecast: ``free_float[i]`` is i hours from
-    # now (index 0 = now); ``pred_60m`` is its one-hour point.
-    pred_60m: float | None = None
+    # now (index 0 = now).
     free_float: tuple[float, ...] = ()
     # The scorer's skill gate passed for this zone's passive forecast
     # (``planning.passive_gate``). The only forecast-trust input.
     free_float_trusted: bool = False
     draw_w: float | None = None  # learned total electrical draw of the zone
     enabled: bool = True
-    # Park-behavior knowledge (from ParkEstimator): None until classified.
-    park_residuals: bool | None = None
-    # Parked observations accumulated so far (probe bookkeeping: a probe
-    # only counts against the probe budget if it produced observations).
-    park_samples: int = 0
     # Physical conditioning direction of the head right now (MODE_COOL /
     # MODE_HEAT / None), independent of the house's dominant mode. Lets the
     # controller keep tracking a zone that is running out its minimum
@@ -333,38 +330,24 @@ class ZoneSnapshot:
     # translation stays in the adapter; core reads selected direction,
     # availability, and the per-head re-anchor / saturation flags.
     heads: tuple[HeadObservation, ...] = ()
-    park_extraction_w: float | None = None  # sensed-room / per-head parked output (W)
-    # Learned park depth (K) to start from on the next park entry.
-    park_preferred_margin_k: float | None = None
-    # Shallowest (min) fan-type shelf — mode on, no compression (diagnostics).
-    park_fan_type_min_margin_k: float | None = None
-    # Deepest (max) still-compressing residual bin (diagnostics).
-    park_residual_max_margin_k: float | None = None
-    # Entry target: residual↔fan-type edge (bisect of max residual and min
-    # fan-type, finer than the 0.5 K grid).
-    park_residual_edge_k: float | None = None
-    # Is the *current* session margin fan-type? (live electrical class).
-    park_current_is_fan_type: bool | None = None
-    # Hysteresis map copy for depth selection: bin -> [ext_w, duty, n].
+    # What each positive depth was seen to deliver: bin -> [ext_w, duty, n].
     park_margin_bins: dict[str, list[float]] = field(default_factory=dict)
     # Estimated standing heat load of the *zone* at current conditions
-    # (W, >=0, sensed-room inflow x n_rooms). Park extraction is per-head;
-    # exploit compares extraction to standing_load_w / n_rooms.
+    # (W, >=0, sensed-room inflow x n_rooms).
     standing_load_w: float | None = None
     # Signed house-mixing heat flow into the sensed room at current
     # conditions: c_eff * k_mix * (T_house_other - T_zone), sensed-room /
     # per-head frame (W). Positive = heat flowing from the house into this
-    # zone. Used to judge whether a sibling's conditioning already covers
-    # this zone's own standing load via mixing alone (free-ride policy).
+    # zone: whether a neighbour already covers this room.
     mixing_gain_w: float | None = None
-    # Raw mixing coupling strength c_eff * k_mix (W/K), independent of the
-    # instantaneous ΔT - a "how thermally central is this room to the rest
-    # of the house" proxy (used as an anchor-selection tie-break).
+    # Raw mixing coupling strength c_eff * k_mix (W/K).
     mixing_coupling_w_per_k: float | None = None
     # Distinct-report room evidence (spike screening, crossing confirmation,
     # trend). ``temp`` is its spike-free level; None means no history (tests,
     # restarts): readings then count as confirmed and trends are unknown.
     evidence: EvidenceView | None = None
+    # Refrigerant-side coil temperature (°C) when a fresh sensor reports it.
+    coil_c: float | None = None
     # Measured plant-output-to-room delay (s) when the delivery path has
     # learned it; None uses the bounded conservative fallback.
     response_delay_s: float | None = None
@@ -380,9 +363,6 @@ class ModeInputs:
     keys mean "no evidence for this direction" (priors apply).
     """
 
-    cop_by_head_count: Mapping[int, float] = field(default_factory=dict)
-    cop_by_head_count_banded: Mapping[int, float] = field(default_factory=dict)
-    cop_by_depth: Mapping[float, float] = field(default_factory=dict)
     cop_by_band: Mapping[str, float] = field(default_factory=dict)
     # Zone id → zone-total standing load (W) in this direction.
     standing_load_w: Mapping[str, float] = field(default_factory=dict)
@@ -409,11 +389,6 @@ class HouseSnapshot:
     p_grid_over_since: float | None = None  # s demand has exceeded shed threshold
     shed_urgent: bool = False  # immediate shed (critical overload or known-load spike)
     forecast_hours: tuple[float, ...] = ()  # hourly outdoor forecast, aligned with free_float
-    cop_by_head_count: dict[int, float] = field(default_factory=dict)  # empirical COP hints
-    # Head-count COP for the live outdoor band only (cross-N helper drop).
-    cop_by_head_count_banded: dict[int, float] = field(default_factory=dict)
-    # Signed depth-bin COP for the snapshot mode (chase / hold economics).
-    cop_by_depth: dict[float, float] = field(default_factory=dict)
     # Empirical COP by outdoor band ('mild'|'warm'|'hot') for the mode in
     # ``cop_by_band_mode`` (sample-gated, aggregated across head counts).
     # COP-timed widen: advance/defer predictive demand with a bounded wider
@@ -435,12 +410,13 @@ class HouseSnapshot:
     compression_active: bool | None = None
     # When present, even an unknown qualified phase supersedes raw watts.
     electrical: ElectricalEvidence | None = None
-    # 24 h compressor start rate (StartCounter.per_hour). Tevap-loading
-    # helpers roll back above TEVAP_STARTS_MAX.
-    starts_per_hour: float | None = None
     # Recent qualified mean AC draw (W) in the elected direction
     # (power.DrawAverage); None until the window is covered.
     ac_draw_mean_w: float | None = None
+    # Cautious draw (W) of a compressor start, learned from real starts.
+    start_draw_w: float | None = None
+    # Today's learned strategy (``strategy``); None follows ``prefer_continuous``.
+    run_on: bool | None = None
     # Direction-specific inputs (M6); empty → legacy flat fields above.
     mode_inputs: Mapping[str, ModeInputs] = field(default_factory=dict)
     # False on same-sample callbacks (user intent, meter react): decide and
@@ -460,9 +436,6 @@ class HouseSnapshot:
         if self.cop_by_band_mode not in (None, mode):
             return ModeInputs()
         return ModeInputs(
-            cop_by_head_count=self.cop_by_head_count,
-            cop_by_head_count_banded=self.cop_by_head_count_banded,
-            cop_by_depth=self.cop_by_depth,
             cop_by_band=self.cop_by_band,
             standing_load_w={
                 z.zone_id: z.standing_load_w for z in self.zones if z.standing_load_w is not None
@@ -478,14 +451,10 @@ class Command:
     hvac_mode: str  # MODE_OFF | MODE_HEAT | MODE_COOL
     setpoint: float | None = None  # desired *room* temperature (pre drift translation)
     reason: str = ""
-    # When set, the runtime commands the head at (internal - track_delta) in
-    # cooling / (internal + track_delta) in heating, falling back to the
-    # drift translation of `setpoint` if the internal reading is unusable.
-    track_delta: float | None = None
     # Signed head depth (K): cool SP = internal + head_depth_k, heat
     # SP = internal - head_depth_k. Negative = chase track; 0 = zero-hold;
-    # positive = frozen hysteresis residual hold. HA/COP still call that
-    # hold "park"; this command no longer carries a separate park flag.
+    # positive = frozen hold (HA/COP call it "park"). A chase whose internal
+    # reading is unusable falls back to the drift translation of ``setpoint``.
     head_depth_k: float | None = None
     # Positive holds only: total distance (K) the frozen setpoint is asked to
     # sit from its anchor, when that differs from the depth
@@ -513,17 +482,6 @@ class HeadSetting:
 
 
 @dataclass(slots=True)
-class SeekProbe:
-    """A lower-output step waiting for proof that the compressor kept running."""
-
-    ts: float
-    before: HeadSetting  # exact setting to restore
-    # K between the head's reading and its setpoint the step asked for; None
-    # when a head did not report it.
-    gap_k: float | None = None
-
-
-@dataclass(slots=True)
 class ZoneState:
     """Controller memory of one room. ``None`` means never set or dropped.
 
@@ -543,9 +501,9 @@ class ZoneState:
     # on intent change, not on a stale pre-restart assumption.
     last_cmd_mode: str | None = None
 
-    fan: bool | None = None  # fan-assist active
-    # Fan-assist session: (start ts, opposite deviation K at start) to check
-    # the predicted effect appears; cancelled fans back off from this ts.
+    # Fan-only session (``fan_sharing``): start, (level, speed) it began from,
+    # and when a run without measurable effect was abandoned.
+    fan_since: float | None = None
     fan_ref: tuple[float, float] | None = None
     fan_backoff: float | None = None
 
@@ -555,28 +513,23 @@ class ZoneState:
     window_out_since: float | None = None
 
     setting: HeadSetting | None = None
-    track_delta: float | None = None  # chase floor (K), kept through holds
-    parked_since: float | None = None  # kept-loaded session start
-    park_ref: float | None = None  # room temp at the last applied depth change
-    # Working copy of the learned hold depth; synced to ParkEstimator each tick.
-    park_preferred: float | None = None
-    last_park_probe: float | None = None  # consumed-probe spacing
-    last_park_abort: float | None = None  # stillborn-probe retry spacing
-    park_probe_entry: int | None = None  # park_samples at probe entry
-    # When the setting last changed by an issued command. Modulation waits a
-    # response time after it and judges only evidence that arrived since;
-    # after a restart it is adopted at the first tick (re-observe first).
+    # When the setting last changed by an issued command, and the room reading
+    # then. The tracker waits a response time after it and judges only evidence
+    # that arrived since; after a restart it is adopted at the first tick.
     depth_changed_ts: float | None = None
+    ref_temp: float | None = None
+    # The last step to less output as (when, reading-to-setpoint gap it asked
+    # for), and where one last stopped the compressor as (mode, when, gap).
+    last_less: tuple[float, float] | None = None
+    cutoff: tuple[str, float, float] | None = None
+    flat_steps: int = 0  # steps to more output the reading never answered
+    # Depth the running start was opened with, until the compressor answers,
+    # and per mode the deepest that worked with the last failure's time.
+    start_trial: float | None = None
+    start_depths: dict[str, tuple[float, float | None]] = field(default_factory=dict)
 
-    # "Seek lower" probe of a steady hold: the pending step, when the hold last
-    # had to give output back (the probe then rests), where a probe last
-    # stopped the compressor as (mode, when, gap K), and when this hold was
-    # first and last seen (an inherited response clock cannot start a probe).
-    seek: SeekProbe | None = None
-    seek_backoff_ts: float | None = None
-    seek_cutoff: tuple[str, float, float] | None = None
-    seek_hold_ts: float | None = None
-    seek_seen_ts: float | None = None
+    covered_since: float | None = None  # a neighbour was given until a deadline
+    paused_ts: float | None = None  # a power limit interrupted this run
 
     @property
     def head_depth_k(self) -> float | None:
@@ -588,39 +541,28 @@ class ZoneState:
         depth = self.head_depth_k
         return depth if depth is not None and depth > 0.0 else None
 
-    @property
-    def holding(self) -> bool:
-        return self.park_margin is not None
-
     def clamp_future(self, now: float) -> None:
         for name in _ZONE_CLOCKS:
             stamp = getattr(self, name)
             if stamp is not None and stamp > now:
                 setattr(self, name, now)
-        if self.seek is not None:
-            self.seek.ts = min(self.seek.ts, now)
         if self.mode_changes is not None:
             self.mode_changes = [min(t, now) for t in self.mode_changes]
-        if self.fan_ref is not None and self.fan_ref[0] > now:
-            self.fan_ref = (now, self.fan_ref[1])
 
 
 # Timestamps guarded against a backward clock jump (``clamp_future``).
 _ZONE_CLOCKS = (
     "since",
     "last_cmd",
-    "parked_since",
-    "last_park_probe",
-    "last_park_abort",
     "last_cool",
     "last_heat",
+    "fan_since",
     "fan_backoff",
+    "covered_since",
+    "paused_ts",
     "window_since",
     "window_out_since",
     "depth_changed_ts",
-    "seek_backoff_ts",
-    "seek_hold_ts",
-    "seek_seen_ts",
 )
 
 
@@ -633,16 +575,18 @@ def _raw(value):
 _STORED = {
     "zone_on": ("on", _raw),
     "zone_since": ("since", _raw),
-    "zone_track_delta": ("track_delta", float),
-    "zone_parked_since": ("parked_since", float),
-    "zone_last_park_probe": ("last_park_probe", float),
-    "zone_park_probe_entry": ("park_probe_entry", int),
-    "zone_last_park_abort": ("last_park_abort", float),
-    "zone_park_ref": ("park_ref", float),
-    "zone_park_preferred": ("park_preferred", float),
-    "zone_fan": ("fan", bool),
-    "zone_fan_ref": ("fan_ref", lambda v: (float(v[0]), float(v[1]))),
+    "zone_park_ref": ("ref_temp", float),
+    "zone_fan_since": ("fan_since", float),
+    "zone_fan_start": ("fan_ref", lambda v: (float(v[0]), float(v[1]))),
     "zone_fan_backoff": ("fan_backoff", float),
+    "zone_cutoff": ("cutoff", lambda v: (str(v[0]), float(v[1]), float(v[2]))),
+    "zone_start_depths": (
+        "start_depths",
+        lambda v: {
+            str(m): (float(d), None if ts is None else float(ts)) for m, (d, ts) in v.items()
+        },
+    ),
+    "zone_paused_ts": ("paused_ts", float),
     "zone_last_cool": ("last_cool", float),
     "zone_last_heat": ("last_heat", float),
     "zone_mode_changes": ("mode_changes", lambda v: [float(t) for t in v]),
@@ -677,22 +621,19 @@ class ControllerState:
     regime_mode: str | None = None  # direction the regime dwell belongs to
     shed: dict[str, float] = field(default_factory=dict)  # zone_id -> shed ts
     last_shed_action: float = 0.0
-    # prefer_continuous leftover when the pack has drained to N=1
-    # (None when the policy is off or no zone currently qualifies).
-    anchor_zone: str | None = None
-    anchor_since: float = 0.0
-    # sibling-sustain: observed, ORDERED (rider_zone -> lead_zone -> [ewma
-    # in-band ratio, samples]) evidence that a zone stays in-band via house
-    # mixing while a specific sibling conditions. Opportunistic-only: never
-    # forces a reverse-direction probe, purely accumulates from ticks where
-    # the rider was already off/free-riding.
-    sibling_sustain: dict[str, dict[str, tuple[float, int]]] = field(default_factory=dict)
+    # Direction whose last run proved too strong at its lowest output (``house``).
+    cycling: str | None = None
+    # Recent compressor pauses (h) and the running one: how soon restarts follow.
+    quiet_h: list[float] = field(default_factory=list)
+    quiet_since: float = 0.0
     # Plant compression run clock (epoch s). Set on rising edge of
     # p_ac >= compression_floor; cleared after START_DEBOUNCE_S below the
     # floor (brief inverter dips do not reset min_on). Enforced against
     # this clock, not per-zone zone_since.
     plant_compress_since: float = 0.0
     plant_below_since: float = 0.0  # first sub-floor sample while run live
+    plant_idle_since: float = 0.0  # heads on, proven no compression
+    plant_resumed_ts: float = 0.0  # transient: when it last compressed again
     # COP-timed efficiency band: hysteretic half-band widen (K) and direction
     # ('advance'|'defer'|'none'). Center stays fixed. Withdraw only after the
     # COP advantage falls below EXIT *and* every zone has crossed back inside
@@ -703,16 +644,13 @@ class ControllerState:
     # Mode that engaged the widen (heat/cool); held across ticks so a false
     # opposite-mode flip cannot restretch the wrong edge while recovering.
     cop_widen_mode: str | None = None
-    # Tevap-loading helpers: latched off after an overshoot until rooms
-    # recover inside the unwidened far-edge buffer.
-    tevap_blocked: bool = False
-    tevap_active: set[str] = field(default_factory=set)
     _TS_SCALARS = (
         "mode_since",
         "last_auto_since",
         "override_since",
         "regime_since",
-        "anchor_since",
+        "quiet_since",
+        "plant_idle_since",
         "plant_compress_since",
         "plant_below_since",
         "last_shed_action",
@@ -757,26 +695,20 @@ class ControllerState:
             **{key: self.zone_values(name) for key, (name, _) in _STORED.items()},
             "zone_head_depth_k": self.zone_values("head_depth_k"),
             "zone_park_margin": self.zone_values("park_margin"),
-            "zone_force_chase_until": {},  # unused; older versions expect the key
             "regime": self.regime,
             "regime_since": self.regime_since,
             "regime_mode": self.regime_mode,
-            "anchor_zone": self.anchor_zone,
-            "anchor_since": self.anchor_since,
+            "cycling": self.cycling,
+            "quiet_h": list(self.quiet_h),
+            "quiet_since": self.quiet_since,
             "plant_compress_since": self.plant_compress_since,
             "plant_below_since": self.plant_below_since,
             "cop_widen_k": self.cop_widen_k,
             "cop_timing": self.cop_timing,
             "cop_widen_mode": self.cop_widen_mode,
-            "tevap_blocked": self.tevap_blocked,
-            "tevap_active": sorted(self.tevap_active),
             "override_mode": self.override_mode,
             "override_since": self.override_since,
             "override_zone": self.override_zone,
-            "sibling_sustain": {
-                rider: {sib: [ratio, samples] for sib, (ratio, samples) in subs.items()}
-                for rider, subs in self.sibling_sustain.items()
-            },
         }
 
     @classmethod
@@ -797,8 +729,10 @@ class ControllerState:
         st.regime_since = float(data.get("regime_since", 0.0))
         rmode = data.get("regime_mode")
         st.regime_mode = str(rmode) if rmode in (MODE_HEAT, MODE_COOL) else None
-        st.anchor_zone = data.get("anchor_zone")
-        st.anchor_since = float(data.get("anchor_since", 0.0))
+        cycling = data.get("cycling")
+        st.cycling = cycling if cycling in (MODE_HEAT, MODE_COOL) else None
+        st.quiet_h = [h for h in map(finite_float, data.get("quiet_h", [])) if h is not None]
+        st.quiet_since = float(data.get("quiet_since", 0.0))
         st.plant_compress_since = float(data.get("plant_compress_since", 0.0))
         st.plant_below_since = float(data.get("plant_below_since", 0.0))
         st.cop_widen_k = max(0.0, float(data.get("cop_widen_k", 0.0)))
@@ -808,8 +742,6 @@ class ControllerState:
         st.cop_widen_mode = str(wmode) if wmode in (MODE_HEAT, MODE_COOL) else None
         if st.cop_widen_k <= 0.0 or st.cop_timing == "none":
             st.cop_widen_mode = None
-        st.tevap_blocked = bool(data.get("tevap_blocked", False))
-        st.tevap_active = {str(z) for z in data.get("tevap_active", [])}
         # An override timer is only meaningful with its zone: older saves
         # without one restart arbitration instead of transferring elapsed time.
         ozone = data.get("override_zone")
@@ -821,20 +753,19 @@ class ControllerState:
                 st.override_since = float(data.get("override_since", 0.0))
             except (TypeError, ValueError):
                 st.override_zone, st.override_mode = None, None
-        for rider, subs in data.get("sibling_sustain", {}).items():
-            entry: dict[str, tuple[float, int]] = {}
-            for sib, value in subs.items():
-                try:
-                    entry[str(sib)] = (float(value[0]), int(value[1]))
-                except (TypeError, ValueError, IndexError):
-                    continue
-            if entry:
-                st.sibling_sustain[str(rider)] = entry
-        # Local import: head_depth depends on this module.
-        from .head_depth import restore_depths
-
-        restore_depths(st, data.get("zone_head_depth_k", {}), data.get("zone_park_margin", {}))
+        st._restore_settings(data)
         return st
+
+    def _restore_settings(self, data: dict) -> None:
+        """Each room's depth. Older saves held a margin alone inside a hold session."""
+        # Local import: head_depth depends on this module.
+        from .head_depth import set_depth
+
+        held = data.get("zone_parked_since", {})
+        margins = {z: m for z, m in data.get("zone_park_margin", {}).items() if z in held}
+        for zid, depth in (margins | data.get("zone_head_depth_k", {})).items():
+            room = self.zone(str(zid))
+            set_depth(room, HeadSetting(float(depth)), None, room.ref_temp)
 
 
 @dataclass(frozen=True)

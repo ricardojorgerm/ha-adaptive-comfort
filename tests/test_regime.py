@@ -98,21 +98,21 @@ def test_regime_off_switch_restores_cycling():
     assert d.diag["regime"] == "cycling"
 
 
-def test_continuous_regime_parks_without_sibling():
+def test_continuous_regime_keeps_a_lone_satisfied_head_running():
     zones = [make_zone("sat", 23.0, is_on=True, standing_load_w=600.0)]
     st = warmed(zones)
     st.mode = "cool"
     d = controller.tick(snap(zones, t_out=30.0), st)
     assert st.regime == "continuous"
     cmd = next((c for c in d.commands if c.zone_id == "sat"), None)
-    assert cmd is not None and cmd.head_depth_k is not None and cmd.head_depth_k > 0
-    assert st.zone("sat").parked_since is not None
+    assert cmd is not None and cmd.head_depth_k == 0.0  # adopted at its live reading
+    assert st.zone("sat").on is not False
 
 
 def test_continuous_regime_in_heat():
     from custom_components.adaptive_comfort.core.types import MODE_HEAT
 
-    # Satisfied warm zone wants off; continuous still parks without a sibling.
+    # A satisfied room keeps its head running at low output.
     zones = [make_zone("sat", 22.0, is_on=True, standing_load_w=600.0)]
     st = warmed(zones)
     st.mode = MODE_HEAT
@@ -120,7 +120,7 @@ def test_continuous_regime_in_heat():
     d = controller.tick(snap(zones, t_out=5.0, settings=settings), st)
     assert d.diag["regime"] == "continuous"
     cmd = next((c for c in d.commands if c.zone_id == "sat"), None)
-    assert cmd is not None and cmd.head_depth_k is not None and cmd.head_depth_k > 0
+    assert cmd is not None and cmd.head_depth_k == 0.0
 
 
 def test_night_ventilate_forces_ventilate_at_target():
@@ -163,29 +163,6 @@ def test_night_ventilate_skips_continuous_near_cool():
     st = warmed(zones)
     d = controller.tick(night, st)
     assert d.diag["regime"] == "cycling"
-
-
-def test_residual_hold_margin_aware_park_entry():
-    """Entry targets the learned residual-hold edge, not the fan-type shelf."""
-    zones = [
-        make_zone(
-            "sat",
-            23.0,
-            is_on=True,
-            standing_load_w=100.0,
-            park_residuals=True,
-            park_extraction_w=200.0,
-            park_fan_type_min_margin_k=3.0,
-            park_residual_edge_k=2.5,
-        ),
-        make_zone("hot", 26.0, is_on=True, standing_load_w=200.0),
-    ]
-    st = warmed(zones)
-    settings = Settings(hvac_mode=MODE_COOL, target=23.0, auto_regime=False, coordination=False)
-    d = controller.tick(snap(zones, t_out=30.0, settings=settings), st)
-    cmd = next((c for c in d.commands if c.zone_id == "sat" and (c.head_depth_k or 0) > 0), None)
-    assert cmd is not None
-    assert cmd.head_depth_k == 2.5
 
 
 def test_measured_draw_decides_continuous_once_configured():

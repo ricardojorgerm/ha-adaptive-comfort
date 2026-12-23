@@ -1,6 +1,6 @@
 """COP-timed efficiency band widen (center fixed)."""
 
-from custom_components.adaptive_comfort.core import comfort, controller, cop_timing, demand
+from custom_components.adaptive_comfort.core import comfort, controller, cop_timing, need
 from custom_components.adaptive_comfort.core.types import (
     MODE_COOL,
     MODE_HEAT,
@@ -30,7 +30,7 @@ def snap(t_out, forecast, cop_by_band=None, settings=None, temp=24.0, mode=MODE_
     return HouseSnapshot(
         now_ts=NOW,
         local_hour=12.0,
-        settings=settings or Settings(hvac_mode=mode, target=23.0, adaptive_blend=0.0),
+        settings=settings or Settings(hvac_mode=mode, target=23.0, weather_band_k=0.0),
         zones=[make_zone("z1", temp, is_on=True)],
         t_out=t_out,
         forecast_hours=tuple(forecast),
@@ -38,6 +38,11 @@ def snap(t_out, forecast, cop_by_band=None, settings=None, temp=24.0, mode=MODE_
         cop_by_band_mode=mode if band else None,
         **kw,
     )
+
+
+def _wants(zone, band, mode, timing):
+    stand = need.Need.of(zone, band, sum(band) / 2.0, mode)
+    return need.wants_run(zone, stand, band, 20.0, 1.0, timing)
 
 
 def test_arbitrage_advance_when_hot_ahead():
@@ -66,7 +71,7 @@ def test_widen_engages_and_widens_bands():
         24.0,
         [33.0, 34.0],
         cop_by_band={"mild": 2.4, "hot": 1.0},
-        settings=Settings(hvac_mode=MODE_COOL, target=23.0, adaptive_blend=0.0),
+        settings=Settings(hvac_mode=MODE_COOL, target=23.0, weather_band_k=0.0),
     )
     st = ControllerState()
     st.zone("z1").since = NOW - 7200.0
@@ -88,7 +93,7 @@ def test_boost_widen_stretches_cool_lo_only():
         24.0,
         [33.0, 34.0],
         cop_by_band={"mild": 2.4, "hot": 1.0},
-        settings=Settings(hvac_mode=MODE_COOL, target=23.0, adaptive_blend=0.0, preset="boost"),
+        settings=Settings(hvac_mode=MODE_COOL, target=23.0, weather_band_k=0.0, preset="boost"),
     )
     st = ControllerState()
     st.zone("z1").since = NOW - 7200.0
@@ -141,7 +146,7 @@ def test_widen_holds_until_room_crosses_base_lo():
 
 def test_auto_does_not_heat_while_cool_advance_banked():
     """Room below tight lo but inside widened lo must stay cool in summer."""
-    settings = Settings(hvac_mode="auto", target=23.0, adaptive_blend=0.0, band_k=0.7)
+    settings = Settings(hvac_mode="auto", target=23.0, weather_band_k=0.0, band_k=0.7)
     # Banked below base lo (~22.3) but above widened lo (~21.6).
     s = snap(
         24.0,
@@ -178,23 +183,21 @@ def test_prediction_does_not_dig_past_far_edge():
         21.0,
         free_float=(21.0, 22.0, 24.5, 25.0) + (25.0,) * 20,
     )
-    assert not demand._wants_conditioning(zone, 22.5, 23.9, MODE_COOL, 20.0, cop_timing="advance")
+    assert _wants(zone, (22.5, 23.9), MODE_COOL, "advance") is None
     # Still in-band on the approach side: prediction may fire.
     zone_in = make_zone(
         "z1",
         23.2,
         free_float=(23.2, 23.5, 24.5, 25.0) + (25.0,) * 20,
     )
-    assert demand._wants_conditioning(zone_in, 22.5, 23.9, MODE_COOL, 20.0, cop_timing="advance")
+    assert _wants(zone_in, (22.5, 23.9), MODE_COOL, "advance") == "forecast"
     # Heat symmetric: already above hi → no more heat from prediction.
     zone_hot = make_zone(
         "z1",
         24.5,
         free_float=(24.5, 23.0, 21.0, 20.0) + (20.0,) * 20,
     )
-    assert not demand._wants_conditioning(
-        zone_hot, 22.0, 23.5, MODE_HEAT, 20.0, cop_timing="advance"
-    )
+    assert _wants(zone_hot, (22.0, 23.5), MODE_HEAT, "advance") is None
 
 
 def test_heat_advance_when_colder_band_ahead():
@@ -203,7 +206,7 @@ def test_heat_advance_when_colder_band_ahead():
         27.0,
         [24.0, 22.0],
         cop_by_band={"warm": 3.0, "mild": 2.0},
-        settings=Settings(hvac_mode=MODE_HEAT, target=21.0, adaptive_blend=0.0),
+        settings=Settings(hvac_mode=MODE_HEAT, target=21.0, weather_band_k=0.0),
         temp=19.0,
         mode=MODE_HEAT,
     )
@@ -250,7 +253,5 @@ def test_prediction_horizon_stretches_on_advance():
     zone = make_zone("z1", 23.0, free_float=(23.0, 23.2, 23.5, 24.5, 25.0) + (25.0,) * 19)
     # Breach at hour 3; default horizon ~1h would miss; advance looks 4h.
     # Temp 23.0 is in-band (lo=22 hi=23.5) so demand prediction is allowed.
-    assert demand._prediction_justifies_run(zone, 22.0, 23.5, MODE_COOL, 20.0, cop_timing="advance")
-    assert not demand._prediction_justifies_run(
-        zone, 22.0, 23.5, MODE_COOL, 20.0, cop_timing="defer"
-    )
+    assert _wants(zone, (22.0, 23.5), MODE_COOL, "advance") == "forecast"
+    assert _wants(zone, (22.0, 23.5), MODE_COOL, "defer") is None

@@ -77,8 +77,6 @@ def test_hold_without_internal_or_reference_never_uses_drift_fallback():
 
 @pytest.mark.parametrize(("mode", "expected"), [(MODE_COOL, 19.5), (MODE_HEAT, 20.5)])
 def test_chase_reanchors_on_the_live_internal(mode, expected):
-    command = Command("z", mode, 23.0, "demand", track_delta=0.5)
-    assert translate(command, obs(20.0, mode), None, LIMITS, 23.0).device_sp_c == expected
     signed = Command("z", mode, 23.0, "demand", head_depth_k=-0.5)
     assert translate(signed, obs(20.0, mode), None, LIMITS, 23.0).device_sp_c == expected
 

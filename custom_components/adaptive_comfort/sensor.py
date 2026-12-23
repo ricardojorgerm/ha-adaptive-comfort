@@ -27,6 +27,7 @@ from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from .advisory import ADVICE_STATES
 from .const import DOMAIN
 from .coordinator import AdaptiveComfortRuntime, ZoneRuntime
+from .core import comfort
 from .core.assessment_types import AssessmentState
 from .core.learning import LearningState
 from .entity import AdaptiveComfortEntity, AdaptiveComfortZoneEntity
@@ -42,12 +43,6 @@ class HouseSensorDescription(SensorEntityDescription):
 class ZoneSensorDescription(SensorEntityDescription):
     value_fn: Callable[[ZoneRuntime, AdaptiveComfortRuntime], Any] = None
     attr_fn: Callable[[ZoneRuntime, AdaptiveComfortRuntime], dict | None] = lambda _z, _r: None
-
-
-def _park_preferred(zone, runtime) -> float:
-    """The controller's working hold depth, else the learned one."""
-    working = runtime.controller_state.zone(zone.config.zone_id).park_preferred
-    return zone.park.preferred_margin_k if working is None else working
 
 
 def _round(value: float | None, digits: int = 2) -> float | None:
@@ -207,11 +202,11 @@ HOUSE_SENSORS: tuple[HouseSensorDescription, ...] = (
         translation_key="parked_zones",
         state_class=SensorStateClass.MEASUREMENT,
         entity_category=EntityCategory.DIAGNOSTIC,
-        value_fn=lambda r: len(r.controller_state.zone_values("parked_since")),
+        value_fn=lambda r: len(r.controller_state.zone_values("park_margin")),
         attr_fn=lambda r: {
             "zones": sorted(
                 r.zones[zid].config.name
-                for zid in r.controller_state.zone_values("parked_since")
+                for zid in r.controller_state.zone_values("park_margin")
                 if zid in r.zones
             )
         },
@@ -228,8 +223,8 @@ HOUSE_SENSORS: tuple[HouseSensorDescription, ...] = (
             "auto_regime": r.settings.auto_regime,
             "night_ventilate": r.settings.night_ventilate,
             "prefer_continuous": r.settings.prefer_continuous,
-            "anchor_zone": r.controller_state.anchor_zone,
-            "anchor_since": r.controller_state.anchor_since,
+            "strategy": r.last_diag.get("strategy"),
+            "strategy_learning": r.strategy.summary(),
             "plant_compress_since": r.controller_state.plant_compress_since,
         },
     ),
@@ -242,6 +237,7 @@ HOUSE_SENSORS: tuple[HouseSensorDescription, ...] = (
         attr_fn=lambda r: {
             "by_state_24h": r.starts.by_state(time.time()),
             "events_24h": sum(r.starts.by_state(time.time()).values()),
+            "start_draw_w": r.starts.draw_w,
         },
     ),
     HouseSensorDescription(
@@ -322,7 +318,39 @@ def _predictor_mae_30m(zone: ZoneRuntime, r: AdaptiveComfortRuntime) -> float | 
     return None if stat is None else stat["mae_k"]
 
 
+def _band_edge(key: str, edge: int) -> ZoneSensorDescription:
+    """One edge of the comfort band the controller holds this room in now."""
+
+    def value(kind: str, zone: ZoneRuntime, runtime: AdaptiveComfortRuntime) -> float | None:
+        band = runtime.last_diag.get(kind, {}).get(zone.config.zone_id)
+        return None if band is None else _round(band[edge])
+
+    def attrs(zone: ZoneRuntime, runtime: AdaptiveComfortRuntime) -> dict:
+        settings, t_rm = runtime.settings, runtime.t_rm
+        return {
+            "setpoint": settings.target + settings.zone_offsets.get(zone.config.zone_id, 0.0),
+            "outdoor_average": _round(t_rm),
+            "stretch_k": _round(
+                comfort.weather_stretch(settings, t_rm, runtime.effective_preset)[edge]
+            ),
+            "without_efficiency_widening": value("base_bands", zone, runtime),
+        }
+
+    return ZoneSensorDescription(
+        key=key,
+        translation_key=key,
+        native_unit_of_measurement=UnitOfTemperature.CELSIUS,
+        device_class=SensorDeviceClass.TEMPERATURE,
+        state_class=SensorStateClass.MEASUREMENT,
+        entity_category=EntityCategory.DIAGNOSTIC,
+        value_fn=lambda z, r: value("bands", z, r),
+        attr_fn=attrs,
+    )
+
+
 ZONE_SENSORS: tuple[ZoneSensorDescription, ...] = (
+    _band_edge("comfort_band_min", 0),
+    _band_edge("comfort_band_max", 1),
     ZoneSensorDescription(
         key="temperature",
         translation_key="zone_temperature",
@@ -533,14 +561,13 @@ ZONE_SENSORS: tuple[ZoneSensorDescription, ...] = (
         attr_fn=lambda z, r: {
             "device_setpoints": {h.entity_id: h.device_sp_c for h in z.heads},
             "room_temp": None if z.temp is None else round(z.temp, 2),
-            "track_delta_k": r.controller_state.zone(z.config.zone_id).track_delta,
         },
     ),
     ZoneSensorDescription(
         key="want",
         translation_key="zone_want",
         device_class=SensorDeviceClass.ENUM,
-        options=["off", "demand", "helper", "anchor", "free_ride"],
+        options=["off", "demand"],
         entity_category=EntityCategory.DIAGNOSTIC,
         value_fn=lambda z, r: r.zone_want(z),
     ),
@@ -548,28 +575,10 @@ ZONE_SENSORS: tuple[ZoneSensorDescription, ...] = (
         key="control_state",
         translation_key="control_state",
         device_class=SensorDeviceClass.ENUM,
-        options=[
-            "off",
-            "demand",
-            "helper",
-            "park",
-            "runout",
-            "fan_assist",
-            "shed",
-            "conditioning",
-            "manual",
-        ],
+        options=["off", "conditioning", "park", "runout", "fan_assist", "shed", "manual"],
         entity_category=EntityCategory.DIAGNOSTIC,
         value_fn=lambda z, r: r.zone_control_state(z),
         attr_fn=lambda z, r: r.zone_control_attrs(z),
-    ),
-    ZoneSensorDescription(
-        key="track_delta",
-        translation_key="track_delta",
-        native_unit_of_measurement="K",
-        state_class=SensorStateClass.MEASUREMENT,
-        entity_category=EntityCategory.DIAGNOSTIC,
-        value_fn=lambda z, r: _round(r.controller_state.zone(z.config.zone_id).track_delta, 2),
     ),
     ZoneSensorDescription(
         key="park_classification",
@@ -580,7 +589,6 @@ ZONE_SENSORS: tuple[ZoneSensorDescription, ...] = (
         value_fn=lambda z, r: z.park.classification,
         attr_fn=lambda z, r: {
             "park_samples": z.park.samples,
-            "park_preferred_margin_k": _park_preferred(z, r),
             "park_active_ratio": (
                 None if z.park.active_ratio is None else round(z.park.active_ratio, 3)
             ),
@@ -604,7 +612,6 @@ ZONE_SENSORS: tuple[ZoneSensorDescription, ...] = (
         entity_category=EntityCategory.DIAGNOSTIC,
         value_fn=lambda z, r: _round(r.controller_state.zone(z.config.zone_id).park_margin, 2),
         attr_fn=lambda z, r: {
-            "park_preferred_margin_k": _park_preferred(z, r),
             "park_fan_type_min_margin_k": z.park.fan_type_min_margin_k(),
             "park_residual_max_margin_k": z.park.residual_max_margin_k(),
             "park_residual_edge_k": z.park.residual_edge_k(),

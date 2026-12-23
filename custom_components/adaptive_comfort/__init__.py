@@ -4,15 +4,23 @@ from __future__ import annotations
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers import entity_registry as er
 
 from .const import DOMAIN, PLATFORMS
 from .coordinator import AdaptiveComfortRuntime
+
+# Entities earlier releases created and this one no longer has.
+_RETIRED = ("_quiet_night", "_track_delta", "_adaptive_blend")
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     runtime = AdaptiveComfortRuntime(hass, entry)
     await runtime.async_setup()
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = runtime
+    registry = er.async_get(hass)
+    for item in er.async_entries_for_config_entry(registry, entry.entry_id):
+        if item.unique_id.endswith(_RETIRED):
+            registry.async_remove(item.entity_id)
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     entry.async_on_unload(entry.add_update_listener(_async_update_listener))
     return True

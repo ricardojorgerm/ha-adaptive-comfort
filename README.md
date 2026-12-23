@@ -94,11 +94,11 @@ Add bathrooms and hallways as unconditioned rooms. Optional temperature sensors 
 | Timer advice | Findings about minimum run and restart times |
 | Predictive control | Automatic or Shadow only |
 | Switches | Coordination, presence adaptation, shedding, tracking, park learning, auto regime, night ventilate, fan assist, window suggest, manual control |
-| Numbers | Comfort band, adaptive blend, min on/off, contracted kVA, shed thresholds, fan floor per head |
+| Numbers | Comfort band, extra band for the weather, min on/off, contracted kVA, shed thresholds, fan floor per head |
 
 ### Zone devices
 
-Corrected temperature, predicted +60 min, k, ACH, UA, COP, sensible/latent power, drift offset, fit confidence, learning status, learning progress, want/control_state (with park/track attributes), head internal temp, park margin/extraction/classification, conditioning/shed/window-suggestion/occupied binary sensors, comfort offset, zone enabled.
+Corrected temperature, predicted +60 min, k, ACH, UA, COP, sensible/latent power, drift offset, fit confidence, learning status, learning progress, want/control_state (with park/track attributes), head internal temp, comfort band minimum and maximum, park margin/extraction/classification, conditioning/shed/window-suggestion/occupied binary sensors, comfort offset, zone enabled.
 
 ### Learning between AC runs
 

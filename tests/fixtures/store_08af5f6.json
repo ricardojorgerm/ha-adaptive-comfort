@@ -1,0 +1,1215 @@
+{
+ "actuation": {
+  "frozen": {
+   "climate.head": [
+    "cool",
+    1.0,
+    24.0
+   ]
+  },
+  "rounding": {
+   "climate.head": 0.25
+  },
+  "schema": 1
+ },
+ "advice": {
+  "episodes": {},
+  "last_ts": {},
+  "published": {},
+  "schema": 1,
+  "suppressed_ts": {}
+ },
+ "ambient": {
+  "aux": {},
+  "diurnal_coverage": {
+   "seen": [
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null
+   ]
+  },
+  "estimator": {
+   "alias_pairs": 0,
+   "co_moves": [],
+   "evidence_ts": null,
+   "independent_pairs": 0,
+   "last_direction": null,
+   "models": {
+    "cool": {
+     "beta_k": 0.0,
+     "disp_var": 1.0,
+     "drive_ref_w": null,
+     "episodes": 0,
+     "last_rmse_k": null,
+     "tau_off_s": 600.0,
+     "tau_on_s": 299.99999999999994
+    },
+    "heat": {
+     "beta_k": 0.0,
+     "disp_var": 1.0,
+     "drive_ref_w": null,
+     "episodes": 0,
+     "last_rmse_k": null,
+     "tau_off_s": 600.0,
+     "tau_on_s": 299.99999999999994
+    }
+   },
+   "p": [
+    [
+     0.0,
+     0.0,
+     0.0
+    ],
+    [
+     0.0,
+     0.0,
+     0.0
+    ],
+    [
+     0.0,
+     0.0,
+     0.0
+    ]
+   ],
+   "phase": "quiet",
+   "quiet_since": null,
+   "schema": 1,
+   "target_direction": null,
+   "ts": null,
+   "weather_offset_k": 0.0,
+   "weather_pairs": 0,
+   "weather_var": 1.0,
+   "x": [
+    0.0,
+    0.0,
+    0.0
+   ]
+  }
+ },
+ "assessment": {
+  "cop_historical": {},
+  "cop_measured_historical": {},
+  "counter": {
+   "results": []
+  },
+  "fingerprint": null,
+  "history": [],
+  "last_fresh_ts": null,
+  "last_ts": null,
+  "latest_day": null,
+  "ledger": {
+   "eligible": 0,
+   "end_reasons": {},
+   "excluded": {},
+   "total": 0,
+   "whole": [
+    0,
+    0.0,
+    0.0
+   ]
+  },
+  "next_episode_id": 1,
+  "reference_version": 0,
+  "schema": 1,
+  "strata": [],
+  "support": [],
+  "telemetry": {
+   "days": {}
+  },
+  "tracker": {
+   "channels": [],
+   "days": {},
+   "evidence_days": [],
+   "keys": [],
+   "notified": 0,
+   "onset_day": null,
+   "pending": false,
+   "reasons": [],
+   "revision": 0,
+   "since_ts": null,
+   "state": "insufficient_evidence",
+   "zones": []
+  }
+ },
+ "baseline": {
+  "quarantined": {
+   "32": 1200.0
+  },
+  "rises": {},
+  "schema": 3,
+  "slots": [
+   65.0,
+   70.0,
+   75.0,
+   80.0,
+   65.0,
+   70.0,
+   75.0,
+   80.0,
+   65.0,
+   70.0,
+   75.0,
+   80.0,
+   65.0,
+   70.0,
+   75.0,
+   80.0,
+   65.0,
+   70.0,
+   75.0,
+   80.0,
+   65.0,
+   70.0,
+   75.0,
+   80.0,
+   65.0,
+   70.0,
+   75.0,
+   80.0,
+   65.0,
+   70.0,
+   75.0,
+   80.0,
+   null,
+   70.0,
+   75.0,
+   80.0,
+   65.0,
+   70.0,
+   75.0,
+   80.0,
+   65.0,
+   70.0,
+   75.0,
+   80.0,
+   65.0,
+   70.0,
+   75.0,
+   80.0
+  ]
+ },
+ "configured_settings": {
+  "contracted_kva": 3.45,
+  "power_factor": 1.0,
+  "target": 22.5
+ },
+ "controller": {
+  "anchor_since": 0.0,
+  "anchor_zone": null,
+  "cop_timing": "none",
+  "cop_widen_k": 0.0,
+  "cop_widen_mode": null,
+  "last_auto_mode": null,
+  "last_auto_since": 0.0,
+  "mode": "cool",
+  "mode_since": 1750000000.0,
+  "mode_source": "model",
+  "override_mode": null,
+  "override_since": 0.0,
+  "override_zone": null,
+  "plant_below_since": 0.0,
+  "plant_compress_since": 1750000600.0,
+  "regime": "cycling",
+  "regime_mode": null,
+  "regime_since": 0.0,
+  "sibling_sustain": {},
+  "tevap_active": [],
+  "tevap_blocked": false,
+  "window_suggest_out_since": {},
+  "window_suggest_since": {},
+  "zone_fan": {},
+  "zone_fan_backoff": {},
+  "zone_fan_ref": {},
+  "zone_force_chase_until": {},
+  "zone_head_depth_k": {},
+  "zone_last_cool": {},
+  "zone_last_heat": {},
+  "zone_last_park_abort": {},
+  "zone_last_park_probe": {},
+  "zone_mode_changes": {},
+  "zone_on": {
+   "room": true
+  },
+  "zone_park_margin": {},
+  "zone_park_preferred": {
+   "room": 1.5
+  },
+  "zone_park_probe_entry": {},
+  "zone_park_ref": {
+   "room": 22.0
+  },
+  "zone_parked_since": {},
+  "zone_since": {
+   "room": 1750000600.0
+  },
+  "zone_track_delta": {}
+ },
+ "cop_schema": 4,
+ "cop_table": {
+  "cool|2": [
+   3.1,
+   40
+  ],
+  "heat|1": [
+   3.6,
+   8
+  ]
+ },
+ "cop_table_banded": {
+  "cool|2|hot": [
+   2.8,
+   20
+  ]
+ },
+ "cop_table_depth": {
+  "cool|-0.5": [
+   3.0,
+   11
+  ]
+ },
+ "cop_table_state": {
+  "cool|park": [
+   2.2,
+   15
+  ]
+ },
+ "daily": {
+  "day": null,
+  "energy_h": 0.0,
+  "energy_wh": 0.0,
+  "schema": 1,
+  "zones": {}
+ },
+ "draws": {
+  "events": {}
+ },
+ "electrical": {
+  "above": null,
+  "armed": false,
+  "last_qualified_ts": null,
+  "run_observed": false,
+  "run_since": null,
+  "side_since": 0.0
+ },
+ "energy": {
+  "house_wh": 0.0,
+  "lag_wh": {},
+  "last_wh": {},
+  "mode": "max",
+  "pending_reset_wh": {}
+ },
+ "exchange": {},
+ "fingerprints": {
+  "ambient": "3da1563844e541a0096a466a781cd4a1d5306ee634f68f0b5be89b14f3e4aa5e",
+  "meter": "db68d1b8f4e6a181d7a84a330a07d656a82a273838aafa429195e3e79b569315",
+  "room": "6f6a8f321973d58741338bb85cbe0570bc7d77de5e2c493a75e4f05900350bfc"
+ },
+ "model": {
+  "aux": {},
+  "delivery": {
+   "duty": {},
+   "latency": {},
+   "power": {},
+   "rates": {},
+   "timing": {}
+  },
+  "filter": null,
+  "fingerprint": "f875b1535882906b",
+  "holdout": {},
+  "latent": {},
+  "links": {
+   "beta": {},
+   "holdout": {},
+   "mult": [],
+   "reports": [],
+   "stats": {}
+  },
+  "moisture": {},
+  "schema": 1,
+  "storage": {
+   "room": [
+    [
+     -0.5108256237659907,
+     -0.2876820724517809
+    ],
+    [
+     1.5624999999999998,
+     1.0
+    ],
+    0
+   ]
+  },
+  "zone_fingerprints": {
+   "room": "5bdea5f9b8e3cd25"
+  },
+  "zones": {}
+ },
+ "outdoor_diurnal": {
+  "lam": 0.999,
+  "p": [
+   [
+    100.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0
+   ],
+   [
+    0.0,
+    100.0,
+    0.0,
+    0.0,
+    0.0
+   ],
+   [
+    0.0,
+    0.0,
+    100.0,
+    0.0,
+    0.0
+   ],
+   [
+    0.0,
+    0.0,
+    0.0,
+    100.0,
+    0.0
+   ],
+   [
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    100.0
+   ]
+  ],
+  "samples": 0,
+  "theta": [
+   0.0,
+   0.0,
+   0.0,
+   0.0,
+   0.0
+  ]
+ },
+ "predictor_scorer": {
+  "endpoints": [],
+  "events": [],
+  "legacy": {},
+  "schema": 3
+ },
+ "preset_before_manual": "eco",
+ "prev_house_occupied": null,
+ "qualified_cop": {
+  "schema": 5,
+  "tables": {
+   "banded": {},
+   "depth": {},
+   "heads": {
+    "cool|2": [
+     900.0,
+     300.0,
+     6,
+     1750000600.0
+    ]
+   },
+   "state": {}
+  }
+ },
+ "settings": {
+  "adaptive_blend": 0.3,
+  "auto_regime": true,
+  "band_k": 1.0,
+  "contracted_kva": 3.45,
+  "cool_mild_outdoor_c": 22.0,
+  "coordination": true,
+  "fan_assist": false,
+  "fan_floor_per_head_w": 55.0,
+  "hvac_mode": "cool",
+  "min_cool_draw_mild_w": 0.0,
+  "min_cool_draw_w": 0.0,
+  "min_heat_draw_w": 0.0,
+  "min_off_min": 10.0,
+  "min_on_min": 25.0,
+  "night_ventilate": true,
+  "park_learning": true,
+  "power_factor": 1.0,
+  "predictive_control": "automatic",
+  "prefer_continuous": false,
+  "presence_adaptation": true,
+  "preset": "eco",
+  "shed_restore_pct": 0.75,
+  "shed_start_pct": 0.88,
+  "shedding_enabled": false,
+  "target": 21.5,
+  "tracking": true,
+  "window_suggest": false,
+  "zone_enabled": {
+   "room": true
+  },
+  "zone_offsets": {
+   "room": 0.5
+  },
+  "zone_presence_adaptation": true,
+  "zone_quiet_night": {
+   "room": true
+  }
+ },
+ "sources": {},
+ "starts": {
+  "events": []
+ },
+ "t_rm": 19.25,
+ "zones": {
+  "room": {
+   "drift": {
+    "climate.head": {
+     "counts": {
+      "cooling": 3,
+      "standby": 3
+     },
+     "offsets": {
+      "cooling": -2.8,
+      "standby": -0.4
+     },
+     "schema": 2,
+     "tau_s": {},
+     "variances": {
+      "cooling": 1.0,
+      "standby": 1.0
+     }
+    }
+   },
+   "occupancy": {
+    "confirmed": false,
+    "effective": null,
+    "false_since": null,
+    "last_true_ts": null
+   },
+   "park": {
+    "active_mode": "cool",
+    "legacy": {
+     "active_ratio": null,
+     "extraction_w": 30.0,
+     "margin_bins": {},
+     "preferred_margin_k": 1.0,
+     "samples": 9
+    },
+    "modes": {
+     "cool": {
+      "active_ratio": null,
+      "extraction_w": null,
+      "margin_bins": {},
+      "preferred_margin_k": 1.5,
+      "samples": 0
+     },
+     "heat": {
+      "active_ratio": 0.5004048182507762,
+      "extraction_w": 45.03643364256986,
+      "margin_bins": {
+       "1.0": [
+        90.0,
+        1.0,
+        8
+       ],
+       "3.5": [
+        0.0,
+        0.0,
+        8
+       ]
+      },
+      "preferred_margin_k": 1.0,
+      "samples": 16
+     }
+    },
+    "schema": 2
+   },
+   "thermal": {
+    "delivery": {
+     "last_mode": null,
+     "ledgers": {
+      "cool": {
+       "censored": 0,
+       "days": [],
+       "last_ts": null,
+       "rejected": {},
+       "settled": [
+        0.0,
+        0.0,
+        0.0,
+        0
+       ],
+       "total": [
+        0.0,
+        0.0,
+        0.0,
+        0
+       ],
+       "with_latent": [
+        0.0,
+        0.0,
+        0.0,
+        0
+       ]
+      },
+      "heat": {
+       "censored": 0,
+       "days": [],
+       "last_ts": null,
+       "rejected": {},
+       "settled": [
+        0.0,
+        0.0,
+        0.0,
+        0
+       ],
+       "total": [
+        0.0,
+        0.0,
+        0.0,
+        0
+       ],
+       "with_latent": [
+        0.0,
+        0.0,
+        0.0,
+        0
+       ]
+      }
+     }
+    },
+    "fit_closed": {
+     "candidate": null,
+     "candidate_mixing_prior": null,
+     "committed": {
+      "days": [],
+      "envelope": [
+       0.0,
+       0.0
+      ],
+      "episodes": 0,
+      "last_ts": null,
+      "stats": {
+       "count": 0,
+       "info": [
+        [
+         0.0,
+         0.0,
+         0.0,
+         0.0,
+         0.0,
+         0.0,
+         0.0
+        ],
+        [
+         0.0,
+         0.0,
+         0.0,
+         0.0,
+         0.0,
+         0.0,
+         0.0
+        ],
+        [
+         0.0,
+         0.0,
+         0.0,
+         0.0,
+         0.0,
+         0.0,
+         0.0
+        ],
+        [
+         0.0,
+         0.0,
+         0.0,
+         0.0,
+         0.0,
+         0.0,
+         0.0
+        ],
+        [
+         0.0,
+         0.0,
+         0.0,
+         0.0,
+         0.0,
+         0.0,
+         0.0
+        ],
+        [
+         0.0,
+         0.0,
+         0.0,
+         0.0,
+         0.0,
+         0.0,
+         0.0
+        ],
+        [
+         0.0,
+         0.0,
+         0.0,
+         0.0,
+         0.0,
+         0.0,
+         0.0
+        ]
+       ],
+       "score": [
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+       ],
+       "weight": 0.0,
+       "yy": 0.0
+      }
+     },
+     "committed_mixing_prior": null,
+     "holdout": {
+      "cycle_errors": [],
+      "err": [
+       0.0,
+       0.0
+      ],
+      "last_cycle": null,
+      "mixing": [
+       0.0,
+       0.0,
+       0.0
+      ],
+      "response": [
+       0.0,
+       0.0,
+       0.0
+      ],
+      "samples": 0,
+      "sse": [
+       0.0,
+       0.0
+      ],
+      "sse_zero": 0.0,
+      "weight": 0.0,
+      "z2": [
+       0.0,
+       0.0
+      ]
+     },
+     "last_end_ts": null,
+     "noise_var": 0.25,
+     "pending": {
+      "days": [],
+      "envelope": [
+       0.0,
+       0.0
+      ],
+      "episodes": 0,
+      "last_ts": null,
+      "stats": {
+       "count": 0,
+       "info": [
+        [
+         0.0,
+         0.0,
+         0.0,
+         0.0,
+         0.0,
+         0.0,
+         0.0
+        ],
+        [
+         0.0,
+         0.0,
+         0.0,
+         0.0,
+         0.0,
+         0.0,
+         0.0
+        ],
+        [
+         0.0,
+         0.0,
+         0.0,
+         0.0,
+         0.0,
+         0.0,
+         0.0
+        ],
+        [
+         0.0,
+         0.0,
+         0.0,
+         0.0,
+         0.0,
+         0.0,
+         0.0
+        ],
+        [
+         0.0,
+         0.0,
+         0.0,
+         0.0,
+         0.0,
+         0.0,
+         0.0
+        ],
+        [
+         0.0,
+         0.0,
+         0.0,
+         0.0,
+         0.0,
+         0.0,
+         0.0
+        ],
+        [
+         0.0,
+         0.0,
+         0.0,
+         0.0,
+         0.0,
+         0.0,
+         0.0
+        ]
+       ],
+       "score": [
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+       ],
+       "weight": 0.0,
+       "yy": 0.0
+      }
+     },
+     "prior": [
+      0.3,
+      0.1,
+      0.2,
+      0.1,
+      -0.1,
+      0.05,
+      0.0
+     ],
+     "prior_source": "legacy_fit",
+     "quarantine": null,
+     "rejections": {},
+     "reliability": {
+      "bias": 0.0,
+      "blocks": 0,
+      "calibration": 0.0,
+      "mse": 0.0,
+      "mse_zero": 0.0
+     },
+     "response": {
+      "block": null,
+      "candidate_prior": null,
+      "committed_prior": null,
+      "cycle": null
+     },
+     "settling_check": {
+      "settled": {
+       "m2": 0.0,
+       "mean": 0.0,
+       "n": 0,
+       "ts": null,
+       "w": 0.0
+      },
+      "settling": {
+       "m2": 0.0,
+       "mean": 0.0,
+       "n": 0,
+       "ts": null,
+       "w": 0.0
+      }
+     },
+     "solve_noise_var": 0.25
+    },
+    "fit_open": {
+     "candidate": {
+      "block": {
+       "days": [
+        19676
+       ],
+       "envelope": [
+        6.950965657454164,
+        0.5259504538000357
+       ],
+       "episodes": 1,
+       "last_ts": 1700003600.0,
+       "stats": {
+        "count": 12,
+        "info": [
+         [
+          501.16921977352547,
+          -22.66771111566071,
+          -77.3651540971467,
+          -76.51845246795497,
+          -9.81985491159471,
+          -74.01244706288571,
+          -19.312807999612385
+         ],
+         [
+          -22.66771111566071,
+          1.3705496360004195,
+          3.5906437807959017,
+          3.531828298347917,
+          0.6070203192996061,
+          3.3579988538947076,
+          1.1898991354223498
+         ],
+         [
+          -77.3651540971467,
+          3.5906437807959017,
+          11.967054938174478,
+          11.83085297616767,
+          1.5591281190599688,
+          11.427802090463246,
+          3.065270435466089
+         ],
+         [
+          -76.51845246795497,
+          3.531828298347917,
+          11.83085297616767,
+          11.69742851431886,
+          1.5326352177330445,
+          11.302575672931281,
+          3.0134824851824447
+         ],
+         [
+          -9.81985491159471,
+          0.6070203192996061,
+          1.5591281190599688,
+          1.5326352177330445,
+          0.2696264238556148,
+          1.454354366122476,
+          0.5282773032363911
+         ],
+         [
+          -74.01244706288571,
+          3.3579988538947076,
+          11.427802090463246,
+          11.302575672931281,
+          1.454354366122476,
+          10.931920665170784,
+          2.8604535582127593
+         ],
+         [
+          -19.312807999612385,
+          1.1898991354223498,
+          3.065270435466089,
+          3.0134824851824447,
+          0.5282773032363911,
+          2.8604535582127593,
+          1.0351342730036917
+         ]
+        ],
+        "score": [
+         0.3175422959177756,
+         0.1359733993525556,
+         -0.009183735573785975,
+         -0.017625190532499682,
+         0.06476681269482062,
+         -0.04249872575027684,
+         0.12563624821889569
+        ],
+        "weight": 11.967054938174478,
+        "yy": 0.06566981628514422
+       }
+      },
+      "noise_var": 0.010000000000000002,
+      "solve_noise_var": 0.25
+     },
+     "candidate_mixing_prior": null,
+     "committed": {
+      "days": [],
+      "envelope": [
+       0.0,
+       0.0
+      ],
+      "episodes": 0,
+      "last_ts": null,
+      "stats": {
+       "count": 0,
+       "info": [
+        [
+         0.0,
+         0.0,
+         0.0,
+         0.0,
+         0.0,
+         0.0,
+         0.0
+        ],
+        [
+         0.0,
+         0.0,
+         0.0,
+         0.0,
+         0.0,
+         0.0,
+         0.0
+        ],
+        [
+         0.0,
+         0.0,
+         0.0,
+         0.0,
+         0.0,
+         0.0,
+         0.0
+        ],
+        [
+         0.0,
+         0.0,
+         0.0,
+         0.0,
+         0.0,
+         0.0,
+         0.0
+        ],
+        [
+         0.0,
+         0.0,
+         0.0,
+         0.0,
+         0.0,
+         0.0,
+         0.0
+        ],
+        [
+         0.0,
+         0.0,
+         0.0,
+         0.0,
+         0.0,
+         0.0,
+         0.0
+        ],
+        [
+         0.0,
+         0.0,
+         0.0,
+         0.0,
+         0.0,
+         0.0,
+         0.0
+        ]
+       ],
+       "score": [
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+       ],
+       "weight": 0.0,
+       "yy": 0.0
+      }
+     },
+     "committed_mixing_prior": null,
+     "holdout": {
+      "cycle_errors": [],
+      "err": [
+       7.671683451969353,
+       0.0031276792593258607
+      ],
+      "last_cycle": null,
+      "mixing": [
+       0.0,
+       0.0,
+       0.0
+      ],
+      "response": [
+       0.0,
+       0.0,
+       0.0
+      ],
+      "samples": 5,
+      "sse": [
+       11.77111810060304,
+       2.3346167362995792e-06
+      ],
+      "sse_zero": 0.11942175183323647,
+      "weight": 5.0,
+      "z2": [
+       0.9899721007143331,
+       2.8277504282169307e-05
+      ]
+     },
+     "last_end_ts": 1700005100.0,
+     "noise_var": 0.25,
+     "pending": {
+      "days": [
+       19676
+      ],
+      "envelope": [
+       5.9523066716571655,
+       0.6516341327893187
+      ],
+      "episodes": 0,
+      "last_ts": 1700005100.0,
+      "stats": {
+       "count": 5,
+       "info": [
+        [
+         169.19858219213666,
+         -17.615671962041205,
+         -29.06774542981449,
+         -27.616492083795823,
+         -9.025473055202347,
+         -23.413000191250124,
+         -17.13338086476209
+        ],
+        [
+         -17.615671962041205,
+         1.843427924344186,
+         3.0297582492026227,
+         2.8764187150648897,
+         0.9470845127932419,
+         2.4324789527390225,
+         1.796606375855714
+        ],
+        [
+         -29.06774542981449,
+         3.0297582492026227,
+         4.9950024993750635,
+         4.744857817628189,
+         1.5532650879433643,
+         4.02039906985905,
+         2.9481485959137017
+        ],
+        [
+         -27.616492083795823,
+         2.8764187150648897,
+         4.744857817628189,
+         4.507700784617057,
+         1.4740742979568509,
+         3.820811024194089,
+         2.7981274650868997
+        ],
+        [
+         -9.025473055202347,
+         0.9470845127932419,
+         1.5532650879433643,
+         1.4740742979568509,
+         0.48730171475800627,
+         1.2448623771435354,
+         0.9240467934340999
+        ],
+        [
+         -23.413000191250124,
+         2.4324789527390225,
+         4.02039906985905,
+         3.820811024194089,
+         1.2448623771435354,
+         3.242600378594694,
+         2.363874370154125
+        ],
+        [
+         -17.13338086476209,
+         1.796606375855714,
+         2.9481485959137017,
+         2.7981274650868997,
+         0.9240467934340999,
+         2.363874370154125,
+         1.7524021207803697
+        ]
+       ],
+       "score": [
+        -4.447596664924287,
+        0.46781615849442615,
+        0.7658267642843635,
+        0.7265402591744484,
+        0.2410045562184634,
+        0.6128510620370293,
+        0.4568587013947968
+       ],
+       "weight": 4.9950024993750635,
+       "yy": 0.11932345888629223
+      }
+     },
+     "prior": [
+      0.3,
+      0.1,
+      0.2,
+      0.1,
+      -0.1,
+      0.05,
+      0.0
+     ],
+     "prior_source": "legacy_fit",
+     "quarantine": null,
+     "rejections": {},
+     "reliability": {
+      "bias": 0.0,
+      "blocks": 0,
+      "calibration": 0.0,
+      "mse": 0.0,
+      "mse_zero": 0.0
+     },
+     "response": {
+      "block": null,
+      "candidate_prior": null,
+      "committed_prior": null,
+      "cycle": null
+     },
+     "settling_check": {
+      "settled": {
+       "m2": 0.0,
+       "mean": 0.0,
+       "n": 0,
+       "ts": null,
+       "w": 0.0
+      },
+      "settling": {
+       "m2": 0.0,
+       "mean": 0.0,
+       "n": 0,
+       "ts": null,
+       "w": 0.0
+      }
+     },
+     "solve_noise_var": 0.25
+    },
+    "moisture": {
+     "samples": 0,
+     "sources_kg_h": 0.0
+    },
+    "q_transient": 0.0,
+    "schema": 2,
+    "volume_m3": 31.200000000000003
+   }
+  }
+ }
+}

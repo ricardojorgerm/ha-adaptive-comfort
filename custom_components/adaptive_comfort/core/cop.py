@@ -455,17 +455,6 @@ class LedgerEntry:
         return cls(thermal, electrical, int(windows), last)
 
 
-@dataclass(frozen=True)
-class CopHints:
-    """Decision-grade COP maps for one mode, from qualified ledgers only."""
-
-    mode: str
-    by_head_count: dict[int, float] = field(default_factory=dict)
-    by_head_count_banded: dict[int, float] = field(default_factory=dict)  # live band
-    by_band: dict[str, float] = field(default_factory=dict)  # ratio of sums over N
-    by_depth: dict[float, float] = field(default_factory=dict)
-
-
 def _window_keys(window: CopWindow) -> dict[str, str | None]:
     labels = window.labels
     return {
@@ -538,29 +527,13 @@ class CopLedgers:
             if parts[0] == mode:
                 yield parts[1:], entry
 
-    def hints(self, mode: str, band: str | None, min_windows: int = HINT_MIN_WINDOWS) -> CopHints:
-        """Sample-gated maps for one mode; composite (mixed-depth) keys never decide."""
-        by_n = {
-            int(rest[0]): e.cop
-            for rest, e in self._mode_rows("heads", mode)
-            if e.windows >= min_windows
-        }
-        by_n_banded = {
-            int(rest[0]): e.cop
-            for rest, e in self._mode_rows("banded", mode)
-            if rest[1] == band and e.windows >= min_windows
-        }
-        by_depth = {
-            float(rest[0]): e.cop
-            for rest, e in self._mode_rows("depth", mode)
-            if "/" not in rest[0] and e.windows >= min_windows
-        }
-        band_sums: dict[str, tuple[float, float, int]] = {}
+    def by_band(self, mode: str, min_windows: int = HINT_MIN_WINDOWS) -> dict[str, float]:
+        """COP per outdoor band in one mode, from enough qualified windows."""
+        sums: dict[str, tuple[float, float, int]] = {}
         for rest, e in self._mode_rows("banded", mode):
-            th, el, n = band_sums.get(rest[1], (0.0, 0.0, 0))
-            band_sums[rest[1]] = (th + e.thermal_wh, el + e.electrical_wh, n + e.windows)
-        by_band = {b: th / el for b, (th, el, n) in band_sums.items() if n >= min_windows}
-        return CopHints(mode, by_n, by_n_banded, by_band, by_depth)
+            th, el, n = sums.get(rest[1], (0.0, 0.0, 0))
+            sums[rest[1]] = (th + e.thermal_wh, el + e.electrical_wh, n + e.windows)
+        return {b: th / el for b, (th, el, n) in sums.items() if n >= min_windows}
 
     def summary(self, now: float) -> dict:
         """Qualified ledgers with age, beside legacy tables labelled audit-only."""

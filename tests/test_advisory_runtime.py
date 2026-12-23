@@ -57,7 +57,7 @@ def build(hass) -> tuple[AdaptiveComfortRuntime, SimpleNamespace]:
     )
     rt = AdaptiveComfortRuntime(hass, entry)
     rt.settings.hvac_mode = "heat"
-    rt.settings.adaptive_blend = 0
+    rt.settings.weather_band_k = 0
     rt.baseline.slots[:] = [BASELINE_W] * len(rt.baseline.slots)
     return rt, entry
 

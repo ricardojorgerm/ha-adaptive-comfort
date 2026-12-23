@@ -11,8 +11,16 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers import entity_registry as er
 
 from .core.assessment_types import CorroborationKind
-from .core.source import MAX_CLOCK_SKEW_S, Quality, parse_number
-from .readings import report_ts
+from .core.source import (
+    MAX_CLOCK_SKEW_S,
+    POLICY_HEAD,
+    Observation,
+    Quality,
+    Quantity,
+    SourceTracker,
+    parse_number,
+)
+from .readings import read_state, report_ts
 
 _COIL = "indoor_coil_temperature"
 _SHARED = {"compressor_frequency", "compressor_current", "total_ac_power"}
@@ -88,6 +96,17 @@ def compressor_sources(channels: Channels) -> dict[CorroborationKind, str]:
         for key, entity in channels.compressor.items()
         if (kind := _kind(key)) in _UNITS
     }
+
+
+def read_coils(
+    hass: HomeAssistant, sources: SourceTracker, channels: Channels, now_ts: float
+) -> dict[str, Observation]:
+    """Fresh, valid coil temperature per head; anything else is left out."""
+    read = {
+        head: sources.admit(read_state(hass, entity, Quantity.TEMPERATURE, now_ts), POLICY_HEAD)
+        for head, entity in channels.coil_by_head.items()
+    }
+    return {head: obs for head, obs in read.items() if obs.ok}
 
 
 def _kind(key: str) -> CorroborationKind | None:

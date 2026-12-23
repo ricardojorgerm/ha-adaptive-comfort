@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING, Any
 from homeassistant.util import dt as dt_util
 
 from . import checkpoint, telemetry
-from .core import advice, model, planning, psychro, source
+from .core import advice, model, planning, psychro
 from .core.assessment import PassiveAssessment
 from .core.assessment_types import (
     AssessmentObservation,
@@ -34,7 +34,6 @@ from .core.drift import ROOM_SENSOR_SIGMA_K, TempSource
 from .core.response import Direction
 from .core.types import STATE_COOLING, STATE_FAN_ONLY, STATE_HEATING, Decision
 from .prediction import local_day
-from .readings import read_state
 
 if TYPE_CHECKING:
     from .coordinator import AdaptiveComfortRuntime, ZoneRuntime
@@ -55,10 +54,7 @@ class AdvisoryRuntime:
         self.assessment = PassiveAssessment()
         self.advisor = advice.TimerAdvisor()
         self.room_status: dict[str, dict] = {}
-        channels = telemetry.registered_channels(
-            rt.hass, (h for z in rt.zones.values() for h in z.config.heads)
-        )
-        self._coils = channels.coil_by_head
+        channels = rt.channels
         self._compressor = telemetry.compressor_sources(channels)
         self._topology = AssessmentTopology(
             electrical_source=checkpoint.meter_fingerprint(rt.entry.data),
@@ -205,7 +201,10 @@ class AdvisoryRuntime:
             ambient=rt.ambient_estimate,
             solar_clearness=solar[0],
             corroboration=(
-                *self._coil_readings(rt, now_ts),
+                *(
+                    Corroboration(CorroborationKind.COIL_TEMP, o.source_id, o.value, head_id=head)
+                    for head, o in rt.coils.items()
+                ),
                 *self._compressor_readings(rt, now_ts),
             ),
             counter_wh=rt.energy.house_wh if rt.energy.last_wh else None,
@@ -235,23 +234,6 @@ class AdvisoryRuntime:
                 loss_w_per_k=capacity * passive.k_out(zone.door_open),
             )
         return forecasts
-
-    def _coil_readings(self, rt: AdaptiveComfortRuntime, now_ts: float) -> tuple:
-        readings = (
-            (
-                head,
-                rt.sources.admit(
-                    read_state(rt.hass, entity, source.Quantity.TEMPERATURE, now_ts),
-                    source.POLICY_HEAD,
-                ),
-            )
-            for head, entity in self._coils.items()
-        )
-        return tuple(
-            Corroboration(CorroborationKind.COIL_TEMP, obs.source_id, obs.value, head_id=head)
-            for head, obs in readings
-            if obs.ok
-        )
 
     def _compressor_readings(self, rt: AdaptiveComfortRuntime, now_ts: float) -> tuple:
         """Designated outdoor-unit telemetry; stale or unit-less reports stay unknown."""

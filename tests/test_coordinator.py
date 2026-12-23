@@ -13,7 +13,7 @@ from types import SimpleNamespace
 
 from custom_components.adaptive_comfort.actuation import authority_for
 from custom_components.adaptive_comfort.coordinator import AdaptiveComfortRuntime
-from custom_components.adaptive_comfort.core.head_depth import HeadDepth
+from custom_components.adaptive_comfort.core.head_depth import set_depth
 from custom_components.adaptive_comfort.core.heads import DeliveryStatus
 from custom_components.adaptive_comfort.core.types import (
     MODE_COOL,
@@ -55,10 +55,8 @@ async def execute(hass, rt, *commands, revision=0):
 
 
 def held(rt, depth):
-    """A kept-loaded session at ``depth`` (sessions are explicit, not a sign)."""
-    now = time.time()
-    HeadDepth(rt.controller_state, "z").sync(depth)
-    rt.controller_state.zone("z").parked_since = now
+    """The controller believes the zone's heads sit at ``depth``."""
+    set_depth(rt.controller_state.zone("z"), HeadSetting(depth), time.time())
 
 
 def hold(depth, mode=MODE_COOL):
@@ -117,7 +115,6 @@ async def test_hold_without_internal_does_not_drift_fallback(hass):
     await execute(hass, rt, hold(1.5))
     assert devices.calls == []
     assert rt.controller_state.zone("z").head_depth_k is None
-    assert rt.controller_state.zone("z").parked_since is None
 
 
 async def test_hold_on_unavailable_heads_is_released(hass):
@@ -125,7 +122,7 @@ async def test_hold_on_unavailable_heads_is_released(hass):
     rt = runtime(hass)
     held(rt, 1.5)
     await execute(hass, rt, hold(1.5))
-    assert rt.controller_state.zone("z").parked_since is None
+    assert rt.controller_state.zone("z").head_depth_k is None
 
 
 async def test_hold_uses_sibling_with_internal(hass):
@@ -135,7 +132,7 @@ async def test_hold_uses_sibling_with_internal(hass):
     held(rt, 1.5)
     await execute(hass, rt, hold(1.5))
     assert devices.setpoints() == {other: 21.5}
-    assert rt.controller_state.zone("z").parked_since is not None
+    assert rt.controller_state.zone("z").head_depth_k == 1.5
 
 
 async def test_mirrors_freeze_their_own_setpoints_and_step_by_delta(hass):
@@ -162,7 +159,7 @@ async def test_hold_survives_when_two_of_three_heads_express(hass):
     held(rt, 1.5)
     await execute(hass, rt, hold(1.5))
     assert set(devices.setpoints()) == {other, third}
-    assert rt.controller_state.zone("z").parked_since is not None
+    assert rt.controller_state.zone("z").head_depth_k == 1.5
 
 
 async def test_depthless_command_uses_each_heads_drift_offset(hass):
@@ -197,14 +194,12 @@ async def test_refused_command_leaves_zone_bookkeeping_alone(hass):
 
 
 async def test_manual_enter_clears_leftover_depth_without_session(hass):
-    """B1 leftover: positive depth with no parked_since still drops on Manual."""
+    """B1 leftover: positive depth still drops on Manual."""
     rt = runtime(hass)
     rt.controller_state.zone("z").setting = HeadSetting(1.5)
-    rt.controller_state.zone("z").track_delta = 0.5
     rt._apply_intent(UserIntent(preset=PRESET_MANUAL), time.time())
     assert rt.settings.preset == PRESET_MANUAL
     assert rt.controller_state.zone("z").head_depth_k is None
-    assert rt.controller_state.zone("z").track_delta is None
 
 
 async def test_manual_enter_clears_active_hold_session_and_frozen_references(hass):
@@ -214,7 +209,6 @@ async def test_manual_enter_clears_active_hold_session_and_frozen_references(has
     held(rt, 1.5)
     rt._apply_intent(UserIntent(preset=PRESET_MANUAL), time.time())
     rt.actuator.authorize(authority_for(rt.settings.hvac_mode, rt.settings.preset))
-    assert rt.controller_state.zone("z").parked_since is None
     assert rt.controller_state.zone("z").head_depth_k is None
     assert rt.actuator.links[HEAD].frozen is None
 
@@ -237,7 +231,5 @@ async def test_zone_control_attrs_prefers_signed_head_depth(hass):
     rt = runtime(hass)
     zone = rt.zones["z"]
     rt.controller_state.zone("z").setting = HeadSetting(0.0)
-    rt.controller_state.zone("z").track_delta = 0.5
     attrs = rt.zone_control_attrs(zone)
     assert attrs["head_depth_k"] == 0.0
-    assert attrs["track_delta_k"] == 0.5

@@ -8,11 +8,6 @@ output in a hysteresis band around the setpoint. On a multi-split, a
 "satisfied" head's expansion valve may also pass residual refrigerant
 while sibling heads keep the compressor running.
 
-``pick_depth_k`` is the shared selector: demand/helper may choose that
-positive depth when residual bins cover standing load (small-house COP
-advantage); want-off park / run-out still use the same table. Negative
-depth is ordinary tracking (``internal - |delta|`` in cool).
-
 Two axes — do not conflate them:
 
 1. **Thermal classification** (`idle` / `residual` / `unknown`) — EWMA of
@@ -29,28 +24,9 @@ Heat and cool hysteresis differ, so evidence is kept per compressor
 direction (``ModeParks``); pre-split estimators mixed seasons and are kept
 read-only for audit.
 
-Rather than assuming either device behavior, we park heads deliberately
-(bounded probes at first, exploitation once learned) and measure what
-happens. The learned thermal class lets the controller prefer park over
-hard off when a measured residual head covers standing load.
-
-Entry depth targets the *residual-hold* edge, not the fan-type shelf:
-`residual_max_margin_k()` / `residual_edge_k()` find the deepest margin
-that is still meaningfully compressing (just before the dead-band edge),
-which keeps the head doing real work instead of merely idling its fan.
-`fan_type_min_margin_k()` remains for diagnostics (charts the cheapest
-no-compression depth) but is no longer used to pick where to park.
-Ranking a satisfied zone's options: residual-hold park (real output) >
-plain off > fan-type park (fan running, no output) — a live fan-type
-session inside the coil-dry window is released to off exactly like
-`fan_assist` would be, since blowing air over a wet coil re-evaporates
-condensate whether the fan runs standalone or as a keep-temperature park.
-
-preferred_margin_k is the learned park depth (K from the internal
-reading) that has held the room: each park session starts one step below
-it (floored at the minimum park margin so the setpoint stays on the park
-side of the head), may escalate further, and feeds the value back so the
-next park converges on what this head needs.
+The controller uses the map for one thing: the depth from which the unit only
+blows (``fan_type_min_margin_k``) bounds how far output is given up. The edge
+(``residual_edge_k``) and the residual ceiling are charts for the owner.
 """
 
 from __future__ import annotations
@@ -84,12 +60,7 @@ OVERALL = "overall"  # ``seen`` key of the all-depth extraction class
 FAN_FLOOR_BASE_W = 20.0
 FAN_FLOOR_PER_HEAD_W = 55.0
 MARGIN_BIN_K = 0.5
-# Default / bounds; head_depth exposes them as PARK_MARGIN_*.
-DEFAULT_MARGIN_K = 1.0
-MARGIN_MIN_K = 1.0
-MARGIN_MAX_K = 3.0
-# Pull preferred toward a settled session margin on a clean park exit.
-MARGIN_SETTLE_ALPHA = 0.3
+MARGIN_MAX_K = 3.0  # head_depth exposes it as PARK_MARGIN_MAX_K
 # Compression duty at/above this counts as "meaningfully still compressing"
 # for the residual-hold search; below it a bin is fan-type (no compression).
 # Same threshold as fan_type_min_margin_k's <0.3 so the two searches meet at the
@@ -99,10 +70,6 @@ RESIDUAL_HOLD_DUTY_MIN = 0.3
 # between the deepest still-compressing bin and the shallowest fan-type bin
 # above it lands within this many K of the true device hysteresis edge.
 EDGE_STEP_K = 0.25
-# Fraction of per-head standing load a residual bin must cover to be
-# eligible as a hysteresis (positive) depth. Kept in sync with
-# hold_limits.PARK_LOAD_COVER_FRACTION.
-LOAD_COVER_FRACTION = 0.6
 
 
 def fan_floor_w(
@@ -127,68 +94,6 @@ def margin_bin(margin_k: float | None) -> str | None:
     if margin_k is None:
         return None
     return f"{round(margin_k / MARGIN_BIN_K) * MARGIN_BIN_K:.1f}"
-
-
-def shallowest_covering_margin_k(
-    margin_bins: dict[str, list[float]],
-    required_w: float,
-) -> float | None:
-    """Smallest residual-duty margin whose extraction covers ``required_w``."""
-    best: float | None = None
-    for bin_key, (ext, duty, n) in margin_bins.items():
-        if n < CLASSIFY_MIN_SAMPLES or duty < RESIDUAL_HOLD_DUTY_MIN:
-            continue
-        if float(ext) < required_w:
-            continue
-        m = float(bin_key)
-        if best is None or m < best:
-            best = m
-    return best
-
-
-def pick_depth_k(
-    *,
-    mode: str,
-    temp: float | None,
-    lo: float,
-    hi: float,
-    standing_load_w: float | None,
-    n_rooms: int,
-    park_residuals: bool | None,
-    margin_bins: dict[str, list[float]] | None,
-    track_delta: float,
-    park_learning: bool = True,
-) -> tuple[float, str]:
-    """Signed head depth for cool ``SP = internal + depth`` / heat ``- depth``.
-
-    Negative depth is chase tracking; positive is hysteresis residual hold.
-    Pull-down (cool ``temp > hi`` / heat ``temp < lo``) and far-edge
-    overshoot never pick positive depth. Unknown / non-residual heads stay
-    on track until park probes classify them.
-    """
-    chase = -abs(track_delta)
-    if temp is None or mode not in (MODE_COOL, MODE_HEAT) or not park_learning:
-        return chase, "depth_track"
-    if (mode == MODE_COOL and temp > hi) or (mode == MODE_HEAT and temp < lo):
-        return chase, "depth_track"
-    # Past the far edge: demand must not keep coasting deeper.
-    if (mode == MODE_COOL and temp <= lo) or (mode == MODE_HEAT and temp >= hi):
-        return chase, "depth_track"
-    if park_residuals is not True:
-        return chase, "depth_track"
-    bins = margin_bins or {}
-    if standing_load_w is None:
-        # Unknown load: only a proven residual bin may hold (not duty-only).
-        required = RESIDUAL_MIN_W
-    else:
-        required = LOAD_COVER_FRACTION * standing_load_w / max(1, int(n_rooms))
-    covering = shallowest_covering_margin_k(bins, required)
-    # The extra heating step is reserved for observed excess. Evidence there
-    # cannot establish that the ordinary maximum covers the load at startup.
-    if covering is None or covering > MARGIN_MAX_K:
-        return chase, "depth_track"
-    # A covering +0.5 K bin is a supported shallow hold: keep it.
-    return max(covering, MARGIN_BIN_K), "depth_residual"
 
 
 def extraction_w(sensible_w: float, mode: str) -> float:
@@ -263,7 +168,7 @@ def usable_residual_bin(ext: float, duty: float, n: float) -> bool:
 
 
 class ParkEstimator:
-    """EWMA of parked thermal extraction, idle/residual class, preferred margin.
+    """EWMA of parked thermal extraction, idle/residual class and the per-depth map.
 
     `classification` is thermal (extraction_w). Compression vs fan-type is
     electrical — see fan_floor_w / margin_bins duty / fan_type_min_margin_k.
@@ -278,8 +183,6 @@ class ParkEstimator:
             None  # fraction of parked ticks reporting active conditioning
         )
         self.samples = 0
-        # Learned park depth to target on the next park entry (K).
-        self.preferred_margin_k: float = DEFAULT_MARGIN_K
         # Per-margin hysteresis map: bin -> [ewma extraction W, ewma
         # compression duty, samples]. Duty uses the electrical fan floor:
         # ~0 in the fan-type region, ~1 where hysteresis re-engages
@@ -462,7 +365,6 @@ class ParkEstimator:
             "extraction_w": self.extraction_w,
             "active_ratio": self.active_ratio,
             "samples": self.samples,
-            "preferred_margin_k": self.preferred_margin_k,
             "margin_bins": {k: list(v) for k, v in self.margin_bins.items()},
         }
         if self.seen:
@@ -489,16 +391,6 @@ class ParkEstimator:
                 ts = finite_float(v, low=0.0)
                 if ts is not None and (k == OVERALL or k in est.margin_bins):
                     est.seen[str(k)] = ts
-        if data.get("preferred_margin_k") is not None:
-            # A learned +0.5 K hold survives a restart (one grid step minimum).
-            est.preferred_margin_k = min(
-                max(float(data["preferred_margin_k"]), MARGIN_BIN_K), MARGIN_MAX_K
-            )
-        # Idle-only map: a latched 3.0 preferred would re-enter at 2.5.
-        # Keep the bins (ceiling evidence) and cap preferred until residual
-        # extraction exists.
-        if est.residual_max_margin_k() is None and est.margin_bins:
-            est.preferred_margin_k = min(est.preferred_margin_k, DEFAULT_MARGIN_K)
         return est
 
 

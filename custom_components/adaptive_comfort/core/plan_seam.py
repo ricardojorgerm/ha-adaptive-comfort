@@ -2,18 +2,15 @@
 
 from __future__ import annotations
 
-from collections.abc import Collection, Mapping
+from collections.abc import Collection
 
 from . import comfort, planning, plant
-from .band_edges import _known
-from .head_depth import (
-    TRACK_DELTA_DEFAULT_K,
-    HeadDepth,
-)
-from .hold_limits import _depth_saturated
+from .head_depth import GENTLE_DEPTH_K
+from .house import HousePlan
 from .model import ZoneAction
-from .quiet_night import _quiet_night_active
-from .tick_context import COIL_DRY_S, _Context
+from .need import running as is_running
+from .night import quiet_hours
+from .tick_context import COIL_DRY_S, Context
 from .types import (
     MODE_COOL,
     MODE_HEAT,
@@ -50,17 +47,18 @@ def _plan_zone(
     """One zone as the planner sees it: observed action, this tick's baseline, limits."""
     s = snap.settings
     zid = zone.zone_id
-    head = HeadDepth(state, zid)
-    running = _known(state.zone(zid).on, zone.is_on)
-    run_now = ZoneAction.condition(head.chase_floor if head.current is None else head.current)
-    start = ZoneAction.condition(-TRACK_DELTA_DEFAULT_K)
-    last_cool = state.zone(zid).last_cool or 0.0
+    room = state.zone(zid)
+    running = is_running(room.on, zone)
+    depth = GENTLE_DEPTH_K if room.setting is None else room.setting.depth_k
+    run_now = ZoneAction.condition(depth)
+    start = ZoneAction.condition(GENTLE_DEPTH_K)
+    last_cool = room.last_cool or 0.0
     wet_s = max(0.0, last_cool + COIL_DRY_S - snap.now_ts) if last_cool > 0.0 else 0.0
     restrictions = (
         (planning.Restriction.SHED, zid in state.shed),
-        (planning.Restriction.NO_HELPER, _quiet_night_active(s, zid, snap.local_hour, mode)),
+        (planning.Restriction.NO_HELPER, quiet_hours(s, zid, snap.local_hour)),
         (planning.Restriction.COIL_WET, wet_s > 0.0),
-        (planning.Restriction.SATURATED, _depth_saturated(zone)),
+        (planning.Restriction.SATURATED, any(h.available and h.saturated for h in zone.heads)),
     )
     return planning.ZoneContext(
         zone_id=zid,
@@ -72,7 +70,7 @@ def _plan_zone(
         current=run_now if running else ZoneAction.off(),
         baseline=(run_now if running else start) if wanted else ZoneAction.off(),
         clock=plant.zone_clock(state, zid, on=running),
-        chase_floor_k=head.chase_floor if running else -TRACK_DELTA_DEFAULT_K,
+        chase_floor_k=min(depth, GENTLE_DEPTH_K) if running else GENTLE_DEPTH_K,
         restrictions=frozenset(r for r, hit in restrictions if hit),
         stages=stages,
         equilibrium_depth_k=equilibrium_k,
@@ -81,11 +79,11 @@ def _plan_zone(
 
 
 def _review_plan(
-    ctx: _Context,
+    ctx: Context,
     state: ControllerState,
     planner: planning.PlanningInputs,
-    want_on: Mapping[str, bool],
-    demand_ids: Collection[str],
+    plan: HousePlan,
+    wanting: Collection[str],
 ) -> planning.PlanReview:
     """Plan this tick's continuation from the conservative baseline (pure).
 
@@ -119,8 +117,8 @@ def _review_plan(
                 zone,
                 band,
                 mode,
-                wanted=want_on.get(zid, False),
-                demand=zid in demand_ids,
+                wanted=zid in plan.runs,
+                demand=zid in wanting,
                 stages=stages,
                 equilibrium_k=planner.equilibrium(zid, mode),
             )
@@ -142,12 +140,12 @@ def _review_plan(
     )
 
 
-def _consult_planner(
-    ctx: _Context,
+def consult_planner(
+    ctx: Context,
     state: ControllerState,
     planner: planning.PlanningInputs | None,
-    want_on: Mapping[str, bool],
-    demand_ids: Collection[str],
+    plan: HousePlan,
+    wanting: Collection[str],
     diag: dict,
 ) -> planning.PlanReview | None:
     """The planner's review of this tick, when one is configured and can plan."""
@@ -157,7 +155,7 @@ def _consult_planner(
     if blocked_reason is not None:
         diag["planning"] = {"skipped": blocked_reason}
         return None
-    review = _review_plan(ctx, state, planner, want_on, demand_ids)
+    review = _review_plan(ctx, state, planner, plan, wanting)
     diag["plan_id"] = review.result.plan_id
     diag["planning"] = review.diagnostics()
     return review

@@ -27,7 +27,7 @@ from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.event import async_track_state_change_event, async_track_time_interval
 from homeassistant.util import dt as dt_util
 
-from . import checkpoint
+from . import checkpoint, telemetry
 from .actuation import Actuator, Authority, authority_for
 from .advisory import AdvisoryRuntime
 from .const import (
@@ -62,7 +62,7 @@ from .const import (
     SUBENTRY_ROOM,
     SUBENTRY_ZONE,
 )
-from .core import comfort, controller, cop, daily, park, planning, power, psychro, source
+from .core import comfort, controller, cop, daily, park, planning, power, psychro, source, strategy
 from .core import shedding as shedding_module
 from .core.ambient import (
     AmbientEstimate,
@@ -387,6 +387,11 @@ class AdaptiveComfortRuntime:
         self.prediction = PredictionRuntime(self)
         self.readiness: dict = {}
         self.daily = daily.DailyComfort()
+        self.strategy = strategy.StrategyLedger()
+        self.channels = telemetry.registered_channels(
+            hass, (h for z in self.zones.values() for h in z.config.heads)
+        )
+        self.coils: dict[str, source.Observation] = {}
         self.advisory = AdvisoryRuntime(self)
         self._interrupt = asyncio.Event()
         self._last_sample_ts = None
@@ -687,6 +692,9 @@ class AdaptiveComfortRuntime:
             lambda raw: daily.DailyComfort.restore(raw, dt_util.now().date()),
             self.daily,
         )
+        self.strategy = checkpoint.section(
+            data, "strategy", strategy.StrategyLedger.from_dict, self.strategy
+        )
         self.draws = checkpoint.section(data, "draws", DrawEstimator.from_dict, self.draws)
         self.outdoor_diurnal = checkpoint.section(
             data, "outdoor_diurnal", DiurnalModel.from_dict, self.outdoor_diurnal
@@ -712,14 +720,6 @@ class AdaptiveComfortRuntime:
                 lambda raw: ExchangeHistory.from_dict(raw, now),
                 zone.intervals.exchange,
             )
-        # Prefer the higher of controller-working and zone-persisted park depth
-        # so a restart cannot forget a learned margin.
-        for zid, zone in self.zones.items():
-            persisted = zone.park.preferred_margin_k
-            working = self.controller_state.zone(zid).park_preferred
-            best = max(persisted, working) if working is not None else persisted
-            self.controller_state.zone(zid).park_preferred = best
-            zone.park.preferred_margin_k = best
         # Qualified ledgers restore; legacy tables stay readable for audit only.
         # (Zone COP history is versioned by the thermal model's own schema.)
         self.cop = cop.CopLedgers.from_persisted(data)
@@ -760,6 +760,7 @@ class AdaptiveComfortRuntime:
             "baseline": self.baseline.to_dict(),
             "energy": self.energy.to_dict(),
             "daily": self.daily.to_dict(),
+            "strategy": self.strategy.to_dict(),
             "draws": self.draws.to_dict(),
             "outdoor_diurnal": self.outdoor_diurnal.to_dict(),
             "ambient": {
@@ -1083,6 +1084,7 @@ class AdaptiveComfortRuntime:
             self._last_sample_ts = now_ts
             with self.operations.measure("sampling"):
                 self._sample_head_states(now_ts)
+                self.coils = telemetry.read_coils(self.hass, self.sources, self.channels, now_ts)
                 self._sample_power(now_ts, local_hour)
                 self._tick_electrical = self.electrical.latest
                 # Confirmed all-off minutes count as 0 W even without a meter sample.
@@ -1275,12 +1277,25 @@ class AdaptiveComfortRuntime:
             if (zone := self.zones[zid]).temp_trusted and zone.temp is not None
         }
         watts = None if self.entry.data.get(CONF_CONSUMPTION) else self.electrical_at(now).p_ac_w
-        self.daily.observe(
+        stretch = self.daily.observe(
             daily.Sample(now, rooms, counter_wh),
             dt_util.start_of_local_day(local).timestamp(),
             local.date(),
             estimated_w=watts,
         )
+        if stretch is None:
+            return
+        ambient = self.t_out if self.ambient_trusted else None
+        self.strategy.observe_weather(stretch.hours, ambient, decision.state.mode)
+        # Manual and hub Off belong to neither strategy.
+        if self.actuator.authority is Authority.ADAPTIVE:
+            self.strategy.file(now, stretch.hours, stretch.wh, stretch.inside_h, stretch.observed_h)
+
+    def _run_on(self, now: float) -> bool:
+        """Today's strategy for a room that is comfortable: keep going or cycle."""
+        preferred = strategy.CONTINUOUS if self.settings.prefer_continuous else strategy.CYCLING
+        day = dt_util.as_local(dt_util.utc_from_timestamp(now)).date().isoformat()
+        return self.strategy.choose(day, now, preferred) == strategy.CONTINUOUS
 
     def daily_attributes(self) -> dict:
         return {
@@ -1297,7 +1312,7 @@ class AdaptiveComfortRuntime:
                 action=zone.head_state,
                 off_for_s=None if zone.all_off_since is None else now_ts - zone.all_off_since,
                 depth_k=self._zone_head_depth_k(zid),
-                parked=self.controller_state.zone(zid).parked_since is not None,
+                parked=self.controller_state.zone(zid).park_margin is not None,
             )
             for zid, zone in self.zones.items()
         ]
@@ -1318,12 +1333,6 @@ class AdaptiveComfortRuntime:
         result = house_presence(presence_state(self.hass, data.get(CONF_PRESENCE)), rooms)
         self.presence_source = result.source
         occupied = result.occupied
-        if (
-            self.settings.presence_adaptation
-            and self._prev_house_occupied is False
-            and occupied is True
-        ):
-            self.reset_track_deltas()
         self._prev_house_occupied = occupied
         self.house_occupied = occupied
 
@@ -1585,7 +1594,7 @@ class AdaptiveComfortRuntime:
         shares: dict[str, float] = {}
         if p_ac_w is not None and active:
             mode = _draw_mode(*active)
-            center = comfort.band_center(self.settings, self.t_rm)
+            center = comfort.band_center(self.settings, self.t_rm, preset=self.effective_preset)
             shares = power.allocate_power(
                 p_ac_w,
                 [
@@ -1626,11 +1635,8 @@ class AdaptiveComfortRuntime:
             self.cop.file(window)
 
     def _zone_head_depth_k(self, zid: str) -> float | None:
-        """Live signed head depth, else the remembered chase floor."""
-        room = self.controller_state.zone(zid)
-        if room.setting is not None:
-            return room.setting.depth_k
-        return None if room.track_delta is None else -room.track_delta
+        """Live signed head depth; None while the heads are not modulated."""
+        return self.controller_state.zone(zid).head_depth_k
 
     def _update_zone_estimators(
         self,
@@ -1701,7 +1707,7 @@ class AdaptiveComfortRuntime:
         zone.latent_w = delivery.latent_w or 0.0  # undefended latent is published as none
         zone.sensible_start_ts = result.closed.start_ts
         zone.sensible_ts = result.closed.end_ts
-        parked = self.controller_state.zone(zone.config.zone_id).parked_since is not None
+        parked = self.controller_state.zone(zone.config.zone_id).park_margin is not None
         if observation.outcome.kind is IntervalKind.DELIVERY and not parked:
             zone.last_on_sensible_w = delivery.sensible_w
 
@@ -1826,12 +1832,11 @@ class AdaptiveComfortRuntime:
             zone.parks.expire_idle(now_ts)
         st = self.controller_state
         if st.mode in (MODE_COOL, MODE_HEAT):
-            for zid, zone in self.zones.items():
-                if zone.parks.select(st.mode):
-                    st.zone(zid).park_preferred = zone.park.preferred_margin_k
+            for zone in self.zones.values():
+                zone.parks.select(st.mode)
         settled = self.electrical_at(now_ts).settled_above
         holding = {
-            zid for zid, z in self.zones.items() if z.is_on or st.zone(zid).parked_since is not None
+            zid for zid, z in self.zones.items() if z.is_on or st.zone(zid).park_margin is not None
         }
         for zid, zone in self.zones.items():
             applied = self._applied_hold(zid)
@@ -1888,8 +1893,6 @@ class AdaptiveComfortRuntime:
         if margin is None or margin <= 0.0:
             return None
         since = st.zone(zid).depth_changed_ts
-        if since is None:
-            since = st.zone(zid).parked_since
         if since is None:
             return None
         actuator = getattr(self, "actuator", None)
@@ -1948,23 +1951,13 @@ class AdaptiveComfortRuntime:
                     head_state=zone.head_state,
                     draw_w=self.draws.draw_w(zone.config.zone_id, _draw_mode(zone)),
                     enabled=self.settings.zone_enabled.get(zone.config.zone_id, True),
-                    park_residuals=zone.park.residuals,
-                    park_extraction_w=zone.park.extraction_w,
-                    park_preferred_margin_k=zone.park.preferred_margin_k,
-                    park_fan_type_min_margin_k=zone.park.fan_type_min_margin_k(),
-                    park_residual_max_margin_k=zone.park.residual_max_margin_k(),
-                    park_residual_edge_k=zone.park.residual_edge_k(),
-                    park_current_is_fan_type=zone.park.current_is_fan_type(
-                        self.controller_state.zone(zone.config.zone_id).park_margin
-                    ),
                     park_margin_bins={k: list(v) for k, v in zone.park.margin_bins.items()},
-                    park_samples=zone.park.samples,
                     head_mode=conditioning_mode(zone.head_state),
                     heads=zone.heads,
                     standing_load_w=zone.standing_load_w,
                     mixing_gain_w=mixing_gain_w,
                     mixing_coupling_w_per_k=mixing_coupling,
-                    pred_60m=zone.pred_60m,
+                    coil_c=self._coil_c(zone),
                     free_float=zone.free_float,
                     free_float_trusted=self.prediction.passive_trusted(
                         zid,
@@ -1974,15 +1967,10 @@ class AdaptiveComfortRuntime:
                     ),
                 )
             )
-        band = power.outdoor_band(self.t_out if self.ambient_trusted else None)
         mode_inputs = {}
         for mode, sign in ((MODE_COOL, 1), (MODE_HEAT, -1)):
-            hints = self.cop.hints(mode, band)
             mode_inputs[mode] = ModeInputs(
-                cop_by_head_count=hints.by_head_count,
-                cop_by_head_count_banded=hints.by_head_count_banded,
-                cop_by_depth=hints.by_depth,
-                cop_by_band=hints.by_band,
+                cop_by_band=self.cop.by_band(mode),
                 standing_load_w={zid: max(0.0, sign * load) for zid, load in inflows.items()},
                 response_delay_s={
                     zid: delay
@@ -2021,8 +2009,9 @@ class AdaptiveComfortRuntime:
             p_ac=self.p_ac,
             compression_floor_w=self.electrical.latest.floor_w,
             compression_active=self.electrical.latest.compressing,
-            starts_per_hour=self.starts.per_hour(now_ts),
             ac_draw_mean_w=self.draw.mean_w(self.controller_state.mode),
+            start_draw_w=self.starts.draw_w,
+            run_on=self._run_on(now_ts),
         )
 
     @staticmethod
@@ -2054,11 +2043,6 @@ class AdaptiveComfortRuntime:
             settings.predictive_control = mode
 
         await self.async_apply_intent(UserIntent(edit=apply))
-
-    def reset_track_deltas(self) -> None:
-        """Clear sticky tracking depth (Manual enter / house vacant→occupied)."""
-        for room in self.controller_state.zones.values():
-            room.track_delta = None
 
     # -- user intent (plan A1, section 4) --------------------------------------
 
@@ -2107,7 +2091,7 @@ class AdaptiveComfortRuntime:
         if preset is not None and preset != settings.preset:
             if preset == PRESET_MANUAL:
                 self._preset_before_manual = settings.preset
-                controller.enter_manual(self.controller_state, now_ts)
+                controller.enter_manual(self.controller_state)
             settings.preset = preset
         if intent.hvac_mode is not None:
             settings.hvac_mode = intent.hvac_mode
@@ -2123,6 +2107,11 @@ class AdaptiveComfortRuntime:
     @property
     def effective_preset(self) -> str:
         return comfort.effective_preset(self.settings, self.house_occupied)
+
+    def _coil_c(self, zone: ZoneRuntime) -> float | None:
+        """Mean coil temperature of a room's heads; None unless every one reports."""
+        read = [self.coils.get(head) for head in zone.config.heads]
+        return None if not read or None in read else sum(o.value for o in read) / len(read)
 
     def zone_want(self, zone: ZoneRuntime) -> str:
         """Controller desire for this zone (demand/helper/off) from last tick."""
@@ -2143,7 +2132,7 @@ class AdaptiveComfortRuntime:
         for zid in self.zones:
             enabled = self.settings.zone_enabled.get(zid, True)
             if self._prev_zone_enabled.get(zid, True) and not enabled:
-                controller.disable_zone(state, zid, now_ts)
+                controller.disable_zone(state, zid)
                 stops.append(Command(zone_id=zid, hvac_mode=MODE_OFF, reason="disabled"))
             enabled_now[zid] = enabled
         return stops, enabled_now
@@ -2249,11 +2238,6 @@ class AdaptiveComfortRuntime:
         self.warm_excess_kh = decision.diag.get("warm_excess_kh")
         self.cold_deficit_kh = decision.diag.get("cold_deficit_kh")
         self.window_suggestions = decision.window_suggestions
-        # Persist learned park depth onto each zone's ParkEstimator (survives restart).
-        for zid, preferred in decision.state.zone_values("park_preferred").items():
-            zone = self.zones.get(zid)
-            if zone is not None:
-                zone.park.preferred_margin_k = preferred
         self._update_free_float_deviation(snapshot)
         dispatch_ts = time.time()
         sent = await self._async_execute([*stops, *decision.commands], revision, now_ts)
@@ -2305,37 +2289,26 @@ class AdaptiveComfortRuntime:
         if self.manual_control and self.settings.hvac_mode != MODE_OFF:
             return "manual"
         zid = zone.config.zone_id
-        st = self.controller_state
-        if zid in st.shed:
+        room = self.controller_state.zone(zid)
+        if zid in self.controller_state.shed:
             return "shed"
-        if st.zone(zid).parked_since is not None:
-            return "park"
-        if st.zone(zid).fan:
+        if room.fan_since is not None:
             return "fan_assist"
-        if zone.last_control_reason == "runout":
+        if not (room.on or zone.is_on):
+            return "off"
+        if (self.last_diag.get("why") or {}).get(zid) == "min_on":
             return "runout"
-        demand = set(self.last_diag.get("demand") or [])
-        helpers = set(self.last_diag.get("helpers") or [])
-        if zid in demand:
-            return "demand"
-        if zid in helpers:
-            return "helper"
-        if st.zone(zid).on or zone.is_on:
-            return "conditioning"
-        return "off"
+        return "park" if room.park_margin is not None else "conditioning"
 
     def zone_control_attrs(self, zone: ZoneRuntime) -> dict:
-        """Detail for the control_state sensor — replaces separate reason/parked entities."""
+        """Detail for the control_state sensor: why it runs, and why its depth (did not) move."""
         zid = zone.config.zone_id
-        st = self.controller_state
-        parked = st.zone(zid).parked_since is not None
-        head_depth = self._zone_head_depth_k(zid)
-        track = st.zone(zid).track_delta
+        margin = self.controller_state.zone(zid).park_margin
         attrs: dict = {
             "last_reason": zone.last_control_reason or "none",
-            "parked": parked,
-            "track_delta_k": track,
-            "head_depth_k": head_depth,
+            "why": (self.last_diag.get("why") or {}).get(zid, "off"),
+            "strategy": self.last_diag.get("strategy"),
+            "head_depth_k": self._zone_head_depth_k(zid),
         }
         # Why the depth did (not) move, what the room evidence says, and
         # whether the heads confirmed what was issued.
@@ -2358,13 +2331,8 @@ class AdaptiveComfortRuntime:
         if actuator is not None:
             attrs["delivery"] = actuator.zone_delivery(zid)
         attrs["park_sample"] = zone.park_sample
-        if parked:
-            attrs["park_margin_k"] = st.zone(zid).park_margin
-            attrs["park_preferred_margin_k"] = (
-                zone.park.preferred_margin_k
-                if st.zone(zid).park_preferred is None
-                else st.zone(zid).park_preferred
-            )
+        if margin is not None:
+            attrs["park_margin_k"] = margin
             attrs["park_classification"] = zone.park.classification
             attrs["park_extraction_w"] = (
                 None if zone.park.extraction_w is None else round(zone.park.extraction_w, 0)
@@ -2378,9 +2346,7 @@ class AdaptiveComfortRuntime:
             attrs["park_fan_type_min_margin_k"] = zone.park.fan_type_min_margin_k()
             attrs["park_residual_max_margin_k"] = zone.park.residual_max_margin_k()
             attrs["park_residual_edge_k"] = zone.park.residual_edge_k()
-            attrs["park_current_is_fan_type"] = zone.park.current_is_fan_type(
-                st.zone(zid).park_margin
-            )
+            attrs["park_current_is_fan_type"] = zone.park.current_is_fan_type(margin)
         return attrs
 
     def _update_free_float_deviation(self, snapshot: HouseSnapshot) -> None:
@@ -2392,7 +2358,7 @@ class AdaptiveComfortRuntime:
         error see `predictor_scorer` / `predictor_stats()`.
         """
         deviations = []
-        center = comfort.band_center(self.settings, self.t_rm)
+        center = comfort.band_center(self.settings, self.t_rm, preset=self.effective_preset)
         for zone in snapshot.zones:
             free_float = self.zones[zone.zone_id].free_float
             if free_float:
@@ -2427,7 +2393,7 @@ class AdaptiveComfortRuntime:
             elif (command.head_depth_k or 0.0) > 0.0 and not expressed:
                 # No head can express the hold: end the session so the learner
                 # does not attribute observations to a park that never ran.
-                release_hold(self.controller_state, command.zone_id, now_ts)
+                release_hold(self.controller_state, command.zone_id)
         return await self.actuator.async_flush(now_ts)
 
     # -- entity-facing helpers ------------------------------------------------------

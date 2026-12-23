@@ -248,8 +248,7 @@ def _needs_off(
         or zone.head_state in _LEGACY_ACTION  # conditioning or fan reported
         or heads[0].selected_mode != MODE_OFF  # legacy head_mode
         or state.zone(zid).on
-        or state.zone(zid).fan
-        or state.zone(zid).parked_since is not None
+        or state.zone(zid).fan_since is not None
     )
 
 
@@ -270,10 +269,9 @@ def hub_off(zones: Sequence[ZoneSnapshot], state: ControllerState, now: float) -
             send = False
         if state.zone(zid).on:
             record_transition(state, zid, now, False)
-        release_hold(state, zid, now, zone)
-        state.zone(zid).fan = None
-        state.zone(zid).fan_ref = None
-        state.zone(zid).track_delta = None
+        release_hold(state, zid)
+        state.zone(zid).fan_since = state.zone(zid).fan_ref = None
+        state.zone(zid).paused_ts = None
         state.zone(zid).last_setpoint = None
         if send:
             commands.append(Command(zid, MODE_OFF, None, "hub_off"))

@@ -70,7 +70,7 @@ async def test_invalid_sections_do_not_destroy_good_settings_or_guards(hass):
     )
     assert rt.manual_control
     assert rt.settings.target == 22.5
-    assert rt.settings.band_k == 0.7
+    assert rt.settings.band_k == 0.6
     assert rt.settings.min_on_min == 15
     assert rt.t_rm is None
     assert rt.controller_state.zone_values("since") == {"room": 500}

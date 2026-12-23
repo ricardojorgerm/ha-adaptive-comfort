@@ -2,7 +2,7 @@
 
 import pytest
 
-from custom_components.adaptive_comfort.core import comfort, controller, demand
+from custom_components.adaptive_comfort.core import comfort, controller, need
 from custom_components.adaptive_comfort.core.types import (
     MODE_AUTO,
     MODE_COOL,
@@ -267,6 +267,11 @@ def test_band_excursion_time_outside_is_exact():
 # --- M1: breach and peak on the same bounded horizon --------------------------
 
 
+def _forecast_run(zone, band, mode):
+    stand = need.Need.of(zone, band, sum(band) / 2.0, mode)
+    return need.wants_run(zone, stand, band, 20.0, 1.0)
+
+
 @pytest.mark.parametrize("mode", [MODE_COOL, MODE_HEAT])
 def test_remote_peak_with_tiny_near_term_breach_does_not_start(mode):
     """A 0.02 K nick within the run horizon, 2 K only hours later (heat/cool mirrored)."""
@@ -275,21 +280,7 @@ def test_remote_peak_with_tiny_near_term_breach_does_not_start(mode):
     edge = hi if mode == MODE_COOL else lo
     path = [edge - sign * 0.3, edge + sign * 0.02] + [edge + sign * 2.0] * 10
     zone = make_zone("z", path[0], free_float=path)
-    assert not demand._prediction_justifies_run(zone, lo, hi, mode, 20.0)
+    assert _forecast_run(zone, (lo, hi), mode) is None
     # The same peak inside the horizon does justify the run.
     near = make_zone("z", path[0], free_float=[path[0], edge + sign * 2.0, *path[2:]])
-    assert demand._prediction_justifies_run(near, lo, hi, mode, 20.0)
-
-
-@pytest.mark.parametrize("mode", [MODE_COOL, MODE_HEAT])
-def test_handoff_duration_integrates_inside_the_run_horizon(mode):
-    lo, hi = 21.0, 23.0
-    sign = 1.0 if mode == MODE_COOL else -1.0
-    edge = hi if mode == MODE_COOL else lo
-    # Crosses the edge at 0.5 h and stays out; only hours far beyond count no more.
-    zone = make_zone(
-        "z", edge - sign * 0.5, free_float=[edge - sign * 0.5] + [edge + sign * 0.5] * 11
-    )
-    assert demand._predicted_oob_s(zone, lo, hi, mode, 1.0) == pytest.approx(1800.0)
-    untrusted = make_zone("z", zone.temp, free_float=zone.free_float, free_float_trusted=False)
-    assert demand._predicted_oob_s(untrusted, lo, hi, mode, 1.0) == 0.0
+    assert _forecast_run(near, (lo, hi), mode) == "forecast"

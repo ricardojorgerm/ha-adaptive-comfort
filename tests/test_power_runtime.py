@@ -173,7 +173,7 @@ def test_compression_floor_counts_fan_only_and_parked_heads():
     fan = zone("fan", state=STATE_FAN_ONLY)
     held = zone("held", n_rooms=2)
     rt = runtime({}, {}, [zone("a", state=STATE_COOLING), fan, held])
-    rt.controller_state.zone("held").parked_since = NOW - 600.0
+    rt.controller_state.zone("held").setting = HeadSetting(1.0)
     floor = rt._compression_floor_w(rt._head_activities(NOW))
     assert floor == park.fan_floor_w(4, per_head_w=rt.settings.fan_floor_per_head_w)
 
@@ -204,7 +204,7 @@ def _park_rt(*zones: ZoneRuntime, margin: float = 1.0) -> AdaptiveComfortRuntime
     # Held long enough that a fresh fit's whole interval (ending NOW - 60 s)
     # ran at this depth and the settle delay has passed.
     since = NOW - max(PARK_OBS_DELAY_S, FIT_STEP_S + 60.0) - 10.0
-    rt.controller_state.zone("p").parked_since = since
+    rt.controller_state.zone("p").depth_changed_ts = since
     rt.controller_state.zone("p").setting = HeadSetting(margin)
     return rt
 
@@ -280,14 +280,10 @@ def test_park_evidence_follows_the_house_direction():
     parked = _parked("p", sensible_w=400.0, fresh=True)
     parked.head_state = STATE_HEATING
     rt = _park_rt(parked)
-    parked.park.preferred_margin_k = 2.5  # cool estimator's learned depth
-    rt.controller_state.zone("p").park_preferred = 2.5
     rt.controller_state.mode = MODE_HEAT
     _settle(rt, 600.0)
     rt._update_park_learners(NOW)
     assert parked.parks.active_mode == MODE_HEAT
-    heat_default = park.ParkEstimator().preferred_margin_k
-    assert rt.controller_state.zone("p").park_preferred == heat_default
     assert parked.parks.by_mode[MODE_HEAT].extraction_w == 400.0
     assert parked.parks.by_mode[MODE_COOL].samples == 0
     # A head still running the other direction is not this ledger's evidence.
@@ -419,7 +415,7 @@ def test_persisted_power_state_round_trips_and_legacy_cop_stays_audit_only():
     restored.cop = cop.CopLedgers.from_persisted(stored)
     restored.electrical = power.ElectricalTracker.from_dict(stored["electrical"])
     assert restored.cop.legacy["heads"] == {"cool|1": (9.0, 9999)}
-    assert restored.cop.hints(MODE_COOL, "hot").by_head_count == {}
+    assert restored.cop.by_band(MODE_COOL) == {}
     grid = source.observe(
         GRID, source.Quantity.POWER, "900", received_ts=NOW + 60, observed_ts=NOW + 60
     )

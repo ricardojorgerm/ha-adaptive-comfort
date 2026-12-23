@@ -413,19 +413,44 @@ class ElectricalTracker:
         return tracker
 
 
+START_PEAK_SPAN_S = 900.0  # a start surges, then settles, within this time
+START_PEAKS_KEPT = 8
+START_PEAKS_MIN = 3
+
+
 class StartCounter:
     """Compressor starts read from the shared electrical evidence (no own detector).
 
     A start is a run whose rising edge followed a settled stop. Events carry
     the control-state key so inner-loop (park hysteresis) restarts are
     separable from outer-loop (controller cycling) restarts.
+
+    The peak draw of recent starts is kept too: a gentle request does not
+    make a gentle start, so power headroom needs the measured one.
     """
 
     def __init__(self) -> None:
         self.events: list[tuple[float, str]] = []  # (run start ts, state_key)
+        self.peaks: list[float] = []  # peak draw (W) of each recent start
+        self._peak: tuple[float, float] | None = None  # (run start ts, W) so far
+
+    @property
+    def draw_w(self) -> float | None:
+        """Second-highest recent peak: high, yet one stray appliance cannot set it."""
+        return sorted(self.peaks)[-2] if len(self.peaks) >= START_PEAKS_MIN else None
+
+    def _follow_peak(self, evidence: ElectricalEvidence) -> None:
+        run = evidence.run_since if evidence.start_observed else None
+        opening = run is not None and evidence.ts - run <= START_PEAK_SPAN_S
+        if self._peak is not None and (not opening or self._peak[0] != run):
+            self.peaks = [*self.peaks, round(self._peak[1], 1)][-START_PEAKS_KEPT:]
+            self._peak = None
+        if opening and evidence.p_ac_w is not None:
+            self._peak = (run, max(evidence.p_ac_w, self._peak[1] if self._peak else 0.0))
 
     def record(self, evidence: ElectricalEvidence, state_key: str | None) -> bool:
         """Count the evidence's run once; replaying the same run is a no-op."""
+        self._follow_peak(evidence)
         run = evidence.run_since
         if run is None or not (
             evidence.qualified and evidence.compressing and evidence.start_observed
@@ -450,7 +475,7 @@ class StartCounter:
         return out
 
     def to_dict(self) -> dict:
-        return {"events": [[ts, key] for ts, key in self.events[-500:]]}
+        return {"events": [[ts, key] for ts, key in self.events[-500:]], "peaks": self.peaks}
 
     @classmethod
     def from_dict(cls, data: Mapping) -> StartCounter:
@@ -461,6 +486,8 @@ class StartCounter:
             if ts is not None:
                 counter.events.append((ts, str(item[1])))
         counter.events.sort()
+        peaks = [finite_float(w, 0.0) for w in data.get("peaks") or []]
+        counter.peaks = [w for w in peaks if w is not None][-START_PEAKS_KEPT:]
         return counter
 
 

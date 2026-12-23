@@ -10,6 +10,8 @@ Forecasts are pluggable. ``cold_start`` gives no trajectory (fallback
 arbitration). ``OracleForecast`` is a labelled perfect-knowledge passive
 forecast from a fork of the oracle, with an optional deterministic error.
 
+``appliance_w`` puts another load on the contract, so shedding can be exercised.
+
 ``metered`` adds what the runtime derives from its meter and room sensors:
 qualified compression evidence, the mean AC draw and room-report evidence.
 The baseline is the house's true base load (a perfectly learned slot).
@@ -217,7 +219,9 @@ class ClosedLoop:
         compression_floor_w: float = 75.0,
         adapter: CommandAdapter | None = None,
         metered: bool = False,
+        appliance_w: Callable[[float], float] | None = None,
     ) -> None:
+        self.appliance_w = appliance_w  # other load on the contract, by elapsed seconds
         self.house = house
         self.initial = house.fork()
         self.zones = {zone.zone_id: zone for zone in zones}
@@ -242,6 +246,8 @@ class ClosedLoop:
         house = self.house
         forecasts = self.forecaster(house, list(self.zones.values()))
         zones = [self._zone_snapshot(z, forecasts[z.zone_id]) for z in self.zones.values()]
+        appliance = 0.0 if self.appliance_w is None else self.appliance_w(house.t_s)
+        demand = house.base_load_w + house.electrical_w + appliance
         return HouseSnapshot(
             now_ts=EPOCH + house.t_s,
             local_hour=house.hour % 24.0,
@@ -249,7 +255,8 @@ class ClosedLoop:
             zones=zones,
             t_out=house.outdoor_reading(),
             t_rm=self.t_rm,
-            p_grid=house.base_load_w + house.electrical_w,
+            p_grid=demand,
+            shed_urgent=self.settings.shedding_enabled and demand > self.settings.limit_w,
             p_ac=house.electrical_w,
             compression_floor_w=self.compression_floor_w,
             forecast_hours=tuple(house.ambient_c(house.hour + h) for h in range(24)),

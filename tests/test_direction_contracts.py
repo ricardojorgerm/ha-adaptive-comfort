@@ -13,8 +13,8 @@ from itertools import pairwise
 
 import pytest
 
-from custom_components.adaptive_comfort.core import controller, direction, plant, tick_context
-from custom_components.adaptive_comfort.core.head_depth import HeadDepth
+from custom_components.adaptive_comfort.core import controller, direction, plant, tracker
+from custom_components.adaptive_comfort.core.head_depth import set_depth
 from custom_components.adaptive_comfort.core.types import (
     MODE_COOL,
     MODE_FAN,
@@ -26,6 +26,7 @@ from custom_components.adaptive_comfort.core.types import (
     STATE_HEATING,
     STATE_STANDBY,
     HeadObservation,
+    HeadSetting,
     Settings,
 )
 from tests.test_controller import NOW, make_snapshot, make_zone, warmed_state
@@ -89,33 +90,28 @@ def test_opposite_head_without_demand_is_stopped_before_spacing(requested, obser
     assert [(c.hvac_mode, c.reason) for c in cmds] == [(MODE_OFF, "direction_stop")]
 
 
-def test_unchanged_positive_helper_hold_cannot_suppress_direction_stop():
+def test_unchanged_positive_hold_cannot_suppress_direction_stop():
     """Plan 3.1: East heating at a stable +1 K hold while West requests cool."""
     west = make_zone("W", 25.78, True)
     west.n_rooms = 2
     east = make_zone(
         "E",
-        23.2,
+        23.0,
         True,
         is_on=True,
         head_state=STATE_HEATING,
         head_mode=MODE_HEAT,
-        park_residuals=True,
-        park_extraction_w=120,
         standing_load_w=100,
-        park_residual_max_margin_k=1,
     )
     settings = Settings(hvac_mode=MODE_COOL, target=22.5, band_k=0.6, auto_regime=False)
     state = warmed_state([west, east])
     state.mode = MODE_HEAT
     state.zone("E").last_cmd, state.zone("E").last_setpoint = NOW - 600, 23
-    HeadDepth(state, "E").sync(1)
-    state.zone("E").park_ref = 23.2
+    set_depth(state.zone("E"), HeadSetting(1), NOW - 600)
     decision = controller.tick(make_snapshot([west, east], settings, t_rm=13.87, t_out=11), state)
     by_zone = _by_zone(decision)
-    # East is a cool helper now: one fresh selection, not a carried heat hold.
-    assert [c.hvac_mode for c in by_zone["E"]] == [MODE_COOL]
-    assert state.zone("E").parked_since is None
+    # East is comfortable: its heat hold ends with one stop, whatever its depth.
+    assert [c.hvac_mode for c in by_zone["E"]] == [MODE_OFF]
     assert (state.zone("E").head_depth_k or 0.0) <= 0.0
     assert state.zone("E").park_margin is None
     # West must not start cooling until East is observed cooling (or off).
@@ -125,7 +121,7 @@ def test_unchanged_positive_helper_hold_cannot_suppress_direction_stop():
 
 def test_handoff_sequence_stop_wait_unknown_then_start():
     """Heat, heat, unknown, off → stop, (no duplicate), wait, eligible."""
-    settings = Settings(hvac_mode=MODE_COOL, target=22.0)
+    settings = Settings(hvac_mode=MODE_COOL, target=22.0, weather_band_k=0.0)
     west = make_zone("W", 25.5, heads=(Head("climate.w", "off"),))
     state = warmed_state([west])
     state.mode = MODE_HEAT
@@ -181,8 +177,8 @@ def test_selected_but_idle_opposite_head_is_a_conflict():
     state = warmed_state([west, east])
     state.mode = MODE_HEAT
     decision = controller.tick(make_snapshot([west, east], settings), state)
-    # West is an in-band heat helper: its idle cool selection is replaced.
-    assert [c.hvac_mode for c in _by_zone(decision)["W"]] == [MODE_HEAT]
+    # West is comfortable and not recruited: its idle cool selection is stopped.
+    assert [c.hvac_mode for c in _by_zone(decision)["W"]] == [MODE_OFF]
     assert decision.direction.conflicts == ("W",)
     assert decision.direction.observed_action == "heating"
     assert decision.direction.requested == MODE_HEAT
@@ -307,26 +303,28 @@ def test_opposite_head_errors_do_not_cancel():
     zone = _chasing_zone(heads)
     state = warmed_state([zone])
     state.mode = MODE_COOL
-    HeadDepth(state, "hot").sync(-0.5)
-    state.zone("hot").last_cmd = NOW - tick_context.HEAD_REANCHOR_MIN_S
+    set_depth(state.zone("hot"), HeadSetting(-0.5), NOW - 600)
+    state.zone("hot").last_cmd = NOW - tracker.HEAD_REANCHOR_MIN_S
     state.zone("hot").last_setpoint = 23.0
-    assert tick_context._depth_command_due(state, "hot", NOW, zone, -0.5, MODE_COOL)
+    assert tracker._refresh_due(state.zone("hot"), zone, NOW)
 
 
 def test_reanchor_waits_for_spacing_when_no_head_is_due():
     heads = (Head("climate.a", "cool", "cooling", achieved_depth_k=-0.5),)
     zone = _chasing_zone(heads)
     state = warmed_state([zone])
-    state.zone("hot").last_cmd = NOW - tick_context.HEAD_REANCHOR_MIN_S
-    assert not tick_context._depth_command_due(state, "hot", NOW, zone, -0.5, MODE_COOL)
+    set_depth(state.zone("hot"), HeadSetting(-0.5), NOW - 600)
+    state.zone("hot").last_cmd = NOW - tracker.HEAD_REANCHOR_MIN_S
+    assert not tracker._refresh_due(state.zone("hot"), zone, NOW)
 
 
 def test_positive_hold_stays_frozen_even_when_heads_flag_drift():
     heads = (Head("climate.a", "cool", "cooling", reanchor_due=True),)
     zone = _chasing_zone(heads)
     state = warmed_state([zone])
+    set_depth(state.zone("hot"), HeadSetting(1.5), NOW - 3600)
     state.zone("hot").last_cmd = NOW - 3600
-    assert not tick_context._depth_command_due(state, "hot", NOW, zone, 1.5, MODE_COOL)
+    assert not tracker._refresh_due(state.zone("hot"), zone, NOW)
 
 
 def test_core_exposes_no_device_frame_translation():
@@ -385,9 +383,8 @@ def test_explicit_reversal_clears_superseded_holds(before, after):
     zone = make_zone("z", 22.0, heads=(Head("climate.z", "off"),))
     state = warmed_state([zone])
     state.mode = before
-    HeadDepth(state, "z").sync(1.0)
+    set_depth(state.zone("z"), HeadSetting(1.0), NOW - 600)
     state.zone("z").last_setpoint = 23.0
     controller.tick(make_snapshot([zone], Settings(hvac_mode=after, target=22.0)), state)
-    assert state.zone("z").parked_since is None
     assert state.zone("z").park_margin is None
     assert state.zone("z").last_setpoint is None

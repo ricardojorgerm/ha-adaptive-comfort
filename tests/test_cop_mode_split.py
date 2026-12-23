@@ -52,30 +52,21 @@ def test_cop_depth_key_half_grid():
     assert cop.cop_depth_key("cool", -0.74) == "cool|-0.5"
 
 
-def test_hints_filter_mode_and_need_enough_windows():
+def test_band_cop_filters_mode_and_needs_enough_windows():
     ledgers = filled(("cool", 1, 1.0, "hot", None), ("cool", 2, 1.5, "mild", None))
     ledgers.file(window("heat", 1, 2.5, end=T0, band="mild"))  # one heat window only
-    cool = ledgers.hints("cool", "hot")
-    assert cool.by_head_count == pytest.approx({1: 1.0, 2: 1.5})
-    assert cool.by_head_count_banded == pytest.approx({1: 1.0})
-    assert ledgers.hints("heat", "mild").by_head_count == {}
-    assert ledgers.hints("cool", "hot", min_windows=cop.HINT_MIN_WINDOWS + 1).by_head_count == {}
+    assert ledgers.by_band("cool") == pytest.approx({"hot": 1.0, "mild": 1.5})
+    assert ledgers.by_band("heat") == {}
+    assert ledgers.by_band("cool", min_windows=cop.HINT_MIN_WINDOWS + 1) == {}
 
 
-def test_band_hint_is_a_ratio_of_sums_across_head_counts():
+def test_band_cop_is_a_ratio_of_sums_across_head_counts():
     ledgers = CopLedgers()
     for i in range(cop.HINT_MIN_WINDOWS):
         ledgers.file(window("cool", 1, 0.9, end=T0 + 900.0 * i, band="hot", wh=100.0))
         ledgers.file(window("cool", 3, 1.5, end=T0 + 900.0 * i, band="hot", wh=300.0))
-    by_band = ledgers.hints("cool", None).by_band
     # Not the mean of 0.9 and 1.5: each Wh weighs once.
-    assert by_band["hot"] == pytest.approx((0.9 * 100 + 1.5 * 300) / 400)
-    assert ledgers.hints("cool", None).by_head_count_banded == {}
-
-
-def test_depth_hint_skips_mixed_depth_composites():
-    ledgers = filled(("heat", 2, 2.0, None, "heat|+0.5"), ("heat", 2, 3.0, None, "heat|+0.5/-1.0"))
-    assert ledgers.hints("heat", None).by_depth == pytest.approx({0.5: 2.0})
+    assert ledgers.by_band("cool")["hot"] == pytest.approx((0.9 * 100 + 1.5 * 300) / 400)
 
 
 def test_ledger_entry_is_a_discounted_ratio_of_sums():
@@ -100,7 +91,7 @@ def test_round_trip_keeps_qualified_and_legacy_apart():
     assert restored.tables == ledgers.tables
     assert restored.legacy["heads"] == {"cool|2": (9.9, 5000)}
     # Legacy audit rows never decide, however many samples they claim.
-    assert restored.hints("cool", "warm").by_head_count == pytest.approx({2: 2.2})
+    assert restored.by_band("cool") == pytest.approx({"warm": 2.2})
     summary = restored.summary(T0 + 900.0 * cop.HINT_MIN_WINDOWS)
     assert summary["qualified"]["heads"]["cool|2"]["windows"] == cop.HINT_MIN_WINDOWS
     assert summary["qualified"]["heads"]["cool|2"]["age_s"] == 900

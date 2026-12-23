@@ -6,6 +6,7 @@ from custom_components.adaptive_comfort.core.types import (
     MODE_COOL,
     MODE_FAN,
     MODE_HEAT,
+    MODE_OFF,
     STATE_COOLING,
     ControllerState,
     HouseSnapshot,
@@ -92,13 +93,12 @@ def test_fan_stops_when_zone_recovers():
     cold = make_zone("cold", 22.4, occupied=True)  # back in band
     snap = make_snapshot([hot, cold])
     state = warmed_state([hot, cold])
-    state.zone("cold").fan = True
+    state.zone("cold").fan_since = NOW - 3600.0
+    state.zone("cold").last_cmd_mode = MODE_FAN
     decision = controller.tick(snap, state)
     by_zone = {c.zone_id: c for c in decision.commands}
-    # Recovered in-band room joins the pack as an extra coil (not fan-only).
-    assert by_zone["cold"].hvac_mode == MODE_COOL
-    assert by_zone["cold"].reason == "helper"
-    assert not state.zone("cold").fan
+    assert by_zone["cold"].hvac_mode == MODE_OFF
+    assert state.zone("cold").fan_since is None
 
 
 def test_wet_coil_tracked_from_head_state():

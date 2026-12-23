@@ -117,24 +117,41 @@ fan assist, **and** shedding — and leaves heads as you set them. Estimators
 keep running. Hub HVAC **Off** still force-stops children even under Manual.
 
 Give it a day. Fit confidence starts low; the first hours use priors and
-indoor evidence, then free-float learning when heads are off. Night spreading
-(extra in-band heads on a multi-split) is the cold-start prior — learned
-banded COP tables can later consolidate to fewer heads. Expect:
+indoor evidence, then free-float learning when heads are off. Each running head
+follows its room: more output as the room leans toward the edge it is short on,
+less as it leans toward the other. The fewest heads that keep the rooms
+comfortable run. Expect:
 
 - All multi-split heads in the **same** mode (never heat + cool together).
 - On periods at least the configured min-on (default 20 min).
 - `sensor.*_outdoor_effective` with a `source` attribute (`sensor`, `weather`,
   or `climatology`).
-- Zone **Action** (`control_state`) showing `demand` / `helper` / `park` /
-  `off` rather than the vendor `hvac_action` (those heads often report
+- Zone **Action** (`control_state`) showing `conditioning` / `park` /
+  `fan_assist` / `off` rather than the vendor `hvac_action` (those heads often report
   “cooling” while only the fan is running).
 
+**The comfort band** is your setpoint ± **Comfort band** (0.6 K). People dress for
+the weather, so one edge reaches further out by **Extra band for the weather**
+(0.7 K). The average outdoor temperature over about a week decides which: the
+lower edge at 11.4 °C or colder, the upper edge at 23.4 °C or warmer, and a share of
+each in between. Set it to 0 for a fixed band. At the default 22.5 °C
+setpoint:
+
+| Preset | Cold (≤11.4 °C) | Hot (≥23.4 °C) | Compared with None |
+|---|---|---|---|
+| None | 21.2–23.1 | 21.9–23.8 | – |
+| Eco | 20.4–23.1 | 21.9–24.6 | reaches 1.5 K the same way |
+| Boost | 21.9–23.8 | 21.2–23.1 | reaches 0.7 K the other way: conditions further |
+| Away | 18.9–26.1 | 18.9–26.1 | 3 K more on both sides |
+
 **Eco** and **Away** share an energy-only run (wait **to start** until every zone
-needs a burst, then pack stay-on; no extra in-band coils; no quiet-night
-cover-first). They still differ
-on the target: Eco is a slightly wider center-seek; Away is a wider band-hold
-at the drift edge. Both clamp to about **18.8–26.2 °C** at the default target.
-Quiet night (prefer other zones overnight) is **None only** — Boost skips it.
+needs it). They still differ
+on the target: Eco aims for the middle of its wider band; Away is a wider band-hold
+at the drift edge, about **18.9–26.1 °C** at the default target.
+Night noise (22:00–08:00, per zone): **Quieter** conditions the room a little
+further beforehand and runs it only if it leaves a slightly wider band (None
+preset only). **Silent** never runs that room's heads at night, whatever its
+temperature.
 Warning-band shedding confirms for 30 s; a critical overload still sheds
 immediately.
 
@@ -147,12 +164,14 @@ Leave the defaults unless you have a reason. The useful ones:
 
 | Switch | Default intent |
 |--------|----------------|
-| Multi-split coordination | Same-mode + helpers. |
+| Multi-split coordination | One mode; rooms hand over to each other. |
 | Power shedding | Drop heads when the meter approaches contracted kVA. |
 | Tracking setpoint control | Dynamic device setpoints (needed on these heads). |
 | Park-behavior learning | Learn idle vs residual hold while in-band. |
 | Zone enabled (per zone) | Exclude a zone without deleting it. |
-| Prefer conditioning other zones at night | Per-zone; skip this room as a helper overnight. |
+| Night noise (per zone, a select) | Normal, Quieter or Silent. |
+| Prefer running on at low output, until learned | The first strategy; both are tried and the cheaper one kept. |
+| Extra conditioning allowed in empty rooms (a number) | How far an empty room may run on to save a restart. |
 | Manual control | Pause adaptive actuation. |
 
 Window suggestions, fan assist, night ventilate, and auto regime can wait until

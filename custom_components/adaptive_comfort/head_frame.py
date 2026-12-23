@@ -46,12 +46,7 @@ class DeviceLimits:
 
 
 def command_depth(command: Command) -> float | None:
-    """Signed depth of a command (tracking-only commands chase at -delta)."""
-    if command.head_depth_k is not None:
-        return float(command.head_depth_k)
-    if command.track_delta is not None:
-        return -float(command.track_delta)
-    return None
+    return None if command.head_depth_k is None else float(command.head_depth_k)
 
 
 def _realize(mode: str, internal_c: float, depth_k: float) -> float:
@@ -112,17 +107,18 @@ def translate(
 
 
 def _live_target(mode: str, internal: float, depth: float, limits: DeviceLimits) -> HeadTarget:
-    """Quantize a chase without rounding it onto (or past) the live internal.
+    """Quantize a live request without rounding away what it asks for.
 
     A gentle 0.5 K chase on a 1 K device step would otherwise round to a
-    neutral setpoint half the time (no demand at all). Step once more toward
-    demand when the nearest step is not on the demand side; device limits
-    still clamp.
+    neutral setpoint half the time (no demand at all), and a zero request to
+    just short of the reading, where a stopped head never starts: one of two
+    mirrored heads would then stay cold. Step once more toward demand when the
+    nearest step falls short; device limits still clamp.
     """
     raw = _realize(mode, internal, depth)
     sp = limits.quantize(raw)
-    demand_side = sp < internal - 1e-9 if mode == MODE_COOL else sp > internal + 1e-9
-    if depth < 0.0 and not demand_side:
+    asked = internal - sp if mode == MODE_COOL else sp - internal
+    if asked <= 1e-9 if depth < 0.0 else asked < -1e-9:
         raw = sp - limits.step_c if mode == MODE_COOL else sp + limits.step_c
         sp = limits.quantize(raw)
     return HeadTarget(mode, sp, depth, limits.saturates(raw))
