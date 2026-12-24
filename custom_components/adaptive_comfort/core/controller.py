@@ -18,7 +18,7 @@ from .need import running
 from .plan_seam import consult_planner
 from .plant import GuardResult, record_transition, transition_allowed
 from .regime import apply_regime_dwell, select_regime
-from .shedding import update_shedding
+from .shedding import GUARD_POWER, start_headroom, update_shedding
 from .tick_context import Context, Dispatch, spacing_elapsed
 from .tracker import Run, track
 from .types import (
@@ -193,8 +193,14 @@ def _emit_zone(
             if shed
             else transition_allowed(state, zid, ctx.now, run is not None, ctx.settings)
         )
+        if run is not None and guard.allowed:
+            fits, draw = start_headroom(ctx, zone, out.starting_w)
+            if fits:
+                out.starting_w += draw
+            else:
+                guard = GuardResult(False, GUARD_POWER)
         if guard.allowed:
-            record_transition(state, zid, ctx.now, run is not None)
+            record_transition(state, zid, ctx.now, run is not None, paused=shed)
             changed = True
         else:
             out.blocked[zid] = guard

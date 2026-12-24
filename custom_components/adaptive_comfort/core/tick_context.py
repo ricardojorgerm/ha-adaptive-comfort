@@ -77,6 +77,7 @@ class Dispatch:
     diag: dict
     commands: list[Command] = field(default_factory=list)
     blocked: dict[str, GuardResult] = field(default_factory=dict)
+    starting_w: float = 0.0  # draw of this tick's starts, not on the meter yet
 
     def send(self, command: Command) -> None:
         self.commands.append(command)

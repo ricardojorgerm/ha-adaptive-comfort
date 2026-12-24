@@ -481,10 +481,8 @@ def _resumes(
     ctx: Context, state: ControllerState, room: ZoneState, need: Need | None, economy: bool
 ) -> bool:
     """A power limit paused this continuous run: take it up again while it still helps."""
-    if not recent(room.paused_ts, ctx.now, RESUME_S):
-        room.paused_ts = None
-        return False
-    return not economy and need is not None and need.level < need.aim
+    paused = recent(room.paused_ts, ctx.now, RESUME_S)
+    return paused and not economy and need is not None and need.level < need.aim
 
 
 def review_changes(

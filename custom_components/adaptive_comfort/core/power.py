@@ -875,6 +875,7 @@ class IntervalEnergy:
 SHED_SUSTAINED_S = 30.0
 SHED_CRITICAL_PCT = 0.96
 SHED_PEAK_WINDOW_S = 120.0
+UNKNOWN_DRAW_W = 800.0  # a head whose draw is not learned yet
 KNOWN_LOAD_SPIKE_W = 800.0
 DEFAULT_AC_DRAW_W = 400.0
 
@@ -954,7 +955,7 @@ def restore_allowed(
         return False
     if p_demand >= restore_pct * limit_w:
         return False
-    draw = zone_draw_w if zone_draw_w is not None else 800.0  # conservative default
+    draw = zone_draw_w if zone_draw_w is not None else UNKNOWN_DRAW_W
     return (limit_w - p_demand) > (draw + margin_w)
 
 

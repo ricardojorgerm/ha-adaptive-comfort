@@ -11,7 +11,7 @@ from itertools import pairwise
 
 import pytest
 
-from custom_components.adaptive_comfort.core import fan_sharing, house, power, tracker
+from custom_components.adaptive_comfort.core import fan_sharing, house, plant, power, tracker
 from custom_components.adaptive_comfort.core.room_evidence import RoomEvidence
 from custom_components.adaptive_comfort.core.types import (
     MODE_COOL,
@@ -406,11 +406,97 @@ def test_a_restart_after_a_power_limit_waits_for_the_start_draw():
 @BOTH
 def test_a_run_paused_by_the_power_limit_resumes_while_it_still_helps(mode):
     loop = one_room(mode, -0.3)
+    loop.settings = replace(loop.settings, min_off_min=50.0)
     loop.tick({"z": c(mode, -0.3)}, p_demand=9000.0, shed_urgent=True)
     assert loop.offs("z") and "z" in loop.state.shed
-    loop.state.zone("z").since = NOW - 7200.0
-    decision = loop.tick({"z": c(mode, -0.3)}, p_demand=200.0)
+    for _ in range(6):
+        decision = loop.tick({"z": c(mode, -0.3)}, p_demand=200.0)
+        if loop.state.zone("z").on:
+            break
     assert decision.diag["why"]["z"] == "resume"
+    assert loop.state.zone("z").on  # not only wanted: the head runs again
+
+
+@BOTH
+@pytest.mark.parametrize("short_k", [-0.4, 0.1])  # still short of its aim, or of its band
+def test_a_pause_is_not_held_for_the_minimum_off_time(mode, short_k):
+    """Field: a 90 s power limit became a 50 minute stop."""
+
+    def off_minutes(limited):
+        level = -0.7 - short_k
+        loop = one_room(mode, level)
+        loop.settings = replace(loop.settings, min_off_min=50.0)
+        room = loop.state.zone("z")
+        if limited:
+            loop.tick({"z": c(mode, level)}, p_demand=9000.0, shed_urgent=True)
+        else:
+            room.since, room.setting = NOW, None
+            loop.on["z"] = room.on = False
+        stopped = room.since
+        for _ in range(60):
+            loop.tick({"z": c(mode, level)}, p_demand=200.0)
+            if room.on:
+                assert room.paused_ts is None  # a later stop is judged on its own
+                return (room.since - stopped) / MINUTE
+        return None
+
+    assert off_minutes(True) == pytest.approx(5.0, abs=1.0)
+    chosen = off_minutes(False)
+    assert chosen is None or chosen >= 50.0
+
+
+@BOTH
+def test_a_paused_room_needs_the_headroom_when_it_starts_not_when_the_limit_cleared(mode):
+    loop = one_room(mode, -0.8)
+    room, reading = loop.state.zone("z"), {"z": c(mode, -0.8)}
+    loop.tick(reading, p_demand=9000.0, shed_urgent=True)
+    for _ in range(3):
+        loop.tick(reading, p_demand=200.0)  # the oven's thermostat opens
+    for _ in range(10):
+        loop.tick(reading, p_demand=2900.0)  # and closes: under the limit, but no room to start
+        assert not room.on
+    loop.tick(reading, p_demand=200.0)
+    assert room.on  # at once: it has rested
+
+
+@BOTH
+def test_every_start_needs_headroom_at_that_moment(mode):
+    loop = off_room(mode, 0.3)  # never paused: an ordinary start
+    loop.settings = settings(mode, contracted_kva=3.45)
+    for _ in range(5):
+        decision = loop.tick({"z": c(mode, -1.0)}, p_demand=2900.0)
+        assert not loop.commands("z")
+    assert decision.blocked["z"].guard == "power_limit"
+    loop.tick({"z": c(mode, -1.0)}, p_demand=500.0)
+    assert loop.state.zone("z").on
+
+
+@BOTH
+def test_two_rooms_cannot_both_start_into_the_same_headroom(mode):
+    loop = two_rooms(mode, -1.0, -1.0, option={"contracted_kva": 3.45})
+    loop.on["a"] = loop.state.zone("a").on = False
+    loop.state.zone("a").since = NOW - 7200.0
+    loop.state.zone("a").setting = loop.initial["a"] = loop.issued["a"] = None
+    loop.tick({"a": c(mode, -1.0), "b": c(mode, -1.0)}, p_demand=1800.0)  # room for one
+    assert [loop.state.zone(z).on for z in "ab"].count(True) == 1
+
+
+def test_a_lost_meter_does_not_keep_the_house_cold():
+    loop = off_room(MODE_HEAT, 0.3)
+    loop.tick({"z": 21.5}, p_demand=None, p_grid=None)
+    assert loop.state.zone("z").on
+
+
+@BOTH
+def test_repeated_pauses_still_respect_the_start_budget(mode):
+    loop = one_room(mode, -0.8)
+    room, starts = loop.state.zone("z"), 0
+    for i in range(59):
+        was = room.on
+        over = i % 8 == 0  # an appliance that keeps cycling
+        loop.tick({"z": c(mode, -0.8)}, p_demand=9000.0 if over else 200.0, shed_urgent=over)
+        starts += bool(room.on and not was)
+    assert 1 < starts <= plant.MAX_STARTS_PER_H
 
 
 # -- 7. fewer heads, longer quiet ----------------------------------------------

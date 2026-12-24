@@ -538,7 +538,7 @@ class ZoneState:
     delay_s: dict[str, list[float]] = field(default_factory=dict)
 
     covered_since: float | None = None  # a neighbour was given until a deadline
-    paused_ts: float | None = None  # a power limit interrupted this run
+    paused_ts: float | None = None  # when a power limit, not a decision, turned it off
 
     @property
     def head_depth_k(self) -> float | None:

@@ -360,6 +360,12 @@ The owner's rules. `tests/test_core_truths.py` enforces them; do not trade them 
   calibration offset or grants predictive authority; history is rebuilt within
   minutes after a restart (a first lone report of a breach waits for the
   second or a sustained reading). Diag: `room_evidence`, `breach_pending`, `modulation`.
+- **Pauses.** `min_off` spaces stops the controller chose. A power limit's stop is recorded as a
+  pause with the transition itself (`ZoneState.paused_ts`, `record_transition` its one writer):
+  the run may go on after `PAUSE_REST_S`, within the hourly start budget.
+- **Every start needs headroom** (`shedding.start_headroom`, in `_emit_zone` with the other
+  guards): demand plus what the start adds stays under the shed threshold, judged on the tick the
+  head would start and counting that tick's other starts. Leaving the shed list promises nothing.
 - **Run-out.** A zone that should stop while `min_on` forbids it eases output instead
   (`Run("min_on", ease=True)`); a room still short keeps its request.
 - **Manual vs HVAC Off.** Hub climate preset `manual` (mirrored switch) stops **all**

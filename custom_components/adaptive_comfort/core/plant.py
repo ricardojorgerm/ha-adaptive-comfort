@@ -10,7 +10,9 @@ Policy (plan A8):
 
 * A **start** (including a direction change, which is a start in the other
   direction) needs ``min_off`` since the last transition and a free slot in
-  the rolling start budget (``MAX_STARTS_PER_H``).
+  the rolling start budget (``MAX_STARTS_PER_H``). ``min_off`` spaces stops
+  the controller chose; a power limit only pauses a run, which may go on once
+  the compressor has rested.
 * An ordinary **stop** needs only the short anti-chatter dwell. Stops are not
   rate limited: bounding starts already bounds cycles, and refusing a stop
   traps a room in overshoot.
@@ -33,6 +35,8 @@ MAX_STARTS_PER_H = 3
 START_BUDGET_WINDOW_S = 3600.0
 # Per-zone anti-chatter dwell (s) after any transition before a stop.
 ZONE_CHATTER_S = 180.0
+# Rest the compressor gets before a paused run goes on.
+PAUSE_REST_S = 300.0
 # Start timestamps kept per zone (enough to evaluate the budget window).
 _STARTS_KEPT = 10
 
@@ -66,6 +70,7 @@ class ZoneClock:
     on: bool = False
     since: float = 0.0
     starts: tuple[float, ...] = ()
+    paused: bool = False  # off by a power limit, not by choice
 
 
 @dataclass(frozen=True)
@@ -85,7 +90,8 @@ def _blocked(*candidates: tuple[str, float]) -> GuardResult:
 def check_start(clock: ZoneClock, limits: GuardLimits, now: float) -> GuardResult:
     """May this zone start (or change direction) at ``now``?"""
     pending: list[tuple[str, float]] = []
-    min_off_release = clock.since + limits.min_off_s
+    min_off_s = min(PAUSE_REST_S, limits.min_off_s) if clock.paused else limits.min_off_s
+    min_off_release = clock.since + min_off_s
     if clock.since > 0.0 and now < min_off_release:
         pending.append((GUARD_MIN_OFF, min_off_release))
     recent = sorted(t for t in clock.starts if now - t < START_BUDGET_WINDOW_S)
@@ -122,15 +128,19 @@ def zone_clock(state: ControllerState, zid: str, *, on: bool | None = None) -> Z
         on=bool(state.zone(zid).on) if on is None else on,
         since=(state.zone(zid).since or 0.0),
         starts=tuple(state.zone(zid).mode_changes or ()),
+        paused=state.zone(zid).paused_ts is not None,
     )
 
 
-def record_transition(state: ControllerState, zid: str, now: float, on: bool) -> None:
+def record_transition(
+    state: ControllerState, zid: str, now: float, on: bool, *, paused: bool = False
+) -> None:
     """Commit one transition to live state (the only writer of zone clocks)."""
     clock = after_transition(zone_clock(state, zid), now, on)
     state.zone(zid).on = clock.on
     state.zone(zid).since = clock.since
     state.zone(zid).mode_changes = list(clock.starts)
+    state.zone(zid).paused_ts = now if paused else None
 
 
 def transition_allowed(

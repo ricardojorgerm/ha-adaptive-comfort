@@ -12,7 +12,7 @@ Self-learning whole-home thermostat for Home Assistant. Coordinates multiple AC 
 - **Thermal learning** — room geometry supplies an estimate of heat capacity. The integration learns exchange rates from ordinary operation and uses them to estimate heat flow and COP.
 - **Multi-split aware** — all heads share one HVAC mode; optional fan assist for opposite-demand zones (respects wet-coil latent penalty).
 - **Model-driven mode selection** — predicts free-float drift instead of outdoor-temperature hysteresis; works from cold start with sensible priors and a climatology fallback.
-- **Power shedding** — sheds AC load against contracted kVA when grid power exceeds your limit.
+- **Power shedding** — sheds AC load against contracted kVA when grid power exceeds your limit. No head starts unless there is headroom for it at that moment. A paused room can resume after about 5 minutes; the minimum off time does not apply to it.
 - **Optional open-window alerts** — when outdoors is much colder than indoors and someone is home, suggests opening windows instead of cooling (notification-ready binary sensor).
 - **Rich diagnostics** — k, ACH, UA, COP, sensible/latent power, drift offsets, model confidence per zone.
 
