@@ -129,7 +129,9 @@ class EvidenceView:
             return "confirmed"
         return "pending"
 
-    def trend(self, *, since: float, now: float) -> Trend | None:
+    def trend(
+        self, *, since: float, now: float, min_span_s: float = TREND_MIN_SPAN_S
+    ) -> Trend | None:
         """Theil-Sen slope over accepted reports in ``[max(since, now - window), now]``."""
         start = max(since, now - TREND_WINDOW_S)
         pts = [(ts, v) for ts, v in self.reports if start <= ts <= now]
@@ -137,8 +139,7 @@ class EvidenceView:
             return None
         span = pts[-1][0] - pts[0][0]
         if not (
-            (len(pts) >= TREND_MIN_REPORTS and span >= TREND_MIN_SPAN_S)
-            or span >= TREND_SLOW_SPAN_S
+            (len(pts) >= TREND_MIN_REPORTS and span >= min_span_s) or span >= TREND_SLOW_SPAN_S
         ):
             return None
         slopes = [

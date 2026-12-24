@@ -12,6 +12,7 @@ from itertools import pairwise
 import pytest
 
 from custom_components.adaptive_comfort.core import fan_sharing, house, power, tracker
+from custom_components.adaptive_comfort.core.room_evidence import RoomEvidence
 from custom_components.adaptive_comfort.core.types import (
     MODE_COOL,
     MODE_FAN,
@@ -171,31 +172,113 @@ def off_room(mode, short_k, **kw) -> Loop:
 
 @BOTH
 def test_a_barely_short_room_opens_far_past_the_reading_and_learns_from_failure(mode):
-    loop = off_room(mode, 0.1)
+    loop = off_room(mode, 0.02)
     for _ in range(7):  # nothing compresses
-        loop.tick({"z": c(mode, -0.8)}, electrical=evidence(loop.now, 5.0))
+        loop.tick({"z": c(mode, -0.72)}, electrical=evidence(loop.now, 5.0))
     depths = [d for _, d in loop.depth_changes("z")]
     assert depths == [tracker.START_DEPTH_K, 0.0]  # one try, then a normal start
     room = loop.state.zone("z")
     assert room.start_depths[mode][0] == tracker.START_DEPTH_K / 2.0
-    need = house.Need(mode, 0.0, 0.1, 1.5, 0.8)
-    plant = tracker.Plant(frozenset())
+    need = house.Need(mode, 0.0, 0.0, 1.4, 0.7)
 
-    def opens(at, plant=plant, **kw):
-        return tracker.first_depth_k(room, need, plant, at, holds=True, **kw)
+    def opens(at, **kw):
+        return tracker.first_depth_k(room, need, at, holds=True, **kw)
 
     assert opens(loop.now) == 1.0
     assert opens(loop.now + tracker.START_RETRY_S) == 1.5  # the weather may differ by then
-    # No experiments for a room that falls fast, or beside a running compressor.
-    assert opens(loop.now, rate=-1.5) == 0.0
-    assert opens(loop.now, plant=tracker.Plant(frozenset({"other"}))) == 0.0
+
+
+@BOTH
+def test_every_start_opens_by_how_short_the_room_will_be_when_it_can_be_judged(mode):
+    room = one_room(mode, 0.0).state.zone("z")
+
+    def opens(short_k, rate=0.0):
+        need = house.Need(mode, 0.0, short_k, 1.4 + short_k, 0.7 + short_k)
+        return tracker.first_depth_k(room, need, NOW, holds=True, rate=rate)
+
+    depths = [opens(k / 10.0) for k in range(7)]
+    assert depths == sorted(depths, reverse=True)
+    assert (depths[0], depths[-1]) == (tracker.START_DEPTH_K, -0.5)
+    assert opens(0.0, rate=0.5) == opens(0.0)
+    room.delay_s = {mode: [60.0]}
+    quick = opens(0.0, rate=-2.0)
+    room.delay_s = {mode: [600.0]}
+    assert opens(0.0, rate=-2.0) < quick < opens(0.0)  # a slow room falls further meanwhile
+
+
+@BOTH
+def test_a_room_joining_a_running_compressor_also_opens_below_its_reading(mode):
+    loop = two_rooms(mode, 0.0, -0.75, option={"fan_assist": False})
+    hold(loop, 10, a=TARGET, b=c(mode, -0.75))
+    assert loop.depth_changes("b")[0][1] > 0.0
+
+
+# -- 3b. each room's own timing -------------------------------------------------
+
+
+def _delays(mode, minutes, *, before=0.0, gain=6.0, other=True):
+    """``b`` keeps moving at ``before`` K/h and gains ``gain`` more ``minutes`` after its start."""
+    loop = two_rooms(mode, 0.0, -0.75, option={"fan_assist": False, "coordination": other})
+    if not other:
+        loop.on["a"] = loop.state.zone("a").on = False
+        loop.state.zone("a").setting = loop.initial["a"] = loop.issued["a"] = None
+    loop.evidence["b"] = RoomEvidence()
+    level = -0.8 - before * 40 / 60.0
+    loop.seed("b", [c(mode, level + before * i / 60.0) for i in range(40)], start=NOW - 2400)
+    level = -0.8
+    started = None
+    for _ in range(40):
+        heated = started is not None and loop.now - started >= minutes * MINUTE
+        level += (before + gain * heated) / 60.0
+        loop.tick(
+            {"a": TARGET, "b": c(mode, level)},
+            electrical=evidence(loop.now, 500.0, since=NOW - 3600.0),
+        )
+        if started is None and loop.state.zone("b").on:
+            started = loop.state.zone("b").since
+    return loop.state.zone("b").delay_s.get(mode, [])
+
+
+@BOTH
+@pytest.mark.parametrize("other", [True, False])
+@pytest.mark.parametrize("before", [-0.3, 0.0, 0.1])  # a neighbour's mild hold is near neutral
+def test_each_room_learns_its_own_delay_beside_a_running_head_too(mode, other, before):
+    for minutes in (2, 9):
+        assert _delays(mode, minutes, before=before, other=other) == [
+            pytest.approx(minutes * MINUTE, abs=100.0)
+        ]
+
+
+@BOTH
+def test_only_leaving_its_earlier_course_counts_as_an_answer(mode):
+    """A room its neighbour was already warming times its own heads, not that warmth."""
+    assert _delays(mode, 5, before=1.0, gain=0.0, other=False) == []
+    assert _delays(mode, 5, before=1.0, other=False) == [pytest.approx(300.0, abs=100.0)]
+
+
+@BOTH
+def test_the_wait_follows_the_learned_delay_and_ends_early_for_a_clear_answer(mode):
+    def first_step_min(delay, k_h):
+        loop = one_room(mode, -0.5, depth=0.5)
+        room = loop.state.zone("z")
+        room.delay_s, room.depth_changed_ts = {mode: [delay]}, NOW
+        for i in range(30):
+            loop.tick({"z": c(mode, -0.5 + k_h * i / 60.0)})
+            if loop.depth("z") != 0.5:
+                assert loop.depth("z") == 1.0
+                return (loop.now - NOW) / 60.0
+        raise AssertionError("never eased")
+
+    quick, slow = first_step_min(120.0, 6.0), first_step_min(600.0, 6.0)
+    assert quick < tracker.RESPONSE_WAIT_DEFAULT_S / 60.0 < slow
+    assert quick < first_step_min(120.0, 2.0)  # a movement near its noise needs longer
 
 
 @BOTH
 def test_a_gentle_start_that_compresses_is_kept(mode):
-    loop = off_room(mode, 0.1)
+    loop = off_room(mode, 0.02)
     for i in range(7):
-        loop.tick({"z": c(mode, -0.8)}, electrical=evidence(loop.now, 5.0 if i < 2 else 400.0))
+        loop.tick({"z": c(mode, -0.72)}, electrical=evidence(loop.now, 5.0 if i < 2 else 400.0))
     assert [d for _, d in loop.depth_changes("z")] == [tracker.START_DEPTH_K]
     assert loop.state.zone("z").start_depths[mode] == (tracker.START_DEPTH_K, None)
 

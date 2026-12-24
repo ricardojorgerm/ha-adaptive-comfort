@@ -1972,11 +1972,6 @@ class AdaptiveComfortRuntime:
             mode_inputs[mode] = ModeInputs(
                 cop_by_band=self.cop.by_band(mode),
                 standing_load_w={zid: max(0.0, sign * load) for zid, load in inflows.items()},
-                response_delay_s={
-                    zid: delay
-                    for zid in self.zones
-                    if (delay := self.prediction.response_delay_s(zid, mode)) is not None
-                },
             )
         aux_indoor = []
         for room in self.rooms:

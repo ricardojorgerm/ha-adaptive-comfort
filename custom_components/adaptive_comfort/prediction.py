@@ -11,8 +11,6 @@ from homeassistant.util import dt as dt_util
 from .core import model, planning, predictor, source
 from .core.drift import TempSource
 from .core.response import (
-    SETTLE_MIN_EPISODES,
-    TIMING_FIELDS,
     Direction,
     ZoneLimits,
     ZoneMode,
@@ -338,22 +336,6 @@ class PredictionRuntime:
     def settle_s(self, zid: str) -> float | None:
         """This room's learned coil settle for passive learning, once runs have taught it."""
         return None if self.house is None else self.house.delivery.settle_s(zid)
-
-    def response_delay_s(self, zid: str, mode: str) -> float | None:
-        """Learned plant-output-to-room delay plus ramp (s), once runs have taught it.
-
-        None until the delivery path has enough episodes in this direction:
-        the controller then uses its bounded conservative fallback.
-        """
-        if self.house is None or mode not in (MODE_COOL, MODE_HEAT):
-            return None
-        post = self.house.delivery.effective_timing(zid, Direction(mode))
-        if post.episodes < SETTLE_MIN_EPISODES:
-            return None
-        room_delay = math.exp(post.mean[TIMING_FIELDS.index("room_delay_s")])
-        ramp = math.exp(post.mean[TIMING_FIELDS.index("ramp_s")])
-        delay = room_delay + ramp
-        return delay if math.isfinite(delay) else None
 
     def passive_trusted(self, zid: str, mode: str, *, half_band_k: float, now: float) -> bool:
         """The zone's all-off forecast has passed the scorer's skill gate."""

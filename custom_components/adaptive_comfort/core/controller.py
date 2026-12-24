@@ -234,7 +234,7 @@ def tick(
         state, select_regime(ctx.snap, ctx.mode, ctx.bands.centers), now, ctx.mode
     )
     diag["regime"] = regime
-    wanting = house.asks(ctx)
+    wanting = house.asks(ctx, state)
     suggestions, waiting = suggest_windows(ctx, state, wanting, regime)
     diag["window_suggestions"] = suggestions
     diag["shedding_active"] = update_shedding(ctx, state)
@@ -275,7 +275,7 @@ def _hands_off(ctx: Context, state: ControllerState, diag: dict) -> Decision:
     What the rooms would ask for stays visible.
     """
     off = ctx.settings.hvac_mode == MODE_OFF
-    wanting = house.asks(ctx)
+    wanting = house.asks(ctx, state)
     diag["demand"] = sorted(wanting)
     diag["want"] = {z.zone_id: "demand" if z.zone_id in wanting else "off" for z in ctx.zones}
     if ctx.settings.preset == PRESET_MANUAL:

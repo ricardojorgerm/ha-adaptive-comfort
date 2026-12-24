@@ -348,9 +348,6 @@ class ZoneSnapshot:
     evidence: EvidenceView | None = None
     # Refrigerant-side coil temperature (°C) when a fresh sensor reports it.
     coil_c: float | None = None
-    # Measured plant-output-to-room delay (s) when the delivery path has
-    # learned it; None uses the bounded conservative fallback.
-    response_delay_s: float | None = None
 
 
 @dataclass(frozen=True)
@@ -366,7 +363,6 @@ class ModeInputs:
     cop_by_band: Mapping[str, float] = field(default_factory=dict)
     # Zone id → zone-total standing load (W) in this direction.
     standing_load_w: Mapping[str, float] = field(default_factory=dict)
-    response_delay_s: Mapping[str, float] = field(default_factory=dict)
 
 
 @dataclass
@@ -536,6 +532,10 @@ class ZoneState:
     # speed the room still moved after recent stops.
     pace: tuple[str, float, float, float] | None = None
     coast_h: dict[str, list[float]] = field(default_factory=dict)
+    # (mode, level, K/h) the room was on when its heads started, until it leaves
+    # that course, and per mode the seconds recent starts took to reach its sensor.
+    start_course: tuple[str, float, float] | None = None
+    delay_s: dict[str, list[float]] = field(default_factory=dict)
 
     covered_since: float | None = None  # a neighbour was given until a deadline
     paused_ts: float | None = None  # a power limit interrupted this run
@@ -599,6 +599,7 @@ _STORED = {
         "coast_h",
         lambda v: {str(m): [float(h) for h in hours] for m, hours in v.items()},
     ),
+    "zone_delay_s": ("delay_s", lambda v: {str(m): [float(s) for s in d] for m, d in v.items()}),
     "zone_paused_ts": ("paused_ts", float),
     "zone_last_cool": ("last_cool", float),
     "zone_last_heat": ("last_heat", float),

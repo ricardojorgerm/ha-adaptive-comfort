@@ -299,7 +299,8 @@ The owner's rules. `tests/test_core_truths.py` enforces them; do not trade them 
   positive = a frozen setpoint on the satisfied side. **The sign is not on/off**:
   crossing zero never stops a head. `tracker` owns the setting; `house` owns on/off.
   **One step at a time** (`_decide` → `lean` → `stepped`), only after a response wait
-  since the last change (learned delay + trend span, 5–14 min, 8 min fallback) or since the
+  since the last change (`ZoneState.delay_s` + trend span, 5–14 min, 8 min until learned; once
+  learned, as early as 4 min for a movement 3 sigma clear of its noise: `Timing`) or since the
   compressor resumed from a pause, and only on reports that arrived since. The aim is the
   band middle (hold edges for banking, Quieter, COP timing and Away). A confirmed shortfall
   of `large_k` goes straight to the gentle request, never deeper.
@@ -311,10 +312,14 @@ The owner's rules. `tests/test_core_truths.py` enforces them; do not trade them 
   A frozen setpoint only ever moves by the step (`HeadSetting.trim_k` carries the
   difference between depth and offset); when its head already calls, it is raised by one
   step rather than re-anchored past the reading.
-  **Starts** (`first_depth_k`): −0.5 when clearly short. A barely short room that starts the
-  compressor opens at +2 (`START_DEPTH_K`). If nothing compresses for `START_DELAY_S` it goes
+  `learn_delay` reads the delay back from every real start, beside a running head too: the
+  last report still on the course the room had before (level and speed at the start), so a
+  neighbour's contribution is not mistaken for its own.
+  **Starts** (`first_depth_k`): one rule for every start, joining or not. It opens by how short
+  the room will be after one response wait (shortfall now plus its fall until then): from +2
+  (`START_DEPTH_K`) when barely short to −0.5 at 0.4 K, in proportion. If nothing compresses for `START_DELAY_S` it goes
   straight to 0 and the next start tries half as deep (`start_depths`, retried deeper after
-  7 days). A room falling ≥1 K/h, or joining a running compressor, opens at 0. Three
+  7 days). Three
   minutes into a start the hold is anchored once more (`Command.anchor`) if its head calls
   harder than asked: the first reading was air standing in the head.
   An unchanged positive depth is re-sent only after a failed delivery, on spacing that

@@ -15,6 +15,7 @@ its setpoint at which it stopped, not as a depth to return to.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from statistics import median
 
 from .head_depth import (
     DEPTH_MIN_K,
@@ -33,14 +34,17 @@ from .room_evidence import TREND_MIN_SPAN_S
 from .tick_context import COMMAND_SPACING_S, Context, Dispatch, spacing_elapsed
 from .types import Command, HeadSetting, HouseSnapshot, ZoneSnapshot, ZoneState
 
-# Response wait after an issued change: measured delivery delay plus the
-# span a trend needs, bounded; this fallback without a learned delay.
-RESPONSE_WAIT_DEFAULT_S = 480.0
+RESPONSE_WAIT_DEFAULT_S = 480.0  # until a start has shown this room's delay
 RESPONSE_WAIT_MIN_S = 240.0
-RESPONSE_WAIT_MAX_S = 900.0
-# Evidence is read from this long after the change (output still moving).
 RESPONSE_DEAD_DEFAULT_S = 180.0
+RESPONSE_DEAD_MIN_S = 60.0
 RESPONSE_DEAD_MAX_S = 600.0
+CLEAR_SPAN_S = 120.0  # readings a movement this far above its own noise needs
+CLEAR_SIGMAS = 3.0
+DELAY_KEPT = 5
+DELAY_WATCH_S = 3000.0  # within the report history
+ANSWERED_K = 0.2  # a start has reached the sensor for certain
+UNMOVED_K = 0.1  # and until this it had not
 PERSISTENT_WAITS = 3.0  # after this many waits the point estimate alone may act
 LEVEL_MIN_K = 0.2  # level-only fallback: a net move this large since the change
 
@@ -89,6 +93,7 @@ class Plant:
     idle: bool = False  # stopped although the heads were asked for a while
     compressing: bool | None = None
     resumed_ts: float = 0.0  # end of the last pause: no head delivered before it
+    running_since: float = 0.0  # start of the present compressor run
 
     def solo(self, zid: str) -> bool:
         return self.on <= {zid}
@@ -97,18 +102,55 @@ class Plant:
 # -- evidence ------------------------------------------------------------------
 
 
-def response_wait_s(zone: ZoneSnapshot) -> float:
-    """Time one output change needs before the room can show it."""
-    if zone.response_delay_s is None:
-        return RESPONSE_WAIT_DEFAULT_S
-    wait = _dead_s(zone) + TREND_MIN_SPAN_S
-    return min(max(wait, RESPONSE_WAIT_MIN_S), RESPONSE_WAIT_MAX_S)
+@dataclass(frozen=True)
+class Timing:
+    """How one room answers a change of output, counted from the change.
+
+    The defaults wait in full: without a measured delay nothing says which
+    readings already belong to the change.
+    """
+
+    dead_s: float = RESPONSE_DEAD_DEFAULT_S  # earlier readings are not evidence
+    clear_s: float = RESPONSE_WAIT_DEFAULT_S  # a movement far above its noise may be judged
+    wait_s: float = RESPONSE_WAIT_DEFAULT_S  # any movement may be judged
+
+    @classmethod
+    def of(cls, room: ZoneState, mode: str) -> Timing:
+        kept = room.delay_s.get(mode)
+        if not kept:
+            return cls()
+        dead = min(max(median(kept), RESPONSE_DEAD_MIN_S), RESPONSE_DEAD_MAX_S)
+        clear = max(dead + CLEAR_SPAN_S, RESPONSE_WAIT_MIN_S)
+        return cls(dead, clear, dead + TREND_MIN_SPAN_S)
 
 
-def _dead_s(zone: ZoneSnapshot) -> float:
-    if zone.response_delay_s is None:
-        return RESPONSE_DEAD_DEFAULT_S
-    return min(max(float(zone.response_delay_s), 60.0), RESPONSE_DEAD_MAX_S)
+def learn_delay(room: ZoneState, zone: ZoneSnapshot, plant: Plant, now: float) -> None:
+    """Measure how long a real start took to reach this room's sensor.
+
+    Read back from the reports once the room has clearly left the course it was
+    on: the last one still on it. What a neighbour's head already gave the room
+    is part of that course, so only its own heads' effect is timed.
+    """
+    if room.start_course is None:
+        return
+    mode, level, rate = room.start_course
+    began = max(room.since or now, plant.running_since)
+    if not room.on or now - began > DELAY_WATCH_S:
+        room.start_course = None
+        return
+    if zone.evidence is None or plant.compressing is not True:
+        return
+    s = sign(mode)
+    moved = [
+        (ts, s * v - level - rate * (ts - began) / 3600.0)
+        for ts, v in zone.evidence.reports
+        if ts >= began
+    ]
+    if len(moved) < 2 or min(k for _ts, k in moved[-2:]) < ANSWERED_K:
+        return
+    unmoved = max((ts for ts, k in moved if k <= UNMOVED_K), default=began)
+    room.delay_s[mode] = [*room.delay_s.get(mode, []), round(unmoved - began)][-DELAY_KEPT:]
+    room.start_course = None
 
 
 @dataclass(frozen=True)
@@ -119,15 +161,19 @@ class Response:
     sigma_k_h: float
     source: str  # trend | level | none | adopting | await_report
     elapsed_s: float
-    wait_s: float
+    timing: Timing
 
     @property
     def ready(self) -> bool:
-        return self.source not in ("adopting", "await_report") and self.elapsed_s >= self.wait_s
+        """Judged as soon as the movement stands clear of its noise, else after the wait."""
+        if self.source in ("adopting", "await_report"):
+            return False
+        clear = self.rate_k_h is not None and abs(self.rate_k_h) >= CLEAR_SIGMAS * self.sigma_k_h
+        return self.elapsed_s >= (self.timing.clear_s if clear else self.timing.wait_s)
 
     @property
     def persistent(self) -> bool:
-        return self.ready and self.elapsed_s >= PERSISTENT_WAITS * self.wait_s
+        return self.ready and self.elapsed_s >= PERSISTENT_WAITS * self.timing.wait_s
 
     @property
     def credible_k_h(self) -> float | None:
@@ -145,28 +191,33 @@ def response(
     room: ZoneState, zone: ZoneSnapshot, mode: str, now: float, resumed_ts: float = 0.0
 ) -> Response:
     """Trend of the reports since the change (after the dead time), else the net move."""
-    wait = response_wait_s(zone)
+    timing = Timing.of(room, mode)
     changed = room.depth_changed_ts
     if changed is None or zone.temp is None:
-        return Response(None, 0.0, "adopting", 0.0, wait)
+        return Response(None, 0.0, "adopting", 0.0, timing)
     changed = max(changed, resumed_ts)
     elapsed = max(0.0, now - changed)
     s = sign(mode)
     ev = zone.evidence
     if ev is not None:
         if ev.latest_ts is None or ev.latest_ts <= changed or ev.suspect is not None:
-            return Response(None, 0.0, "await_report", elapsed, wait)
-        trend = ev.trend(since=changed + _dead_s(zone), now=now)
+            return Response(None, 0.0, "await_report", elapsed, timing)
+        since = changed + timing.dead_s
+        trend = ev.trend(since=since, now=now, min_span_s=CLEAR_SPAN_S)
         if trend is not None:
-            return Response(s * trend.slope_k_h, trend.sigma_k_h, "trend", elapsed, wait)
+            return Response(s * trend.slope_k_h, trend.sigma_k_h, "trend", elapsed, timing)
     # Level differences cannot straddle a switch to a differently biased sensor.
     switched = None if ev is None else ev.switched_ts
-    if room.ref_temp is not None and elapsed >= wait and (switched is None or switched <= changed):
+    if (
+        room.ref_temp is not None
+        and elapsed >= timing.wait_s
+        and (switched is None or switched <= changed)
+    ):
         moved = s * (zone.temp - room.ref_temp)
         if abs(moved) >= LEVEL_MIN_K - 1e-9:
             hours = elapsed / 3600.0
-            return Response(moved / hours, 0.5 * LEVEL_MIN_K / hours, "level", elapsed, wait)
-    return Response(None, 0.0, "none", elapsed, wait)
+            return Response(moved / hours, 0.5 * LEVEL_MIN_K / hours, "level", elapsed, timing)
+    return Response(None, 0.0, "none", elapsed, timing)
 
 
 def room_rate(zone: ZoneSnapshot, mode: str, since: float, now: float) -> float | None:
@@ -174,7 +225,9 @@ def room_rate(zone: ZoneSnapshot, mode: str, since: float, now: float) -> float 
     trend = None if zone.evidence is None else zone.evidence.trend(since=since, now=now)
     if trend is None:
         return None
-    return Response(sign(mode) * trend.slope_k_h, trend.sigma_k_h, "trend", 0.0, 1.0).credible_k_h
+    return Response(
+        sign(mode) * trend.slope_k_h, trend.sigma_k_h, "trend", 0.0, Timing()
+    ).credible_k_h
 
 
 def _gap_k(zone: ZoneSnapshot) -> float | None:
@@ -250,31 +303,26 @@ def learn_from_plant(room: ZoneState, zid: str, mode: str, plant: Plant, now: fl
 
 
 def first_depth_k(
-    room: ZoneState,
-    need: Need | None,
-    plant: Plant,
-    now: float,
-    *,
-    holds: bool,
-    rate: float | None = None,
+    room: ZoneState, need: Need | None, now: float, *, holds: bool, rate: float | None = None
 ) -> float:
-    """Depth a start opens with: the gentlest that has not failed to start the compressor.
+    """Depth a start opens with, from how short the room will be once it can be judged.
 
-    A head joining a running compressor starts nothing: it opens at its reading,
-    where it is served at once. So does a room falling too fast to wait and see.
+    Nothing is known of this start until a response wait has passed, so the
+    room's course over that wait counts as much as where it stands. Barely
+    short opens at the gentlest depth that has not failed to start the
+    compressor, clearly short at the gentle request, in between in proportion.
     """
     if need is None:
         return 0.0
-    if need.short_k > START_SHORT_K:
-        return GENTLE_DEPTH_K
-    if plant.on or not holds or (rate is not None and rate <= -TOO_FAST_K_H):
-        return 0.0
-    proven, failed = room.start_depths.get(need.mode, (0.0, None))
+    ahead = need.short_k - min(rate or 0.0, 0.0) * Timing.of(room, need.mode).wait_s / 3600.0
+    proven, failed = room.start_depths.get(need.mode, (START_DEPTH_K, None))
     if failed is None:
-        return START_DEPTH_K
-    if recent(failed, now, START_RETRY_S):
-        return proven
-    return min(proven + DEPTH_STEP_K, START_DEPTH_K)
+        proven = START_DEPTH_K
+    elif not recent(failed, now, START_RETRY_S):
+        proven = min(proven + DEPTH_STEP_K, START_DEPTH_K)
+    easiest = proven if holds else 0.0
+    share = min(max(ahead / START_SHORT_K, 0.0), 1.0)
+    return quantize_depth(easiest + share * (GENTLE_DEPTH_K - easiest))
 
 
 # -- the step rule -------------------------------------------------------------
@@ -361,14 +409,9 @@ def track(
     changed = starting
     anchor = False
     if starting:
-        depth = first_depth_k(
-            room,
-            need,
-            plant,
-            now,
-            holds=ctx.settings.park_learning,
-            rate=room_rate(zone, mode, now - RATE_WINDOW_S, now),
-        )
+        rate = room_rate(zone, mode, now - RATE_WINDOW_S, now)
+        depth = first_depth_k(room, need, now, holds=ctx.settings.park_learning, rate=rate)
+        room.start_course = None if need is None else (mode, need.level, rate or 0.0)
         room.start_trial = None if plant.on else depth
         room.opening = depth > 0.0
         set_depth(room, HeadSetting(depth), now, zone.temp)
@@ -446,7 +489,7 @@ def _decide(
             return result(HeadSetting(0.0), "more", "start_failed")  # the room has waited enough
         direction, reason = 1, "no_compression"
     elif not resp.ready:
-        evidence["next_s"] = round(max(0.0, resp.wait_s - resp.elapsed_s))
+        evidence["next_s"] = round(max(0.0, resp.timing.wait_s - resp.elapsed_s))
         return result(setting, "wait", "response_wait")
     else:
         rate = resp.credible_k_h

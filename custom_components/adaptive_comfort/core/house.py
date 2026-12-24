@@ -19,9 +19,10 @@ from .tracker import (
     RATE_WINDOW_S,
     Plant,
     Run,
+    Timing,
+    learn_delay,
     learn_from_plant,
     lowest_output,
-    response_wait_s,
     room_rate,
 )
 from .types import (
@@ -128,6 +129,7 @@ def _observe_plant(ctx: Context, state: ControllerState) -> Plant:
         idle=quiet is False and bool(on) and now - since >= START_DELAY_S,
         compressing=None if ev is None else ev.compressing,
         resumed_ts=state.plant_resumed_ts,
+        running_since=state.plant_compress_since,
     )
 
 
@@ -233,7 +235,7 @@ def learn_coast(room: ZoneState, zone: ZoneSnapshot, need: Need | None, now: flo
 # -- who asks ------------------------------------------------------------------
 
 
-def asks(ctx: Context) -> dict[str, str]:
+def asks(ctx: Context, state: ControllerState) -> dict[str, str]:
     """Rooms whose own band asks for a run, and why; silent rooms are left out."""
     s = ctx.settings
     out: dict[str, str] = {}
@@ -244,7 +246,7 @@ def asks(ctx: Context) -> dict[str, str]:
         need = room_need(ctx, zone)
         if need is None or night.silent(s, zid, ctx.snap.local_hour):
             continue
-        lead_h = response_wait_s(zone) / 3600.0
+        lead_h = Timing.of(state.zone(zid), ctx.mode).wait_s / 3600.0
         band = ctx.bands.active[zid]
         reason = wants_run(zone, need, band, s.min_on_min, lead_h, ctx.bands.timing)
         if reason is None and night.banking(s, zid, ctx.snap.local_hour) and need.level < need.aim:
@@ -374,6 +376,7 @@ def decide(
         _observe_quiet(ctx, state)
         for zone in ctx.zones:
             learn_coast(state.zone(zone.zone_id), zone, needs[zone.zone_id], now)
+            learn_delay(state.zone(zone.zone_id), zone, plant, now)
             if zone.zone_id in plant.on:
                 mode = _mode_of(ctx, zone)
                 learn_from_plant(state.zone(zone.zone_id), zone.zone_id, mode, plant, now)
@@ -449,6 +452,7 @@ def decide(
             "if_on_c": round(abs(ahead.on), 2),
             "if_off_c": round(abs(ahead.off), 2),
             "stops_measured": len(state.zone(z.zone_id).coast_h.get(need.mode, [])),
+            "delays_s": list(state.zone(z.zone_id).delay_s.get(need.mode, [])),
         }
         for z in on
         if (need := needs[z.zone_id]) is not None

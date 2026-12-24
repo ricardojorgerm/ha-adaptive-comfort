@@ -27,7 +27,6 @@ from custom_components.adaptive_comfort.core.types import (
     PRESET_MANUAL,
     ControllerState,
     HeadSetting,
-    ModeInputs,
 )
 from tests.modulation_support import MINUTE, NOW, Loop, held_state, settings, zone
 
@@ -565,7 +564,8 @@ def test_predictive_start_uses_response_lead_and_requires_trust(mode, sign):
     for delay, trusted, starts in [(120, True, False), (480, True, True), (480, False, False)]:
         loop = demand_loop(mode, temp)
         loop.seed("z", [temp] * 10, start=NOW - 10 * MINUTE)
-        snap = loop.snapshot(mode_inputs={mode: ModeInputs(response_delay_s={"z": delay})})
+        loop.state.zone("z").delay_s = {mode: [delay]}
+        snap = loop.snapshot()
         snap.zones[0] = replace(snap.zones[0], free_float=path, free_float_trusted=trusted)
         decision = controller.tick(snap, loop.state)
         assert bool(decision.commands) == starts

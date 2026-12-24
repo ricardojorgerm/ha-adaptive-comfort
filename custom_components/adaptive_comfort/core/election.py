@@ -40,9 +40,6 @@ def resolve_mode_inputs(snap: HouseSnapshot, mode: str) -> HouseSnapshot:
         dataclasses.replace(
             z,
             standing_load_w=inputs.standing_load_w.get(z.zone_id),
-            response_delay_s=inputs.response_delay_s.get(z.zone_id)
-            if snap.mode_inputs
-            else z.response_delay_s,
         )
         for z in snap.zones
     ]
